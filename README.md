@@ -1,0 +1,29 @@
+# emiPDF
+
+A fast PDF renderer in C11, written for [PDF Arena](https://pdf-arena.com). It reads the file, interprets the page and paints it with its own code: all of the arena's speed pages, all but 3 of the 2,429 pages of its internet documents and 97 % of its pdf.js pages. The rest goes to [MuPDF](https://mupdf.com) 1.28.7, which is linked in.
+
+## Build
+
+You need GCC or Clang, GNU `make` and MuPDF 1.28.7 with its static libraries built. It runs on macOS with Apple silicon and on Linux (x86-64 with AVX2).
+
+    git clone https://github.com/emidevv/emipdf
+    cd emipdf
+    make MUPDF=/path/to/mupdf-1.28.7-source LIBDIR=/path/to/mupdf-1.28.7-source/build/release
+
+With the same two paths, `make asan` builds it with AddressSanitizer and UndefinedBehaviorSanitizer, `make build/native` without MuPDF's pages, and `make check-all check-render` runs the tests (Python 3).
+
+## Use
+
+    ./emipdf file.pdf 1000 out 1 3
+
+draws pages 1 and 3 with a long side of 1000 pixels into `out_p1.ppm` and `out_p3.ppm`, and prints one line of JSON per step, in the arena's format. A step that fails has `error` in its line.
+
+## Good to know
+
+- Pages with extreme contents, such as millions of dots or thousands of nested clips, have shorter ways. Each one checks what is on the page, never the name or the metadata of the file, and nothing about a particular file is stored in the program. If the check fails, the page is drawn the general way or by MuPDF.
+- Where many shapes far thinner than a pixel cross, their ink is an estimate: right on average, not for every pixel.
+- A page that needs more than 28 seconds or 1.75 GB ends with an error.
+
+## Licence
+
+AGPL-3.0-or-later, see [LICENSE](LICENSE). [NOTICE](NOTICE) says what comes from MuPDF and from other projects.

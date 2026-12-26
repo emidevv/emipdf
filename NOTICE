@@ -1,0 +1,271 @@
+emiPDF PDF renderer
+Copyright (C) 2026 emiPDF contributors
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU Affero
+General Public License as published by the Free Software Foundation, either version 3 of the License, or (at
+your option) any later version. It comes WITHOUT ANY WARRANTY. The full text is in LICENSE.
+
+The source code in this repository was written for this project, except for these parts:
+
+   src/fallback.c   Declarations from openjpeg.h of OpenJPEG 2.x (constants, structures and function
+                    prototypes, shortened and adapted). BSD licence with 2 clauses. Copyright lines and
+                    licence text are in the file, above them
+   src/text.c       run_part() follows the steps of MuPDF 1.28.7 for running a page or an annotation
+                    (source/pdf/pdf-run.c), rewritten and changed on 23 December 2026. Seven declarations
+                    come from its private headers context-imp.h and glyph-imp.h.
+                    Copyright (C) 2004-2026 Artifex Software, Inc. AGPL, version 3 or later
+   src/engine.h     Seven function declarations from lcms2mt.h of Little CMS (MuPDF's version), shortened.
+                    Copyright (c) 1998-2026 Marti Maria Saguer. MIT
+
+The supplied Makefile links MuPDF statically. MuPDF itself is not in this repository. Sections 1 to 5 describe
+the MuPDF 1.28.7 build used for testing. Anyone who passes on a finished program should check the contents of
+their own build and include the licence texts listed in section 7.
+
+
+1. MuPDF
+
+   MuPDF 1.28.7, https://mupdf.com
+   Copyright (c) 2006-2026 Artifex Software, Inc.
+   GNU Affero General Public License, version 3 or later
+
+   The program uses MuPDF for the standard fonts, the lists of glyph names and code maps, for fonts that its own
+   reader refuses, for colour profiles, for the hashes and the tables of AES that encrypted files need, for the
+   image format CCITT fax (except plain group 4), for JPEG, JPEG 2000 and JBIG2 data that its own decoders refuse, and
+   for whole pages that its own renderer does not handle. The library is unmodified. Its source code is available at
+   https://mupdf.com/downloads/archive/mupdf-1.28.7-source.tar.gz
+
+   While the program is built, src/grid.c computes a table of colours with the CMYK profile in MuPDF, "Artifex
+   CMYK SWOP Profile" (Copyright Artifex Software 2011), and copies MuPDF's sRGB profile. Both become part of it.
+
+   On the pages that MuPDF draws, 28 functions of our source stand in for functions of the library with the same
+   names. The linker takes them instead. Such a page can therefore look different from MuPDF's own picture of it.
+
+   src/mesh.c, instead of pdf-shade.c and draw-mesh.c in MuPDF:
+      fz_drop_shade_color_cache, fz_paint_shade, pdf_load_shading, pdf_sample_shade_function
+
+   src/repeat.c, instead of pdf-pattern.c in MuPDF:
+      pdf_drop_pattern, pdf_keep_pattern, pdf_load_pattern
+
+   src/text.c, instead of draw-glyph.c and pdf-run.c in MuPDF:
+      fz_drop_glyph_cache_context, fz_dump_glyph_cache_stats, fz_keep_glyph_cache,
+      fz_new_glyph_cache_context, fz_purge_glyph_cache, fz_render_glyph, fz_render_glyph_pixmap,
+      fz_render_stroked_glyph, fz_subpixel_adjust, pdf_run_annot, pdf_run_document_structure, pdf_run_glyph,
+      pdf_run_page, pdf_run_page_annots, pdf_run_page_annots_with_usage, pdf_run_page_contents,
+      pdf_run_page_contents_with_usage, pdf_run_page_widgets, pdf_run_page_widgets_with_usage,
+      pdf_run_page_with_usage, pdf_structure_type
+
+
+2. Parts inside MuPDF that come from others
+
+   AES (crypt-aes.c)                  Copyright (C) 2006-2007 Christophe Devine. BSD, 3 clauses
+   Arcfour (crypt-arc4.c)             Copyright (c) 1997 Kalle Kaukonen. BSD style
+   MD5 (crypt-md5.c)                  Alexander Peslyak, 2001. Public domain
+   SHA-2 (crypt-sha2.c)               from 7-Zip and Crypto++. Public domain
+   ChaCha20 (crypt-chacha20.c)        Distributed with MuPDF
+   Bidirectional text (bidi*.c)       Copyright (C) 1999-2009 ASMUS, Inc.; Copyright (C) 2004 Picsel
+   Unicode database (ucdn.c)          Copyright (C) 2012 Grigori Goronzy. ISC
+   Number output (ftoa.c)             Copyright (c) 2009 Florian Loitsch. MIT
+   String functions (string.c)        Copyright (c) 2005-2020 Rich Felker, et al. MIT (from musl)
+   ICC header (icc34.h)               Copyright (c) 1994-1996 SunSoft, Inc.
+   LogLuv table (filter-sgi.c)        from LibTIFF. Copyright (c) 1997 Greg Ward Larson;
+                                      Copyright (c) 1997 Silicon Graphics, Inc. LibTIFF licence
+   Font collections (font.c)          after stripttc.c from FontForge and fontist/extract_ttc. BSD, 3 clauses
+                                      Copyright (c) George Williams and FontForge authors
+   Annotation icons                   Copyright (c) 2014 Waybury (Open Iconic). MIT
+                                      Copyright (c) 2017 Michael Amprimo (Jam). MIT
+
+
+3. Libraries that come with MuPDF
+
+   Brotli 1.2.1                       Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors. MIT
+
+   extract                            Copyright (C) 2009-2020 Artifex Software, Inc.
+                                      GNU Affero General Public License, version 3 or later
+
+   FreeType 2.14.3                    Portions of this software are copyright (c) 1996-2026 The FreeType Project
+                                      (https://freetype.org). All rights reserved.
+                                      Used under the FreeType License (FTL).
+                                      Type 1 and CFF code: Copyright 2006-2014 Adobe Systems Incorporated
+                                      Embedded bitmaps: Copyright 2013 by Google, Inc.
+                                      Hash table: Copyright 2000 Computing Research Labs, New Mexico State University;
+                                      Copyright 2001-2015 Francesco Zappa Nardelli. MIT
+
+   gumbo-parser                       Copyright 2010, 2011 Google Inc. Apache License 2.0
+                                      UTF-8 decoder: Copyright (c) 2008-2009 Bjoern Hoehrmann. MIT
+
+   HarfBuzz 13.0.1                    "Old MIT" license
+                                      Copyright (c) 2010-2022 Google, Inc.
+                                      Copyright (c) 2015-2020 Ebrahim Byagowi
+                                      Copyright (c) 2019, 2020 Facebook, Inc.
+                                      Copyright (c) 2012, 2015 Mozilla Foundation
+                                      Copyright (c) 2011 Codethink Limited
+                                      Copyright (c) 2008, 2010 Nokia Corporation and/or its subsidiary(-ies)
+                                      Copyright (c) 2009 Keith Stribley
+                                      Copyright (c) 2011 Martin Hosken and SIL International
+                                      Copyright (c) 2007 Chris Wilson
+                                      Copyright (c) 2005, 2006, 2020-2023 Behdad Esfahbod
+                                      Copyright (c) 2004, 2007-2010, 2013, 2021-2023 Red Hat, Inc.
+                                      Copyright (c) 1998-2005 David Turner and Werner Lemberg
+                                      Copyright (c) 2016 Igalia S.L.
+                                      Copyright (c) 2022 Matthias Clasen
+                                      Copyright (c) 2018, 2021 Khaled Hosny
+                                      Copyright (c) 2018-2020 Adobe, Inc
+                                      Copyright (c) 2013-2015 Alexei Podtelezhnikov
+                                      Copyright (c) 2016 Elie Roux
+                                      Hash function: Copyright (C) 2012 Zilong Tan. MIT
+                                      Unicode functions: Copyright (C) 2012 Grigori Goronzy. ISC
+                                      Shaping data: Copyright (c) Microsoft Corporation. MIT
+
+   jbig2dec 0.20                      Copyright (C) 2001-2023 Artifex Software, Inc.
+                                      GNU Affero General Public License, version 3 or later
+
+   Little CMS 2.19 (MuPDF's version)  Copyright (c) 1998-2026 Marti Maria Saguer. MIT
+
+   libjpeg 10                         This software is based in part on the work of the Independent JPEG Group.
+                                      Copyright (C) 1991-2026, Thomas G. Lane, Guido Vollbeding. IJG license
+
+   MuJS 1.3.8                         Copyright (c) 2013-2020 Artifex Software, Inc. ISC
+                                      Parts: Copyright (c) 2009 Florian Loitsch (MIT);
+                                      Copyright (c) 2002 Lucent Technologies;
+                                      Copyright (c) 1988-1993 The Regents of the University of California;
+                                      Copyright (c) 1994 Sun Microsystems, Inc.
+
+   OpenJPEG 2.5.4                     BSD, 2 clauses
+                                      Copyright (c) 2002-2014, Universite catholique de Louvain (UCL), Belgium
+                                      Copyright (c) 2002-2014, Professor Benoit Macq
+                                      Copyright (c) 2003-2014, Antonin Descampe
+                                      Copyright (c) 2003-2009, Francois-Olivier Devaux
+                                      Copyright (c) 2005, Herve Drolon, FreeImage Team
+                                      Copyright (c) 2002-2003, Yannick Verschueren
+                                      Copyright (c) 2001-2003, David Janssens
+                                      Copyright (c) 2011-2012, Centre National d'Etudes Spatiales (CNES), France
+                                      Copyright (c) 2012, CS Systemes d'Information, France
+                                      Copyright (c) 2006-2007, Parvatha Elangovan
+                                      Copyright (c) 2007, Callum Lerwick
+                                      Copyright (c) 2007, Jonathan Ballard
+                                      Copyright (c) 2008, Jerome Fimes, Communications & Systemes
+                                      Copyright (c) 2010-2011, Kaori Hagihara
+                                      Copyright (c) 2012, Carl Hetherington
+                                      Copyright (c) 2016, Even Rouault
+                                      Copyright (c) 2017, IntoPIX SA
+                                      Copyright (c) 2021, Aous Naman
+                                      Copyright (c) 2021, Kakadu Software Pty Ltd, Australia
+                                      Copyright (c) 2021, The University of New South Wales, Australia
+
+   zlib 1.3.2                         Copyright (C) 1995-2026 Jean-loup Gailly and Mark Adler. zlib license
+
+
+4. Fonts inside MuPDF
+
+   All under the SIL Open Font License, version 1.1.
+
+   URW base fonts                     Copyright 2013-2016 by (URW)++ Design & Development
+                                      Nimbus Sans, Nimbus Roman, Nimbus Mono PS (four styles each), Nimbus Boxes,
+                                      Standard Symbols PS, Dingbats
+   Charis SIL (four styles)           Copyright (c) 1997-2014, SIL International, with Reserved Font Names
+                                      "Charis" and "SIL". Reduced version by Artifex
+   Source Han Serif 1.001             Copyright 2017 Adobe Systems Incorporated (http://www.adobe.com/), with
+                                      Reserved Font Name 'Source'. Source is a trademark of Adobe
+   Noto Sans, Noto Serif,             Copyright 2013-2023 Google LLC, Google Inc. and the Noto Project Authors.
+   Noto Naskh, Noto Nastaliq,         Noto is a trademark of Google LLC
+   Noto Music, Noto Emoji             (one font per script, 157 files)
+
+
+5. Data inside MuPDF
+
+   Adobe CMap resources               Copyright 1990-2023 Adobe. All rights reserved. BSD, 3 clauses
+                                      https://github.com/adobe-type-tools/cmap-resources
+                                      https://github.com/adobe-type-tools/mapping-resources-pdf
+
+   Adobe Glyph List                   Copyright 2002-2019 Adobe. BSD, 3 clauses
+   (glyph names, MuPDF and FreeType)  https://github.com/adobe-type-tools/agl-aglfn
+
+   Unicode character data             Copyright (c) 1991-2026 Unicode, Inc. Unicode License V3
+   (ucdn_db.h, tables in HarfBuzz)    https://www.unicode.org/license.txt
+
+   Hyphenation patterns               from the tex-hyphen project, version CTAN-2025.06.02, 48 languages
+                                      https://github.com/hyphenation/tex-hyphen
+                                      Authors and licence of every language are in
+                                      resources/hyphen/license/ of MuPDF's source archive:
+                                      MIT, alone or by choice    af as be bn cop da de el es et fr gu hi it ka kn
+                                                                 la lt ml mn mr nl or pa pi pl sl sq ta te tk
+                                      LPPL                       ca hr is ru sv th tr
+                                      BSD style                  bg pt
+                                      LGPL, GPL or MPL           hu hy lv
+                                      own short permission       en fi no sa
+                                      none stated                ro
+
+
+6. Published methods used here, with thanks
+
+   Parallel decompression of Deflate  M. Kerbiriou, R. Chikhi: Parallel decompression of gzip-compressed files
+                                      and random access to DNA sequences, 2019 (pugz)
+                                      M. Knespel, H. Brunst: Rapidgzip, 2023
+   Table entries, doubling a table,   E. Biggers: libdeflate
+   refilling the bit buffer (Deflate) F. Giesen: Reading bits in far too many ways, 2018
+   Reading digits with SIMD           Wojciech Muła, simdjson (G. Langdale, D. Lemire)
+   Finding bytes in a register        S. E. Anderson: Bit Twiddling Hacks
+   Turning a square of 8x8 bits       H. S. Warren: Hacker's Delight
+   Prefix sums inside a register      W. D. Hillis, G. L. Steele, 1986
+   Polygon clipping                   I. Sutherland, G. Hodgman, 1974
+   Coverage from the signed areas     R. Levien: LibArt and font-rs; D. Turner: FreeType
+   under the edges
+   Sums over rectangles from a table  F. C. Crow, 1984
+   Enlarging the colour of JPEGs      "Fancy upsampling" of libjpeg (Independent JPEG Group) and libjpeg-turbo
+   Huffman codes of a JPEG on         S. T. Klein, Y. Wiseman: Parallel Huffman decoding with applications to
+   several threads                    JPEG files, 2003
+                                      A. Weißenberger, B. Schmidt: Massively parallel Huffman decoding on GPUs, 2018
+   Decoding of JPEG 2000              D. S. Taubman, M. W. Marcellin: JPEG2000, 2002
+   Cubic interpolation of samples     R. Keys, 1981
+   Interpolation with B-splines       M. Unser, A. Aldroubi, M. Eden, 1991
+   Integration over a square          P. C. Hammer, A. H. Stroud, 1958
+   Modular multiplication             P. L. Montgomery, 1985
+   Finding cycles in a loop           R. P. Brent, 1980
+   Products with twice the precision  T. J. Dekker, 1971
+   Bounds of calculated values        J. L. D. Comba, J. Stolfi: affine arithmetic, 1993
+   Colours between nodes of a grid    Tetrahedral interpolation, as in Little CMS
+   Black point compensation           Adobe Systems, 2006
+   Colour matrices                    Bruce Lindbloom
+
+   Rules and tables of constants in our source come from these standards:
+
+   PDF                                ISO 32000-1, ISO 32000-2
+   zlib and Deflate                   RFC 1950, RFC 1951: lengths, distances, order of the code lengths
+   JPEG                               ITU-T T.81: order of the coefficients, cosine transform; T.871: colours
+   JPEG 2000                          ITU-T T.800: contexts, probability estimates, filters of the wavelets
+   JBIG2                              ITU-T T.88: probability estimates (table E.1), Huffman tables (annex B),
+                                      integers (annex A), templates
+   Fax                                ITU-T T.4, T.6: codes of the run lengths and modes
+   Colour                             ICC.1, IEC 61966-2-1 (sRGB)
+   Fonts                              OpenType, Adobe Technical Note 5176 (CFF)
+
+
+7. Where the licence texts are
+
+   OpenJPEG declarations              in fallback.c of this repository
+
+   In MuPDF's source archive (mupdf-1.28.7-source.tar.gz):
+
+   AGPL-3.0                           COPYING
+   Brotli                             thirdparty/brotli/LICENSE
+   extract, jbig2dec                  thirdparty/extract/COPYING, thirdparty/jbig2dec/LICENSE and COPYING
+   FreeType                           thirdparty/freetype/docs/FTL.TXT, src/base/fthash.c
+   gumbo-parser                       thirdparty/gumbo-parser/COPYING, src/utf8.c
+   HarfBuzz                           thirdparty/harfbuzz/COPYING, src/ms-use/COPYING, src/hb-algs.hh, src/hb-ucd.cc
+   Little CMS                         thirdparty/lcms2/LICENSE
+   libjpeg                            thirdparty/libjpeg/README, section LEGAL ISSUES
+   MuJS                               thirdparty/mujs/COPYING, jsdtoa.c, utf.c
+   OpenJPEG                           thirdparty/openjpeg/LICENSE
+   zlib                               thirdparty/zlib/LICENSE
+   Fonts                              resources/fonts/urw/OFL.txt, sil/OFL.txt, noto/COPYING, han/LICENSE.txt
+   Hyphenation patterns               resources/hyphen/license/
+   Parts from section 2               at the top of the files named there (source/fitz, source/pdf)
+
+   Elsewhere:
+
+   Adobe CMap resources               in the repositories named in section 5: LICENSE.md in cmap-resources,
+                                      LICENSE.txt in mapping-resources-pdf (Copyright 1990-2019 Adobe)
+   Adobe Glyph List                   LICENSE.md in the repository named in section 5
+   Font collections                   https://github.com/fontist/extract_ttc, up to v0.3.6: ext/stripttc/LICENSE
+   LogLuv table                       https://libtiff.gitlab.io/libtiff/project/license.html
+   Unicode character data             https://www.unicode.org/license.txt

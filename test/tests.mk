@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Part of the Makefile: the test programs and what runs them.
+PYTHON ?= python3
+
+# Without MuPDF's pages: what our own code cannot draw is an error.
+build/native: src/main.c $(filter-out build/main.o,$(OBJ)) $(HEADERS) Makefile | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DEMIPDF_NATIVE_ONLY $(LDFLAGS) -o $@ src/main.c $(filter-out build/main.o,$(OBJ)) $(LDLIBS)
+
+# Without the shorter ways that have a switch, or without one of them: make build/slow DISABLE=NO_BOX
+# test/compare.py draws files with it and with the normal program and compares the pictures.
+DISABLE ?= SCALAR NO_FUNCTION_PREFIX NO_RESOURCE_INDEX NO_FORM_INDEX NO_FONT_RUNS NO_PARALLEL_FLATE NO_CACHE NO_BOX \
+	NO_RECT_STACK NO_LAYOUT NO_STRIP NO_PREFIX NO_GLYPH_CDF NO_SIMPLE_POLYGON NO_DASH_LIMIT NO_TILE_CACHE NO_TILE_INDEX \
+	NO_PERIOD_PREFIX NO_REPEAT_SUM NO_MIP_CACHE NO_GROUP_CROP NO_XREF_VIEW NO_SPINE NO_SHORT_WAVELETS
+build/slow: $(SRC) build/device.o $(HEADERS) Makefile FORCE | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(addprefix -DEMIPDF_,$(DISABLE)) $(LDFLAGS) -o $@.next $(SRC) build/device.o $(LDLIBS)
+	mv $@.next $@
+FORCE:
+.PHONY: FORCE
+
+# Tests of single parts. check-NAME builds test/NAME.c with the objects that it needs and
+# runs it. The third word is for the test, the fourth is the program that runs it.
+READER := file lock filters lex flate pool memory
+SHAPES := stroke geometry path lex pool memory
+define program
+build/test-$(1): test/$(1).c $(HEADERS) $(patsubst %,build/%.o,$(2)) | build
+	$$(CC) $$(CPPFLAGS) -Isrc $$(CFLAGS) $$(LDFLAGS) -o $$@ $$< $$(filter %.o,$$^) $$(LDLIBS)
+check-$(1): build/test-$(1)
+	$(4) ./$$< $(3)
+.PHONY: check-$(1)
+endef
+define part
+$(call program,$(1),$(2),$(3),$(4))
+check-all: check-$(1)
+endef
+$(eval $(call part,area,coverage paint rect $(SHAPES)))
+$(eval $(call part,backdrop,backdrop paint coverage rect $(SHAPES)))
+$(eval $(call part,batch,batch micro layout coverage text program codes type3 geometry path $(READER)))
+$(eval $(call part,blend,blend paint coverage rect stroke shade gradient func geometry path $(READER)))
+$(eval $(call part,color,color gradient func $(READER)))
+$(eval $(call part,core,pool memory))
+$(eval $(call part,dash,dash paint coverage rect $(SHAPES)))
+$(eval $(call part,decimal))
+$(eval $(call part,dots,points geometry path lex pool memory))
+$(eval $(call part,filters,filters memory))
+$(eval $(call part,flate,flate pool memory,,$(PYTHON) test/flate.py))
+$(eval $(call part,func,func $(READER)))
+$(eval $(call part,gradient,gradient $(READER)))
+$(eval $(call part,jbig2_paths,pool memory,3000 1 2))
+$(eval $(call part,jpx_paths,jpx pool memory,1000 1 2))
+$(eval $(call part,layout,layout lex memory))
+$(eval $(call part,lex,lex memory))
+$(eval $(call part,micro,micro coverage geometry path lex pool memory))
+$(eval $(call part,press,device gradient $(READER)))
+$(eval $(call part,rect,rect geometry path lex pool memory))
+$(eval $(call part,region,shade gradient func geometry path $(READER)))
+$(eval $(call part,samples,samples geometry path $(READER)))
+$(eval $(call part,stroke,$(SHAPES)))
+$(eval $(call part,type3,type3 geometry path lex pool memory))
+.PHONY: check-all
+# This test leaves out the renderer, whose functions batch.c takes for absent then. Apple's linker has to be told.
+comma := ,
+build/test-batch: LDFLAGS += $(if $(findstring Darwin,$(shell uname -s)),-Wl$(comma)-undefined$(comma)dynamic_lookup)
+
+# The arena's JBIG2 streams: make check-jbig2 STREAMS=folder
+$(eval $(call program,jbig2,jbig2 pool memory,$$(STREAMS)))
+# JPEG 2000 files beside the library's decoder: make check-jpx JPX="folder/*.jp2"
+$(eval $(call program,jpx,$(filter-out main fallback,$(SRC:src/%.c=%)) device,$$(JPX)))
+
+# Whole pages, by our own code alone.
+check-render: build/native
+	@set -e; for case in alpha annotations appearances blend_variants brushes chains clip_fill clips combined damaged dense \
+	    direct_fonts groups images interrupt mesh page_values preferences process_ink program_variants repeat revisions \
+	    shadings text_modes tolerance; do $(PYTHON) -B test/$$case.py build/native; done
+	$(PYTHON) -B test/many.py build/native 20000
+# Pages that go to MuPDF.
+check-nested: emipdf
+	$(PYTHON) -B test/nested.py ./emipdf
+	$(PYTHON) -B test/refused.py ./emipdf
+# Small files that ask for a lot. Each has to end in time with a picture or an error.
+check-attack: emipdf
+	$(PYTHON) -B test/attack/run.py ./emipdf
+# Pictures and widths at many sizes. Needs numpy.
+check-pictures: build/native
+	$(PYTHON) -B test/pictures.py build/native
+	$(PYTHON) -B test/scales.py build/native
+.PHONY: check-render check-nested check-attack check-pictures
