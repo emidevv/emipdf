@@ -39,12 +39,7 @@ enum { MAX_POOL = 8 };
 
 // Rows restored in stretches of so many pixels. On ARM the last few stretches
 // of many rows are kept, see process_piece().
-enum { STRETCH = 1024, RING = 4, RING_STEP = STRETCH * 3 + 64, WAY = 48 };
-#if defined(__aarch64__) && !defined(EMIPDF_SCALAR)
-enum { WAY_BYTES = WAY * RING * RING_STEP };
-#else
-enum { WAY_BYTES = 1 };
-#endif
+enum { STRETCH = 1024, RING = 4, RING_STEP = STRETCH * 3 + 64, WAY = 48, WAY_BYTES = WAY * RING * RING_STEP };
 
 typedef enum { SM_RGB8 = 0, SM_INDEXED, SM_U16, SM_SUB8, SM_CONVERT_8, SM_CKEY_8 } StreamMode;
 
@@ -83,6 +78,19 @@ typedef struct {
     IccNative *icc;
     StreamExtra *extra;
 } Image;
+
+// Where the rows of a piece lie, as they were read: in up to four places.
+typedef struct {
+    const Byte *at[4];
+    int count[4];
+} Rows;
+
+static inline const Byte *row_in(const Rows *rows, int r, size_t bytes)
+{
+    int k = 0;
+    while (r >= rows->count[k]) r -= rows->count[k++];
+    return rows->at[k] + (size_t)r * bytes;
+}
 
 static Footprint column(int x, double min, double max, double origin, double step, int width)
 {
@@ -263,26 +271,64 @@ static void flush_all(Image *s)
     for (int k = 0; k < s->ring_count; ++k) flush_band(s, s->ring_base + k);
 }
 
-static void reset_bands(Image *s)
+static bool open_band(Band *b, size_t cols, bool covers)
 {
-    size_t n = (size_t)(s->to - s->from);
-    for (int k = 0; k < s->ring_count; ++k) {
-        Band *b = &s->ring[k];
-        if (!b->active) continue;
-        memset(b->vert + s->from, 0, n * sizeof *b->vert);
-        memset(b->mid + s->from, 0, n * sizeof *b->mid);
-        memset(b->left + s->from, 0, n * sizeof *b->left);
-        memset(b->right + s->from, 0, n * sizeof *b->right);
-        if (b->cov_vert) {
-            memset(b->cov_vert + s->from, 0, n * sizeof *b->cov_vert);
-            memset(b->cov_mid + s->from, 0, n * sizeof *b->cov_mid);
-            memset(b->cov_left + s->from, 0, n * sizeof *b->cov_left);
-            memset(b->cov_right + s->from, 0, n * sizeof *b->cov_right);
-        }
-        b->active = false;
+    b->vert = mem_zero(cols, sizeof *b->vert);
+    b->mid = mem_zero(cols, sizeof *b->mid);
+    b->left = mem_zero(cols, sizeof *b->left);
+    b->right = mem_zero(cols, sizeof *b->right);
+    if (!covers) return b->vert && b->mid && b->left && b->right;
+    b->cov_vert = mem_zero(cols, sizeof *b->cov_vert);
+    b->cov_mid = mem_zero(cols, sizeof *b->cov_mid);
+    b->cov_left = mem_zero(cols, sizeof *b->cov_left);
+    b->cov_right = mem_zero(cols, sizeof *b->cov_right);
+    return b->vert && b->mid && b->left && b->right && b->cov_vert && b->cov_mid && b->cov_left && b->cov_right;
+}
+
+static void close_band(Band *b)
+{
+    mem_free(b->vert);
+    mem_free(b->mid);
+    mem_free(b->left);
+    mem_free(b->right);
+    mem_free(b->cov_vert);
+    mem_free(b->cov_mid);
+    mem_free(b->cov_left);
+    mem_free(b->cov_right);
+    *b = (Band){0};
+}
+
+static void add_sums(uint64_t *to, uint64_t *from, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) to[i] += from[i];
+    memset(from, 0, n * sizeof *from);
+}
+
+static void add_shares(double *to, double *from, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) to[i] += from[i];
+    memset(from, 0, n * sizeof *from);
+}
+
+// What others have added up for row y of the page, in the order of the rows. Leaves their sums empty.
+static void merge_band(Image *s, Band *from, int y)
+{
+    if (!from->active) return;
+    advance_ring(s, y);
+    Band *to = &s->ring[y % s->ring_count];
+    const size_t at = (size_t)s->from, n = (size_t)(s->to - s->from);
+    add_shares((double *)(to->vert + at), (double *)(from->vert + at), 3 * n);
+    add_sums((uint64_t *)(to->mid + at), (uint64_t *)(from->mid + at), 3 * n);
+    add_sums((uint64_t *)(to->left + at), (uint64_t *)(from->left + at), 3 * n);
+    add_sums((uint64_t *)(to->right + at), (uint64_t *)(from->right + at), 3 * n);
+    if (from->cov_vert) {
+        add_shares(to->cov_vert + at, from->cov_vert + at, n);
+        add_sums(to->cov_mid + at, from->cov_mid + at, n);
+        add_sums(to->cov_left + at, from->cov_left + at, n);
+        add_sums(to->cov_right + at, from->cov_right + at, n);
     }
-    s->ring_base = (int)floor(s->bounds.y0);
-    if (s->ring_base < 0) s->ring_base = 0;
+    to->active = true;
+    from->active = false;
 }
 
 static void distribute_row(Image *s, int y, double height)
@@ -302,6 +348,21 @@ static void distribute_row(Image *s, int y, double height)
     }
 }
 
+// The first and the last row of the page that a row of the picture lies in, or -1.
+static int first_row_of(const Image *s, int r)
+{
+    const double from = fmax(s->top + s->sy * r, s->bounds.y0), till = fmin(s->top + s->sy * (r + 1), s->bounds.y1);
+    return till <= from ? -1 : (int)floor(from);
+}
+
+static int last_row_of(const Image *s, int r)
+{
+    const double from = fmax(s->top + s->sy * r, s->bounds.y0), till = fmin(s->top + s->sy * (r + 1), s->bounds.y1);
+    if (till <= from) return -1;
+    const int y = (int)floor(from);
+    return till > y + 1 ? y + 1 : y;
+}
+
 static inline int paeth_val(int a, int b, int c)
 {
     int pa = b - c;
@@ -314,6 +375,16 @@ static inline int paeth_val(int a, int b, int c)
     int m = pb <= pc ? pb : pc;
     return pa <= m ? a : p;
 }
+
+#if (defined(__AVX2__) || defined(__aarch64__)) && !defined(EMIPDF_SCALAR)
+static bool row_is_complete(const Image *s, int r, int *y)
+{
+    const double from = s->top + s->sy * r, till = s->top + s->sy * (r + 1);
+    if (from < s->bounds.y0 || till > s->bounds.y1 || till <= from) return false;
+    *y = (int)floor(from);
+    return till <= *y + 1;
+}
+#endif
 
 typedef struct {
     Byte a[3], c[3];
@@ -2385,22 +2456,7 @@ static unsigned free_rooms(const Way *above, const Way *w, const Way *below)
     return rooms;
 }
 
-static bool row_is_complete(const Image *s, int r, int *out_y);
-static int row_max_y(const Image *s, int r);
-// Where the rows of a piece lie, as they were read: in up to four places.
-typedef struct {
-    const Byte *at[4];
-    int count[4];
-} Rows;
-
-static inline const Byte *row_in(const Rows *rows, int r, size_t bytes)
-{
-    int k = 0;
-    while (r >= rows->count[k]) r -= rows->count[k++];
-    return rows->at[k] + (size_t)r * bytes;
-}
-
-static bool process_piece(Image *s, const Rows *rows, int count, bool tail_need, bool may_flush)
+static bool process_piece(Image *s, const Rows *rows, int count, bool tail_need)
 {
     const int start = s->row, whole = s->width >= 6 ? (s->width - 2) & ~3 : 0;
     Way way[WAY];
@@ -2412,7 +2468,7 @@ static bool process_piece(Image *s, const Rows *rows, int count, bool tail_need,
     Way before = {.row = s->prev, .done = s->width};
     for (;;) {
         while (first < next && way[first % WAY].done >= way[first % WAY].end) ++first;
-        if (may_flush && first < count) {
+        if (first < count) {
             const double earliest = fmax(s->top + s->sy * (start + first), s->bounds.y0);
             if (earliest < s->bounds.y1) {
                 const int y = (int)floor(earliest);
@@ -2426,7 +2482,7 @@ static bool process_piece(Image *s, const Rows *rows, int count, bool tail_need,
         }
         while (next < count && next - first < WAY - 1) {
             const Byte *raw = row_in(rows, next, s->bytes);
-            const int r = start + next, y1 = row_max_y(s, r);
+            const int r = start + next, y1 = last_row_of(s, r);
             Way *w = &way[next % WAY];
             int y = 0, kind = raw[0];
             if (kind > 4 || r >= s->height) return false;
@@ -3065,10 +3121,10 @@ static bool process_row_at(Image *s, int row_idx, const Byte *raw_row, const Byt
     return true;
 }
 
-static bool process_single_row_ex(Image *s, const Byte *raw_row, bool need_dst, bool may_advance)
+static bool process_single_row(Image *s, const Byte *raw_row, bool need_dst)
 {
     const Byte *np = NULL;
-    if (!process_row_at(s, s->row, raw_row, s->prev, s->cur_buf, &np, need_dst, may_advance)) return false;
+    if (!process_row_at(s, s->row, raw_row, s->prev, s->cur_buf, &np, need_dst, true)) return false;
     if (np == s->cur_buf) {
         Byte *tmp = s->prev_buf;
         s->prev_buf = s->cur_buf;
@@ -3081,33 +3137,7 @@ static bool process_single_row_ex(Image *s, const Byte *raw_row, bool need_dst, 
     return true;
 }
 
-static bool process_single_row(Image *s, const Byte *raw_row, bool need_dst)
-{ return process_single_row_ex(s, raw_row, need_dst, true); }
-
-#if (defined(__AVX2__) || defined(__aarch64__)) && !defined(EMIPDF_SCALAR)
-static bool row_is_complete(const Image *s, int r, int *out_y)
-{
-    double r0 = s->top + s->sy * r;
-    double r1 = s->top + s->sy * (r + 1);
-    if (r0 < s->bounds.y0 || r1 > s->bounds.y1 || r1 <= r0) return false;
-    int y = (int)floor(r0);
-    if (r1 > y + 1) return false;
-    *out_y = y;
-    return true;
-}
-
-static int row_max_y(const Image *s, int r)
-{
-    double r0 = s->top + s->sy * r;
-    double r1 = s->top + s->sy * (r + 1);
-    double top = fmax(r0, s->bounds.y0);
-    double bot = fmin(r1, s->bounds.y1);
-    if (bot <= top) return -1;
-    int y = (int)floor(top);
-    return bot > y + 1 ? y + 1 : y;
-}
-
-#if defined(__AVX2__)
+#if defined(__AVX2__) && !defined(EMIPDF_SCALAR)
 typedef struct {
     int cur, end;
     int which;
@@ -3115,7 +3145,7 @@ typedef struct {
     const Byte *prev;
 } Strip;
 
-static bool process_chunk_multi(Image *s, const Byte *base, int count, bool tail_need, bool may_flush)
+static bool process_chunk_multi(Image *s, const Byte *base, int count, bool tail_need)
 {
     enum { LANES = 4, POOL_SLOTS = 8 };
     int start_row = s->row;
@@ -3126,14 +3156,12 @@ static bool process_chunk_multi(Image *s, const Byte *base, int count, bool tail
 
     for (;;) {
         // Advance ring past all output rows strictly before the earliest active/unscanned row.
-        if (may_flush) {
-            int min_r = scan;
-            for (int k = 0; k < POOL_SLOTS; ++k)
-                if (st[k].active && st[k].cur < min_r) min_r = st[k].cur;
-            if (min_r < count) {
-                double earliest = fmax(s->top + s->sy * (start_row + min_r), s->bounds.y0);
-                if (earliest < s->bounds.y1) advance_ring(s, (int)floor(earliest));
-            }
+        int min_r = scan;
+        for (int k = 0; k < POOL_SLOTS; ++k)
+            if (st[k].active && st[k].cur < min_r) min_r = st[k].cur;
+        if (min_r < count) {
+            double earliest = fmax(s->top + s->sy * (start_row + min_r), s->bounds.y0);
+            if (earliest < s->bounds.y1) advance_ring(s, (int)floor(earliest));
         }
 
         // Refill empty pool slots with independent strips (starting at filter 0 or 1).
@@ -3142,14 +3170,14 @@ static bool process_chunk_multi(Image *s, const Byte *base, int count, bool tail
             Byte first_fk = base[(size_t)s_start * s->bytes];
             if (first_fk > 4) return false;
             int s_end = scan + 1;
-            int max_y = row_max_y(s, start_row + scan);
+            int max_y = last_row_of(s, start_row + scan);
             bool has_dep = (first_fk == 3 || first_fk == 4);
             while (s_end < count) {
                 Byte fk = base[(size_t)s_end * s->bytes];
                 if (fk > 4) return false;
                 if (fk <= 1) break;
                 if (fk == 3 || fk == 4) has_dep = true;
-                int ry = row_max_y(s, start_row + s_end);
+                int ry = last_row_of(s, start_row + s_end);
                 if (ry > max_y) max_y = ry;
                 ++s_end;
             }
@@ -3329,274 +3357,6 @@ static bool process_chunk_multi(Image *s, const Byte *base, int count, bool tail
     }
     s->row = start_row + count;
     return true;
-}
-#else
-static bool process_chunk_multi(Image *s, const Byte *base, int count, bool tail_need, bool may_flush)
-{ return process_piece(s, &(Rows){{base}, {count}}, count, tail_need, may_flush); }
-#endif
-
-#if defined(__AVX2__)
-enum { ASYNC_SLOTS = 4 };
-#else
-enum { ASYNC_SLOTS = 6 };  // one of them waits for its last rows
-#endif
-enum { ASYNC_BANDS = 4, ASYNC_EDGE_BANDS = 2 };
-
-typedef struct AsyncState AsyncState;
-typedef struct {
-    Ticket tk;
-    Image sub;
-    const Byte *mid_base;
-    int mid_count;
-    Buffer memory;
-    int head_y0, head_y1, mid_y0, mid_y1, tail_y0, tail_y1;
-    Band *head_ring, *mid_ring, *tail_ring;
-    Color *horiz;
-    Byte *cur_buf, *prev_buf;
-    Byte *strip_buf[MAX_POOL][2], *way_buf;
-#if !defined(__AVX2__)
-    uint16_t *tall;
-    Rows rows;
-    int first;  // number of the first row
-    bool tail_need;
-    Byte *seam;  // two rows that lie across the ends of chunks
-#endif
-} AsyncSlot;
-
-struct AsyncState {
-    Pool *pool;
-    AsyncSlot slots[ASYNC_SLOTS];
-    int head, tail, count;
-    bool active;
-    AsyncSlot *open;            // the piece that waits for the next chunk
-    Buffer spare[ASYNC_SLOTS];  // memory of chunks that are done, if no flow takes it back
-    int spares;
-};
-
-static int row_min_y(const Image *s, int r)
-{
-    double r0 = s->top + s->sy * r;
-    double r1 = s->top + s->sy * (r + 1);
-    double top = fmax(r0, s->bounds.y0);
-    double bot = fmin(r1, s->bounds.y1);
-    if (bot <= top) return -1;
-    return (int)floor(top);
-}
-
-static void rows_y_span(const Image *s, int r_lo, int r_hi, int *out_y0, int *out_y1)
-{
-    int y0 = -1, y1 = -1;
-    for (int r = r_lo; r < r_hi; ++r) {
-        int ry = row_min_y(s, r);
-        if (ry >= 0) {
-            if (y0 < 0) y0 = ry;
-            int my = row_max_y(s, r);
-            if (my > y1) y1 = my;
-        }
-    }
-    *out_y0 = y0;
-    *out_y1 = y1;
-}
-
-static bool alloc_band_ring(Band **out, int count, int cols)
-{
-    Band *r = mem_zero(count, sizeof *r);
-    if (!r) return false;
-    for (int k = 0; k < count; ++k) {
-        r[k].vert = mem_zero(cols, sizeof(Color));
-        r[k].mid = mem_zero(cols, sizeof(Sum64));
-        r[k].left = mem_zero(cols, sizeof(Sum64));
-        r[k].right = mem_zero(cols, sizeof(Sum64));
-        if (!r[k].vert || !r[k].mid || !r[k].left || !r[k].right) {
-            for (int j = 0; j <= k; ++j) {
-                mem_free(r[j].vert);
-                mem_free(r[j].mid);
-                mem_free(r[j].left);
-                mem_free(r[j].right);
-            }
-            mem_free(r);
-            return false;
-        }
-    }
-    *out = r;
-    return true;
-}
-
-static void free_band_ring(Band *r, int count)
-{
-    if (!r) return;
-    for (int k = 0; k < count; ++k) {
-        mem_free(r[k].vert);
-        mem_free(r[k].mid);
-        mem_free(r[k].left);
-        mem_free(r[k].right);
-    }
-    mem_free(r);
-}
-
-static void merge_band_range(Image *s, Band *src_ring, int src_count, int y0, int y1)
-{
-    if (y0 < 0 || y1 < y0) return;
-    size_t cn = (size_t)(s->to - s->from);
-    for (int y = y0; y <= y1; ++y) {
-        Band *src_b = &src_ring[y % src_count];
-        if (!src_b->active) continue;
-        advance_ring(s, y);
-        Band *dst_b = &s->ring[y % s->ring_count];
-        if (!dst_b->active) {
-            dst_b->active = true;
-            memcpy(dst_b->mid + s->from, src_b->mid + s->from, cn * sizeof *dst_b->mid);
-            memcpy(dst_b->left + s->from, src_b->left + s->from, cn * sizeof *dst_b->left);
-            memcpy(dst_b->right + s->from, src_b->right + s->from, cn * sizeof *dst_b->right);
-            memcpy(dst_b->vert + s->from, src_b->vert + s->from, cn * sizeof *dst_b->vert);
-        } else {
-            for (int x = s->from; x < s->to; ++x) {
-                dst_b->mid[x].r += src_b->mid[x].r;
-                dst_b->mid[x].g += src_b->mid[x].g;
-                dst_b->mid[x].b += src_b->mid[x].b;
-                dst_b->left[x].r += src_b->left[x].r;
-                dst_b->left[x].g += src_b->left[x].g;
-                dst_b->left[x].b += src_b->left[x].b;
-                dst_b->right[x].r += src_b->right[x].r;
-                dst_b->right[x].g += src_b->right[x].g;
-                dst_b->right[x].b += src_b->right[x].b;
-                dst_b->vert[x].r += src_b->vert[x].r;
-                dst_b->vert[x].g += src_b->vert[x].g;
-                dst_b->vert[x].b += src_b->vert[x].b;
-            }
-        }
-        memset(src_b->mid + s->from, 0, cn * sizeof *src_b->mid);
-        memset(src_b->left + s->from, 0, cn * sizeof *src_b->left);
-        memset(src_b->right + s->from, 0, cn * sizeof *src_b->right);
-        memset(src_b->vert + s->from, 0, cn * sizeof *src_b->vert);
-        src_b->active = false;
-    }
-}
-
-#if defined(__AVX2__)
-static bool async_slot_job(void *ctx, int index, int slot)
-{
-    (void)index;
-    (void)slot;
-    AsyncSlot *sl = ctx;
-    return process_chunk_multi(&sl->sub, sl->mid_base, sl->mid_count, false, false);
-}
-#endif
-
-static bool async_init(AsyncState *as, Pool *pool, const Image *s)
-{
-    *as = (AsyncState){.pool = pool};
-    if (!s->filter || s->comps != 3 || !s->strip_buf[0][0] || pool_threads(pool) < 2 || s->cols_count > 2048)
-        return false;
-    bool ok = true;
-    for (int i = 0; ok && i < ASYNC_SLOTS; ++i) {
-        AsyncSlot *sl = &as->slots[i];
-        sl->horiz = mem_new(s->cols_count, sizeof *sl->horiz);
-        sl->cur_buf = mem_new(s->row_bytes + 64, 1);
-        sl->prev_buf = mem_new(s->row_bytes + 64, 1);
-        sl->way_buf = mem_new(WAY_BYTES, 1);
-#if !defined(__AVX2__)
-        sl->seam = mem_new(2 * s->bytes, 1);
-        ok = sl->seam != NULL;
-        if (s->tall) ok = (sl->tall = mem_zero(ASYNC_BANDS, tall_size(s) * sizeof *sl->tall)) && ok;
-#endif
-        ok = ok && sl->horiz && sl->cur_buf && sl->prev_buf && sl->way_buf &&
-             alloc_band_ring(&sl->head_ring, ASYNC_EDGE_BANDS, s->cols_count) &&
-             alloc_band_ring(&sl->mid_ring, ASYNC_BANDS, s->cols_count) &&
-             alloc_band_ring(&sl->tail_ring, ASYNC_EDGE_BANDS, s->cols_count);
-        for (int k = 0; ok && k < MAX_POOL; ++k) {
-            sl->strip_buf[k][0] = mem_new(s->row_bytes + 64, 1);
-            sl->strip_buf[k][1] = mem_new(s->row_bytes + 64, 1);
-            ok = sl->strip_buf[k][0] && sl->strip_buf[k][1];
-        }
-    }
-    if (!ok) {
-        for (int i = 0; i < ASYNC_SLOTS; ++i) {
-            AsyncSlot *sl = &as->slots[i];
-            free_band_ring(sl->head_ring, ASYNC_EDGE_BANDS);
-            free_band_ring(sl->mid_ring, ASYNC_BANDS);
-            free_band_ring(sl->tail_ring, ASYNC_EDGE_BANDS);
-            mem_free(sl->horiz);
-            mem_free(sl->cur_buf);
-            mem_free(sl->prev_buf);
-            mem_free(sl->way_buf);
-#if !defined(__AVX2__)
-            mem_free(sl->seam);
-            mem_free(sl->tall);
-#endif
-            for (int k = 0; k < MAX_POOL; ++k) {
-                mem_free(sl->strip_buf[k][0]);
-                mem_free(sl->strip_buf[k][1]);
-            }
-        }
-        return false;
-    }
-    as->active = true;
-    return true;
-}
-
-static void async_destroy(AsyncState *as)
-{
-    if (!as->active) return;
-    while (as->spares) discard(&as->spare[--as->spares]);
-    for (int i = 0; i < ASYNC_SLOTS; ++i) {
-        AsyncSlot *sl = &as->slots[i];
-        free_band_ring(sl->head_ring, ASYNC_EDGE_BANDS);
-        free_band_ring(sl->mid_ring, ASYNC_BANDS);
-        free_band_ring(sl->tail_ring, ASYNC_EDGE_BANDS);
-        mem_free(sl->horiz);
-        mem_free(sl->cur_buf);
-        mem_free(sl->prev_buf);
-        mem_free(sl->way_buf);
-#if !defined(__AVX2__)
-        mem_free(sl->seam);
-        mem_free(sl->tall);
-#endif
-        for (int k = 0; k < MAX_POOL; ++k) {
-            mem_free(sl->strip_buf[k][0]);
-            mem_free(sl->strip_buf[k][1]);
-        }
-    }
-    as->active = false;
-}
-
-static void let_go(AsyncState *as, FlateFlow *flow, Buffer *memory)
-{
-    if (flow || !memory->data || as->spares == ASYNC_SLOTS) flate_recycle(flow, memory);
-    else {
-        as->spare[as->spares++] = *memory;
-        *memory = (Buffer){0};
-    }
-}
-
-static bool async_retire_oldest(Image *s, AsyncState *as, FlateFlow *flow)
-{
-    AsyncSlot *sl = &as->slots[as->head];
-    bool ok = receive_ticket(as->pool, &sl->tk);
-    let_go(as, flow, &sl->memory);
-    if (ok) {
-        merge_band_range(s, sl->head_ring, ASYNC_EDGE_BANDS, sl->head_y0, sl->head_y1);
-        merge_band_range(s, sl->mid_ring, ASYNC_BANDS, sl->mid_y0, sl->mid_y1);
-        merge_band_range(s, sl->tail_ring, ASYNC_EDGE_BANDS, sl->tail_y0, sl->tail_y1);
-    }
-    as->head = (as->head + 1) % ASYNC_SLOTS;
-    --as->count;
-    return ok;
-}
-
-static bool async_retire_ready(Image *s, AsyncState *as, FlateFlow *flow)
-{
-    while (as->count > 0 && ready(as->pool, &as->slots[as->head].tk)) {
-        if (!async_retire_oldest(s, as, flow)) return false;
-    }
-    return true;
-}
-
-static bool async_drain(Image *s, AsyncState *as, FlateFlow *flow)
-{
-    bool ok = true;
-    while (as->count > 0) ok = async_retire_oldest(s, as, flow) && ok;
-    return ok;
 }
 #endif
 
@@ -4389,7 +4149,7 @@ static bool process_general_row(Image *s, const Byte *raw_row)
         unfilt = raw_row;
     } else if (s->pred >= 10) {
         int kind = raw_row[0];
-        if (kind > 4) return false;
+        if (kind > 4 || (kind >= 2 && s->row && !s->prev)) return false;
         memcpy(s->cur_buf, raw_row + 1, s->row_bytes);
         int bpp = (s->raw_comps * s->bpc + 7) / 8;
         if (bpp < 1) bpp = 1;
@@ -4462,160 +4222,36 @@ static bool process_general_row(Image *s, const Byte *raw_row)
     return ok;
 }
 
-static bool receive_general(Image *s, Bytes b)
+static bool reduce_run(Image *s, const Byte *raw, int count, bool tail_need)
 {
-    if (s->used && b.len) {
-        size_t n = s->bytes - s->used;
-        if (n > b.len) n = b.len;
-        memcpy(s->carry + s->used, b.data, n);
-        s->used += n;
-        b.data += n;
-        b.len -= n;
-        if (s->used == s->bytes) {
-            if (!process_general_row(s, s->carry)) return false;
-            s->used = 0;
-        }
-    }
-    size_t full = b.len / s->bytes;
-    if (full) {
-        if ((size_t)(s->height - s->row) < full) return false;
-        for (size_t r = 0; r < full; ++r) {
-            if (!process_general_row(s, b.data + r * s->bytes)) return false;
-        }
-        size_t consumed = full * s->bytes;
-        b.data += consumed;
-        b.len -= consumed;
-    }
-    if (b.len) {
-        if (s->row >= s->height) return false;
-        memcpy(s->carry, b.data, b.len);
-        s->used = b.len;
+#if defined(__AVX2__) && !defined(EMIPDF_SCALAR)
+    if (s->strip_buf[0][0] && count >= 4) return process_chunk_multi(s, raw, count, tail_need);
+#endif
+    for (int r = 0; r < count; ++r, raw += s->bytes) {
+        const bool need = r + 1 < count ? s->filter && raw[s->bytes] >= 2 : tail_need;
+        if (!(s->mode == SM_RGB8 ? process_single_row(s, raw, need) : process_general_row(s, raw))) return false;
     }
     return true;
 }
 
-static bool receive(void *ctx, Bytes b)
+// Restores the next rows of a picture and adds them up. What is complete goes to the page. The
+// last row is kept if the one behind it needs it.
+static bool reduce_rows(Image *s, const Rows *rows, int count, bool tail_need)
 {
-    Image *s = ctx;
-    if (s->mode != SM_RGB8) return receive_general(s, b);
-    const Byte *chunk_start = b.data;
-    const Byte *chunk_end = b.data + b.len;
-    if (s->used && b.len) {
-        size_t n = s->bytes - s->used;
-        if (n > b.len) n = b.len;
-        memcpy(s->carry + s->used, b.data, n);
-        s->used += n;
-        b.data += n;
-        b.len -= n;
-        if (s->used == s->bytes) {
-            bool need = s->filter && (s->row + 1 < s->height) && (b.len == 0 || b.data[0] >= 2);
-            if (!process_single_row(s, s->carry, need)) return false;
-            s->used = 0;
-        }
-    }
-    size_t full = b.len / s->bytes;
-    if (full) {
-        if ((size_t)(s->height - s->row) < full) return false;
-        int n = (int)full;
-        size_t consumed = full * s->bytes;
-        bool tail_need = s->filter && (s->row + n < s->height) && (b.len == consumed || b.data[consumed] >= 2);
-#if (defined(__AVX2__) || defined(__aarch64__)) && !defined(EMIPDF_SCALAR)
-        if (s->filter && s->comps == 3 && s->strip_buf[0][0] && n >= 4) {
-            if (!process_chunk_multi(s, b.data, n, tail_need, true)) return false;
-        } else
+#if defined(__aarch64__) && !defined(EMIPDF_SCALAR)
+    if (s->way_buf) return process_piece(s, rows, count, tail_need);
 #endif
-        {
-            for (int r = 0; r < n; ++r) {
-                bool need = s->filter && ((r + 1 < n) ? (b.data[(size_t)(r + 1) * s->bytes] >= 2) : tail_need);
-                if (!process_single_row(s, b.data + (size_t)r * s->bytes, need)) return false;
-            }
-        }
-        b.data += consumed;
-        b.len -= consumed;
+    for (int k = 0, done = 0; done < count; ++k) {
+        const int n = rows->count[k];
+        done += n;
+        const bool need = done == count ? tail_need : s->filter && row_in(rows, done, s->bytes)[0] >= 2;
+        if (!reduce_run(s, rows->at[k], n, need)) return false;
     }
-    if (b.len) {
-        if (s->row >= s->height) return false;
-        memcpy(s->carry, b.data, b.len);
-        s->used = b.len;
-    }
-    if (s->filter && s->row < s->height && s->prev >= chunk_start && s->prev < chunk_end) {
+    if (tail_need && s->prev != s->prev_buf) {
         memcpy(s->prev_buf, s->prev, s->row_bytes);
         s->prev = s->prev_buf;
     }
     return true;
-}
-
-// Helper for JPEG parallel streaming reduction (usable in both SIMD and scalar builds).
-static int jpeg_row_min_y(const Image *s, int r)
-{
-    double r0 = s->top + s->sy * r;
-    double r1 = s->top + s->sy * (r + 1);
-    double top = fmax(r0, s->bounds.y0);
-    double bot = fmin(r1, s->bounds.y1);
-    if (bot <= top) return -1;
-    return (int)floor(top);
-}
-
-static void merge_single_band(Image *s, Band *src_b, int y)
-{
-    if (!src_b->active) return;
-    size_t cn = (size_t)(s->to - s->from);
-    advance_ring(s, y);
-    Band *dst_b = &s->ring[y % s->ring_count];
-    if (!dst_b->active) {
-        dst_b->active = true;
-        memcpy(dst_b->mid + s->from, src_b->mid + s->from, cn * sizeof *dst_b->mid);
-        memcpy(dst_b->left + s->from, src_b->left + s->from, cn * sizeof *dst_b->left);
-        memcpy(dst_b->right + s->from, src_b->right + s->from, cn * sizeof *dst_b->right);
-        memcpy(dst_b->vert + s->from, src_b->vert + s->from, cn * sizeof *dst_b->vert);
-    } else {
-        for (int x = s->from; x < s->to; ++x) {
-            dst_b->mid[x].r += src_b->mid[x].r;
-            dst_b->mid[x].g += src_b->mid[x].g;
-            dst_b->mid[x].b += src_b->mid[x].b;
-            dst_b->left[x].r += src_b->left[x].r;
-            dst_b->left[x].g += src_b->left[x].g;
-            dst_b->left[x].b += src_b->left[x].b;
-            dst_b->right[x].r += src_b->right[x].r;
-            dst_b->right[x].g += src_b->right[x].g;
-            dst_b->right[x].b += src_b->right[x].b;
-            dst_b->vert[x].r += src_b->vert[x].r;
-            dst_b->vert[x].g += src_b->vert[x].g;
-            dst_b->vert[x].b += src_b->vert[x].b;
-        }
-    }
-    memset(src_b->mid + s->from, 0, cn * sizeof *src_b->mid);
-    memset(src_b->left + s->from, 0, cn * sizeof *src_b->left);
-    memset(src_b->right + s->from, 0, cn * sizeof *src_b->right);
-    memset(src_b->vert + s->from, 0, cn * sizeof *src_b->vert);
-    src_b->active = false;
-}
-
-static bool jpeg_alloc_band(Band *b, int cols)
-{
-    *b = (Band){0};
-    b->vert = mem_zero(cols, sizeof(Color));
-    b->mid = mem_zero(cols, sizeof(Sum64));
-    b->left = mem_zero(cols, sizeof(Sum64));
-    b->right = mem_zero(cols, sizeof(Sum64));
-    if (!b->vert || !b->mid || !b->left || !b->right) {
-        mem_free(b->vert);
-        mem_free(b->mid);
-        mem_free(b->left);
-        mem_free(b->right);
-        *b = (Band){0};
-        return false;
-    }
-    return true;
-}
-
-static void jpeg_free_band(Band *b)
-{
-    mem_free(b->vert);
-    mem_free(b->mid);
-    mem_free(b->left);
-    mem_free(b->right);
-    *b = (Band){0};
 }
 
 enum { JPEG_PAR_SLOTS = CODEC_JPEG_MAX_SLOTS, JPEG_SLOT_RING = 2 };
@@ -4670,7 +4306,7 @@ static bool jpeg_par_strip(void *ctx, int slot_id, int y0, int nrows, Byte *rows
     size_t cn = (size_t)(sub->to - sub->from);
     for (int i = 0; i < nrows; ++i) {
         int r = y0 + i;
-        int my = jpeg_row_min_y(sub, r);
+        int my = first_row_of(sub, r);
         if (my >= 0) {
             if (sl->head_y < 0) {
                 sl->head_y = my;
@@ -4712,10 +4348,10 @@ static bool jpeg_par_merge(void *ctx, int slot_id, int y0, int nrows)
     JpegParSlot *sl = &pc->slots[slot_id];
     if (sl->sub.flushed_any) s->flushed_any = true;
     if (sl->head_y >= 0) {
-        if (sl->head_saved) merge_single_band(s, &sl->head_band, sl->head_y);
+        if (sl->head_saved) merge_band(s, &sl->head_band, sl->head_y);
         for (int k = 0; k < JPEG_SLOT_RING; ++k) {
             int y = sl->sub.ring_base + k;
-            merge_single_band(s, &sl->sub.ring[y % JPEG_SLOT_RING], y);
+            merge_band(s, &sl->sub.ring[y % JPEG_SLOT_RING], y);
         }
         sl->head_y = -1;
         sl->head_saved = false;
@@ -5145,7 +4781,7 @@ static bool jpeg_vpar_strip(void *ctx, int slot_id, int y0, int nrows, Byte *row
     for (int i = 0; i < nrows; ++i) {
         int r = y0 + i;
         if (r >= sub->height) return false;
-        int my = jpeg_row_min_y(sub, r);
+        int my = first_row_of(sub, r);
         if (my >= 0) {
             if (sl->head_y < 0) {
                 sl->head_y = my;
@@ -5283,8 +4919,8 @@ static bool jpeg_rows(Image *s, Bytes data, int color_transform, Pool *pool)
         sl->sub.ring_base = -1;
         sl->head_y = -1;
         sl->sub.horizontal = NULL;
-        ok = jpeg_alloc_band(&sl->head_band, s->cols_count);
-        for (int k = 0; ok && k < JPEG_SLOT_RING; ++k) ok = jpeg_alloc_band(&sl->ring[k], s->cols_count);
+        ok = open_band(&sl->head_band, s->cols_count, false);
+        for (int k = 0; ok && k < JPEG_SLOT_RING; ++k) ok = open_band(&sl->ring[k], s->cols_count, false);
     }
     if (ok) {
         ok = codec_decode_jpeg_stream(data, s->jpeg_orig_w, s->jpeg_orig_h, s->raw_comps, color_transform, &opts,
@@ -5292,444 +4928,341 @@ static bool jpeg_rows(Image *s, Bytes data, int color_transform, Pool *pool)
     }
     for (int i = 0; i < pc->nslots; ++i) {
         JpegParSlot *sl = &pc->slots[i];
-        jpeg_free_band(&sl->head_band);
-        for (int k = 0; k < JPEG_SLOT_RING; ++k) jpeg_free_band(&sl->ring[k]);
+        close_band(&sl->head_band);
+        for (int k = 0; k < JPEG_SLOT_RING; ++k) close_band(&sl->ring[k]);
     }
     mem_free(pc);
     return ok;
 }
 
+// A large picture is read in pieces. A piece has the rows of one chunk of data, from the first one that does
+// not need the row above to the next such row in the chunk behind. Threads restore its rows, add them up and
+// paint the rows of the page that belong to it alone. Only the first and the last ones it shares with others.
+enum { MOST_PIECES = 16, PIECE_BANDS = 4, CREW_BYTES = 96 << 20 };
+
+typedef struct Piece Piece;
+struct Piece {
+    Ticket ticket;
+    Image sub;  // the picture, with a desk of its own
+    Rows rows;
+    int first, count;
+    int last_y;             // the last row of the page
+    Band kept;              // the sums for the first one
+    Piece *after;           // the piece before, if the first row needs the last one of that
+    bool tail_need;
+    Byte *seam;  // two rows that lie across the ends of chunks
+    Bytes chunk;
+    Buffer memory;
+};
+
+typedef struct {
+    Image *s;
+    Pool *pool;
+    FlateFlow *flow;  // takes back the memory of chunks, or
+    bool mapped;      // they are parts of the file
+    Piece *piece, *open;  // the open one waits for the next chunk
+    int size, head, tail, count;
+    Buffer spare[MOST_PIECES];  // memory for a decoder that has no flow
+    int spares;
+} Crew;
+
+// The memory in which a thread restores rows and adds them up.
+static bool open_desk(Image *s, int bands)
+{
+    const size_t row = s->row_bytes + 64, w = (size_t)s->width;
+    s->ring_count = bands;
+    s->ring = mem_zero((size_t)bands, sizeof *s->ring);
+    bool ok = s->ring != NULL;
+    for (int k = 0; ok && k < bands; ++k) ok = open_band(s->ring + k, (size_t)s->cols_count, s->has_ckey);
+    s->cur_buf = mem_new(row, 1);
+    s->prev_buf = mem_new(row, 1);
+    ok = ok && s->cur_buf && s->prev_buf;
+    if (s->mode == SM_RGB8) ok = (s->horizontal = mem_new((size_t)s->cols_count, sizeof *s->horizontal)) && ok;
+    if (s->mode == SM_U16) ok = (s->u16_buf = mem_new(w * (size_t)s->comps + 16, sizeof *s->u16_buf)) && ok;
+    if (s->mode == SM_SUB8 || s->mode == SM_INDEXED || s->mode == SM_CONVERT_8)
+        ok = (s->unpack_buf = mem_new(w * (size_t)s->comps + 64, 1)) && ok;
+#if (defined(__AVX2__) || defined(__aarch64__)) && !defined(EMIPDF_SCALAR)
+    if (s->mode != SM_RGB8 || !s->filter || s->comps != 3 || row > (256u << 10)) return ok;
+    for (int k = 0; ok && k < MAX_POOL; ++k)
+        for (int i = 0; i < 2; ++i) ok = (s->strip_buf[k][i] = mem_new(row, 1)) && ok;
+#endif
 #if defined(__aarch64__) && !defined(EMIPDF_SCALAR)
+    ok = (s->way_buf = mem_new(WAY_BYTES, 1)) && ok;
+    if (narrow_columns(s)) ok = (s->tall = mem_zero((size_t)bands, tall_size(s) * sizeof *s->tall)) && ok;
+#endif
+    return ok;
+}
+
+static void close_desk(Image *s)
+{
+    for (int k = 0; s->ring && k < s->ring_count; ++k) close_band(s->ring + k);
+    mem_free(s->ring);
+    mem_free(s->cur_buf);
+    mem_free(s->prev_buf);
+    mem_free(s->horizontal);
+    mem_free(s->u16_buf);
+    mem_free(s->unpack_buf);
+    for (int k = 0; k < MAX_POOL; ++k)
+        for (int i = 0; i < 2; ++i) mem_free(s->strip_buf[k][i]);
+    mem_free(s->way_buf);
+    mem_free(s->tall);
+}
+
+static bool open_piece_desk(Piece *p, const Image *s)
+{
+    p->sub = *s;
+    p->sub.ring = NULL;
+    p->sub.cur_buf = p->sub.prev_buf = p->sub.unpack_buf = p->sub.way_buf = NULL;
+    p->sub.horizontal = NULL;
+    p->sub.u16_buf = p->sub.tall = NULL;
+    memset(p->sub.strip_buf, 0, sizeof p->sub.strip_buf);
+    p->sub.kept = &p->kept;
+    p->seam = mem_new(2 * s->bytes + 64, 1);
+    return open_desk(&p->sub, PIECE_BANDS) && open_band(&p->kept, (size_t)s->cols_count, s->has_ckey) && p->seam;
+}
+
+static void let_go(Crew *c, Bytes chunk, Buffer *memory)
+{
+    if (c->mapped && chunk.len) mem_past(chunk.data, chunk.len);
+    if (c->flow || !memory->data || c->spares == MOST_PIECES) flate_recycle(c->flow, memory);
+    else {
+        c->spare[c->spares++] = *memory;
+        *memory = (Buffer){0};
+    }
+}
+
+static void dismiss(Crew *c)
+{
+    for (int i = 0; i < c->size; ++i) {
+        Piece *p = c->piece + i;
+        close_desk(&p->sub);
+        close_band(&p->kept);
+        mem_free(p->seam);
+        discard(&p->memory);
+    }
+    while (c->spares) discard(&c->spare[--c->spares]);
+    mem_free(c->piece);
+    c->piece = NULL;
+    c->size = 0;
+}
+
+// Without a crew this thread does everything.
+static void hire(Crew *c)
+{
+    const Image *s = c->s;
+    const int threads = pool_threads(c->pool);
+    // Restored and added up at once, rows need less time than their data. Others are converted besides.
+    int size = s->mode == SM_RGB8 ? 6 : threads + 2;
+    const size_t desk = 24 * s->row_bytes + (PIECE_BANDS + 1) * (size_t)s->cols_count * 4 * sizeof(Sum64);
+    if (size > MOST_PIECES) size = MOST_PIECES;
+    if ((size_t)size > CREW_BYTES / desk) size = (int)(CREW_BYTES / desk);
+    if (threads < 2 || size < 2 || !(c->piece = mem_zero((size_t)size, sizeof *c->piece))) return;
+    c->size = size;
+    for (int i = 0; i < size; ++i)
+        if (!open_piece_desk(c->piece + i, s)) {
+            dismiss(c);
+            return;
+        }
+}
+
 static bool piece_job(void *ctx, int index, int slot)
 {
     (void)index;
     (void)slot;
-    AsyncSlot *sl = ctx;
-    const bool ok = process_piece(&sl->sub, &sl->rows, sl->mid_count, sl->tail_need, sl->sub.kept != NULL);
-    sl->mid_y0 = sl->sub.ring_base;  // the rows of the page before it are painted
+    Piece *p = ctx;
+    return reduce_rows(&p->sub, &p->rows, p->count, p->tail_need);
+}
+
+// The oldest piece is done. What it shares with others goes to the sums of the picture.
+static bool retire(Crew *c)
+{
+    Piece *p = c->piece + c->head;
+    const bool ok = receive_ticket(c->pool, &p->ticket);
+    let_go(c, p->chunk, &p->memory);
+    if (ok) {
+        merge_band(c->s, &p->kept, p->sub.kept_y);
+        for (int y = p->sub.ring_base; y <= p->last_y; ++y) merge_band(c->s, p->sub.ring + y % PIECE_BANDS, y);
+    }
+    c->head = (c->head + 1) % c->size;
+    --c->count;
     return ok;
 }
 
-static void extend_piece(AsyncSlot *sl, const Byte *at, int count)
+// Hands the open piece to a thread.
+static bool close_piece(Crew *c, bool tail_need)
 {
-    int k = 0;
-    if (count <= 0) return;
-    while (sl->rows.count[k]) ++k;
-    sl->rows.at[k] = at;
-    sl->rows.count[k] = count;
-    sl->mid_count += count;
-}
-
-// Hand a piece to a worker. If it has more rows of the page than there are sums, the worker
-// paints them itself. Only the first and the last ones also belong to other pieces.
-static bool close_piece(Image *s, AsyncState *as, FlateFlow *flow, AsyncSlot *sl, bool tail_need)
-{
-    int y0 = -1, y1 = -1;
-    rows_y_span(s, sl->first, sl->first + sl->mid_count, &y0, &y1);
-    const bool many = y0 >= 0 && y1 - y0 >= ASYNC_BANDS;
-    sl->tail_need = tail_need;
-    sl->head_y0 = sl->head_y1 = many ? y0 : -1;
-    sl->tail_y0 = -1;
-    sl->mid_y1 = y1;
-    sl->sub = *s;
-    sl->sub.row = sl->first;
-    sl->sub.prev = NULL;
-    sl->sub.ring = sl->mid_ring;
-    sl->sub.ring_count = ASYNC_BANDS;
-    sl->sub.ring_base = y0;
-    sl->sub.kept = many ? &sl->head_ring[y0 % ASYNC_EDGE_BANDS] : NULL;
-    sl->sub.kept_y = y0;
-    sl->sub.horizontal = sl->horiz;
-    sl->sub.cur_buf = sl->cur_buf;
-    sl->sub.prev_buf = sl->prev_buf;
-    sl->sub.way_buf = sl->way_buf;
-    sl->sub.tall = sl->tall;
-    memcpy(sl->sub.strip_buf, sl->strip_buf, sizeof sl->strip_buf);
-    as->tail = (as->tail + 1) % ASYNC_SLOTS;
-    ++as->count;
-    submit(as->pool, &sl->tk, piece_job, sl, 0, true);
-    if (!tail_need) return true;
-    // Whoever needs the last row waits for it.
-    if (!async_drain(s, as, flow)) return false;
-    memcpy(s->prev_buf, sl->sub.prev, s->row_bytes);
-    s->prev = s->prev_buf;
+    Piece *p = c->open;
+    Image *s = &p->sub;
+    c->open = NULL;
+    p->tail_need = tail_need;
+    s->row = p->first;
+    s->prev = NULL;
+    if (p->after) {
+        if (!receive_ticket(c->pool, &p->after->ticket)) return false;
+        memcpy(s->prev_buf, p->after->sub.prev, s->row_bytes);
+        s->prev = s->prev_buf;
+    }
+    int r = p->first, end = p->first + p->count;
+    while (r < end && first_row_of(s, r) < 0) ++r;
+    while (r < end && last_row_of(s, end - 1) < 0) --end;
+    s->ring_base = s->kept_y = r < end ? first_row_of(s, r) : 0;
+    p->last_y = r < end ? last_row_of(s, end - 1) : -1;
+    c->tail = (c->tail + 1) % c->size;
+    ++c->count;
+    submit(c->pool, &p->ticket, piece_job, p, 0, true);
     return true;
 }
 
-// A binary stream in pieces: each from a row that does not need the one above to the next
-// such row in the chunk that follows, so all rows are restored by the workers.
-// Without such rows they are restored here, chunk by chunk. Takes over the memory.
-static bool stream_piece(Image *s, AsyncState *as, FlateFlow *flow, Bytes part, Buffer *memory)
+static void extend(Piece *p, const Byte *raw, int count)
 {
-    const Byte *rest = part.data;
-    size_t left = part.len;
-    int seam = 0;
+    int k = 0;
+    if (count <= 0) return;
+    while (p->rows.count[k]) ++k;
+    p->rows.at[k] = raw;
+    p->rows.count[k] = count;
+    p->count += count;
+}
+
+// If all rows of a chunk need the one above, this thread restores them where they lie, and the others
+// can share the rest of the work.
+static bool restore_rows(Crew *c, const Rows *rows, int count)
+{
+    Image *s = c->s;
+    if (!s->prev) {
+        Piece *before = c->open;
+        if (!before || !close_piece(c, true) || !receive_ticket(c->pool, &before->ticket)) return false;
+        memcpy(s->prev_buf, before->sub.prev, s->row_bytes);
+        s->prev = s->prev_buf;
+    }
+    const int step = (s->raw_comps * s->bpc + 7) / 8;
+    const Byte *above = s->prev;
+    for (int r = 0; r < count; ++r) {
+        Byte *row = (Byte *)row_in(rows, r, s->bytes);
+        if (!predict_row(row + 1, above, s->row_bytes, step, row[0])) return false;
+        row[0] = 0;
+        above = row + 1;
+    }
+    memcpy(s->prev_buf, above, s->row_bytes);
+    return true;
+}
+
+// Rows of one chunk, the first of them perhaps across its beginning. Those in front of the first one that
+// stands alone belong to the piece before. If there is none, the next piece goes on where that one ends.
+static bool share_rows(Crew *c, const Rows *rows, int count, Bytes *chunk, Buffer *memory)
+{
+    Image *s = c->s;
+    const int seam = rows->count[0];
+    int from = 0;
+    for (; from < count && s->filter && s->row + from; ++from) {
+        const Byte kind = row_in(rows, from, s->bytes)[0];
+        if (kind > 4) return false;
+        if (kind <= 1) break;
+    }
+    if (from == count && s->mode != SM_RGB8) {
+        if (!restore_rows(c, rows, count)) return false;
+        from = 0;
+    } else s->prev = NULL;
+    Piece *before = NULL, *open = c->open;
+    if (open) {
+        if (from == count) {
+            before = open;
+            from = 0;
+        } else if (from) {
+            if (seam) extend(open, memcpy(open->seam + s->bytes, rows->at[0], s->bytes), 1);
+            extend(open, rows->at[1], from - seam);
+        }
+        s->row += from;
+        if (!close_piece(c, before != NULL)) return false;
+    } else if (from) return false;
+    if (c->count == c->size && !retire(c)) return false;
+    Piece *p = c->open = c->piece + c->tail;
+    p->after = before;
+    p->first = s->row;
+    p->count = 0;
+    p->rows = (Rows){0};
+    p->chunk = *chunk;
+    p->memory = *memory;
+    *chunk = (Bytes){0};
+    *memory = (Buffer){0};
+    if (seam && !from) extend(p, memcpy(p->seam, rows->at[0], s->bytes), 1);
+    const int skip = from > seam ? from - seam : 0;
+    extend(p, rows->at[1] + (size_t)skip * s->bytes, rows->count[1] - skip);
+    s->row += count - from;
+    return true;
+}
+
+// Takes the next bytes of the data, and the memory in which they lie.
+static bool take_chunk(Crew *c, Bytes chunk, Buffer *memory)
+{
+    Image *s = c->s;
+    const Byte *raw = chunk.data;
+    size_t left = chunk.len;
+    bool seam = false, ok = true;
+    while (ok && c->count && ready(c->pool, &c->piece[c->head].ticket)) ok = retire(c);
     if (s->used) {
         const size_t n = s->bytes - s->used < left ? s->bytes - s->used : left;
-        memcpy(s->carry + s->used, rest, n);
+        memcpy(s->carry + s->used, raw, n);
         s->used += n;
-        rest += n;
+        raw += n;
         left -= n;
         seam = s->used == s->bytes;
         if (seam) s->used = 0;
     }
-    const int n = (int)(left / s->bytes), rows = seam + n;
-    // The rows of this chunk: one across its beginning, those in it, and a part of one.
-    bool ok = rows <= s->height - s->row;
-    int from = -1;
-    for (int k = 0; ok && k < rows && from < 0; ++k) {
-        const Byte kind = k < seam ? s->carry[0] : rest[(size_t)(k - seam) * s->bytes];
-        if (kind > 4) ok = false;
-        else if (kind <= 1 || s->row + k == 0) from = k;
+    const size_t whole = left / s->bytes, part = left % s->bytes;
+    ok = ok && whole + seam + (part != 0) <= (size_t)(s->height - s->row);
+    const int count = ok ? (int)whole + seam : 0;
+    const Rows rows = {{s->carry, raw}, {seam, count - seam}};
+    const Byte *behind = raw + whole * s->bytes;
+    if (count && c->size) ok = share_rows(c, &rows, count, &chunk, memory);
+    else if (count) ok = reduce_rows(s, &rows, count, s->filter && s->row + count < s->height && (!part || behind[0] >= 2));
+    if (ok && part) {
+        memcpy(s->carry, behind, part);
+        s->used = part;
     }
-    const Byte *part_row = rest + (size_t)n * s->bytes;
-    const size_t part_len = left - (size_t)n * s->bytes;
-    const int before = from < 0 ? rows : from;  // rows that belong to the piece before
-    if (ok && as->open && rows) {
-        AsyncSlot *open = as->open;
-        as->open = NULL;
-        if (from < 0) ok = close_piece(s, as, flow, open, true);
-        else {
-            if (seam && before) {
-                memcpy(open->seam + s->bytes, s->carry, s->bytes);
-                extend_piece(open, open->seam + s->bytes, 1);
-            }
-            extend_piece(open, rest, before - (seam && before));
-            s->row += before;
-            ok = close_piece(s, as, flow, open, false);
-        }
-        if (ok && from >= 0) goto next;
-    }
-    if (ok && !as->open && before) {
-        // The first row needs the one above, which was the last to be restored.
-        const bool need = from < 0 && s->row + rows < s->height && (!part_len || part_row[0] >= 2);
-        ok = process_piece(s, &(Rows){{s->carry, rest}, {seam, before - seam}}, before, need, true);
-    }
-next:
-    if (ok && from >= 0) {
-        if (as->count == ASYNC_SLOTS) ok = async_retire_oldest(s, as, flow);
-        AsyncSlot *open = as->open = &as->slots[as->tail];
-        open->first = s->row;
-        open->mid_count = 0;
-        open->rows = (Rows){0};
-        open->memory = *memory;
-        *memory = (Buffer){0};
-        if (seam && !from) {
-            memcpy(open->seam, s->carry, s->bytes);
-            extend_piece(open, open->seam, 1);
-        }
-        const int skip = from > seam ? from - seam : 0;
-        extend_piece(open, rest + (size_t)skip * s->bytes, n - skip);
-        s->row += rows - from;
-    }
-    if (ok && part_len) {
-        ok = s->row < s->height;
-        memcpy(s->carry, part_row, part_len);
-        s->used = part_len;
-    }
-    let_go(as, flow, memory);
+    let_go(c, chunk, memory);
     return ok;
 }
 
-static bool last_piece(Image *s, AsyncState *as, FlateFlow *flow, bool ok)
+static bool take_over_chunk(void *ctx, Bytes chunk, Buffer *memory)
 {
-    AsyncSlot *open = as->open;
-    as->open = NULL;
-    if (open && ok) return close_piece(s, as, flow, open, false);
-    if (open) let_go(as, flow, &open->memory);
-    return ok;
-}
-
-static bool stream_pieces(Image *s, AsyncState *as, FlateFlow *flow, int count)
-{
-    bool ok = true;
-    for (int i = 0; ok && i < count; ++i) {
-        Bytes part = {0};
-        Buffer memory = {0};
-        ok = async_retire_ready(s, as, flow) && flate_borrow(flow, &part, &memory) &&
-             stream_piece(s, as, flow, part, &memory);
-    }
-    return last_piece(s, as, flow, ok);
-}
-
-// Do some of the rows not need the one above, so that threads can share them?
-static bool rows_apart(const Image *s, Bytes part)
-{
-    int n = 0, apart = 0;
-    for (size_t at = s->bytes; at < part.len; at += s->bytes, ++n) apart += part.data[at] <= 1;
-    return apart && apart >= n / 16;
-}
-#endif
-
-// This thread unpacks a stream. Others restore its rows and add them up, in pieces if they can,
-// or else chunk by chunk, always the one before the last that was unpacked.
-typedef struct {
-    Image *s;
-    Pool *pool;
-    bool begun, pieces, failed;
-#if defined(__aarch64__) && !defined(EMIPDF_SCALAR)
-    AsyncState as;
-#endif
-    Bytes part;
-    Buffer memory;
-    Ticket ticket;
-} Behind;
-
-static bool receive_part(void *ctx, int index, int slot)
-{
-    (void)index;
-    (void)slot;
-    Behind *b = ctx;
-    return receive(b->s, b->part);
-}
-
-static bool hand_on(void *ctx, Bytes part, Buffer *memory)
-{
-    Behind *b = ctx;
+    Crew *c = ctx;
     Buffer mine = *memory;
+    if (!chunk.len) return true;
     *memory = (Buffer){0};
-#if defined(__aarch64__) && !defined(EMIPDF_SCALAR)
-    AsyncState *as = &b->as;
-    if (!b->begun) b->pieces = rows_apart(b->s, part) && async_init(as, b->pool, b->s);
-    b->begun = true;
-    if (b->pieces) {
-        bool ok = !b->failed && async_retire_ready(b->s, as, NULL);
-        if (part.len && as->spares) *memory = as->spare[--as->spares];
-        if (part.len && ok) ok = stream_piece(b->s, as, NULL, part, &mine);
-        else if (part.len) discard(&mine);
-        else {
-            *memory = mine;
-            ok = last_piece(b->s, as, NULL, ok);
-            ok = async_drain(b->s, as, NULL) && ok;
-            async_destroy(as);
-        }
-        b->failed = !ok;
-        return ok;
-    }
-#endif
-    const bool ok = !b->part.len || receive_ticket(b->pool, &b->ticket);
-    b->part = ok ? part : (Bytes){0};
-    *memory = part.len ? b->memory : mine;
-    if (!part.len) discard(&b->memory);
-    else b->memory = mine;
-    if (b->part.len) submit(b->pool, &b->ticket, receive_part, b, 0, true);
+    const bool ok = take_chunk(c, chunk, &mine);
+    if (c->spares) *memory = c->spare[--c->spares];
     return ok;
 }
 
-// Keep PNG row prediction in stream order while workers inflate later
-// chunks. A speculative split can fail late. Preserve the underlying
-// pixels so the serial decoder can then restart from the original image.
-static bool compressed_rows(Pool *pool, Image *s, Bytes input, size_t size)
+// The rows of a picture from its data, which are compressed or not.
+static bool stream_rows(Image *s, Pool *pool, Bytes data, bool compressed)
 {
-    size_t canvas = (size_t)s->im->w * s->im->h * 3;
-    int count = 0;
-    size_t n_parts = input.len >> 21;
-    if (n_parts < 2) n_parts = 2;
-    bool allow_window = input.len >= (4u << 20) && canvas <= (64u << 20) && (size / n_parts) <= (16u << 20);
-    Byte *saved = allow_window ? mem_new(canvas, 1) : NULL;
-    FlateFlow *flow = saved ? flate_window(input, size, pool, &count) : NULL;
-    if (flow) {
-        memcpy(saved, s->im->data, canvas);
-        bool ok = true;
-#if (defined(__AVX2__) || defined(__aarch64__)) && !defined(EMIPDF_SCALAR)
-        AsyncState as = {0};
-        if (async_init(&as, pool, s)) {
-#if !defined(__AVX2__)
-            ok = stream_pieces(s, &as, flow, count);
-#else
-            for (int i = 0; i < count && ok; ++i) {
-                if (!async_retire_ready(s, &as, flow)) {
-                    ok = false;
-                    break;
-                }
-                if (as.count == ASYNC_SLOTS && !async_retire_oldest(s, &as, flow)) {
-                    ok = false;
-                    break;
-                }
-                Bytes part = {0};
-                Buffer memory = {0};
-                if (!flate_borrow(flow, &part, &memory)) {
-                    ok = false;
-                    break;
-                }
-                // Dispatch the chunk's independent middle rows asynchronously to a pool worker.
-                if (s->used && s->used + part.len < s->bytes) {
-                    memcpy(s->carry + s->used, part.data, part.len);
-                    s->used += part.len;
-                    flate_recycle(flow, &memory);
-                } else {
-                    bool has_carry = s->used > 0;
-                    size_t carry_take = has_carry ? (s->bytes - s->used) : 0;
-                    const Byte *rem = part.data + carry_take;
-                    size_t rem_len = part.len - carry_take;
-                    size_t full = rem_len / s->bytes;
-                    int n = (int)full;
-                    size_t tail_bytes = rem_len - full * s->bytes;
-                    int start_after = s->row + (has_carry ? 1 : 0);
-                    int first_indep = -1, last_indep = n;
-                    bool tail_need = false;
-                    if (full && (size_t)(s->height - start_after) >= full) {
-                        tail_need = (start_after + n < s->height) && (tail_bytes == 0 || rem[full * s->bytes] >= 2);
-                        if (start_after == 0) first_indep = 0;
-                        else {
-                            for (int r = 0; r < n; ++r) {
-                                Byte fk = rem[(size_t)r * s->bytes];
-                                if (fk > 4) {
-                                    first_indep = -2;
-                                    break;
-                                }
-                                if (fk <= 1) {
-                                    first_indep = r;
-                                    break;
-                                }
-                            }
-                        }
-                        if (first_indep >= 0 && tail_need) {
-                            last_indep = first_indep;
-                            for (int r = n - 1; r >= first_indep; --r) {
-                                Byte fk = rem[(size_t)r * s->bytes];
-                                if (fk > 4) {
-                                    first_indep = -2;
-                                    break;
-                                }
-                                if (fk <= 1) {
-                                    last_indep = r;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    int mid_count = first_indep >= 0 ? (last_indep - first_indep) : 0;
-                    int hy0 = -1, hy1 = -1, my0 = -1, my1 = -1, ty0 = -1, ty1 = -1;
-                    bool can_async = false;
-                    if (mid_count >= 8) {
-                        rows_y_span(s, s->row, start_after + first_indep, &hy0, &hy1);
-                        rows_y_span(s, start_after + first_indep, start_after + last_indep, &my0, &my1);
-                        rows_y_span(s, start_after + last_indep, start_after + n, &ty0, &ty1);
-                        can_async = (hy0 < 0 || hy1 - hy0 < ASYNC_EDGE_BANDS) && (my0 < 0 || my1 - my0 < ASYNC_BANDS) &&
-                                    (ty0 < 0 || ty1 - ty0 < ASYNC_EDGE_BANDS);
-                    }
-                    if (!can_async) {
-                        ok = async_drain(s, &as, flow) && receive(s, part);
-                        flate_recycle(flow, &memory);
-                    } else {
-                        AsyncSlot *sl = &as.slots[as.tail];
-                        sl->memory = memory;
-                        sl->head_y0 = hy0;
-                        sl->head_y1 = hy1;
-                        sl->mid_y0 = my0;
-                        sl->mid_y1 = my1;
-                        sl->tail_y0 = ty0;
-                        sl->tail_y1 = ty1;
-
-                        // 1. Head rows (carry + 0..first_indep-1) on owner thread into sl->head_ring.
-                        Image him = *s;
-                        him.ring = sl->head_ring;
-                        him.ring_count = ASYNC_EDGE_BANDS;
-                        him.ring_base = hy0 >= 0 ? hy0 : 0;
-                        if (has_carry) {
-                            memcpy(s->carry + s->used, part.data, carry_take);
-                            s->used = 0;
-                            bool need_c = first_indep > 0;
-                            ok = process_single_row_ex(&him, s->carry, need_c, false);
-                        }
-                        for (int r = 0; ok && r < first_indep; ++r) {
-                            bool need_r = (r + 1 < first_indep) && (rem[(size_t)(r + 1) * s->bytes] >= 2);
-                            ok = process_single_row_ex(&him, rem + (size_t)r * s->bytes, need_r, false);
-                        }
-                        s->prev_buf = him.prev_buf;
-                        s->cur_buf = him.cur_buf;
-
-                        // 2. Tail rows (last_indep..n-1) on owner thread into sl->tail_ring for next chunk's prev.
-                        if (ok && last_indep < n) {
-                            Image tim = *s;
-                            tim.row = start_after + last_indep;
-                            tim.prev = NULL;
-                            tim.ring = sl->tail_ring;
-                            tim.ring_count = ASYNC_EDGE_BANDS;
-                            tim.ring_base = ty0 >= 0 ? ty0 : 0;
-                            for (int r = last_indep; ok && r < n; ++r) {
-                                bool need_r = (r + 1 < n) ? (rem[(size_t)(r + 1) * s->bytes] >= 2) : tail_need;
-                                ok = process_single_row_ex(&tim, rem + (size_t)r * s->bytes, need_r, false);
-                            }
-                            s->prev_buf = tim.prev_buf;
-                            s->cur_buf = tim.cur_buf;
-                            if (ok && tail_need && tim.prev) {
-                                if (tim.prev != s->prev_buf) memcpy(s->prev_buf, tim.prev, s->row_bytes);
-                                s->prev = s->prev_buf;
-                            } else {
-                                s->prev = NULL;
-                            }
-                        } else if (ok) {
-                            s->prev = NULL;
-                        }
-                        s->row = start_after + n;
-                        if (ok && tail_bytes) {
-                            if (s->row >= s->height) ok = false;
-                            else {
-                                memcpy(s->carry, rem + full * s->bytes, tail_bytes);
-                                s->used = tail_bytes;
-                            }
-                        }
-                        if (!ok) {
-                            flate_recycle(flow, &memory);
-                            break;
-                        }
-                        // 3. Submit independent middle rows to pool worker.
-                        sl->sub = *s;
-                        sl->sub.row = start_after + first_indep;
-                        sl->sub.prev = NULL;
-                        sl->sub.ring = sl->mid_ring;
-                        sl->sub.ring_count = ASYNC_BANDS;
-                        sl->sub.ring_base = my0 >= 0 ? my0 : 0;
-                        sl->sub.horizontal = sl->horiz;
-                        sl->sub.cur_buf = sl->cur_buf;
-                        sl->sub.prev_buf = sl->prev_buf;
-                        sl->sub.way_buf = sl->way_buf;
-                        for (int k = 0; k < MAX_POOL; ++k) {
-                            sl->sub.strip_buf[k][0] = sl->strip_buf[k][0];
-                            sl->sub.strip_buf[k][1] = sl->strip_buf[k][1];
-                        }
-                        sl->mid_base = rem + (size_t)first_indep * s->bytes;
-                        sl->mid_count = mid_count;
-                        as.tail = (as.tail + 1) % ASYNC_SLOTS;
-                        ++as.count;
-                        submit(pool, &sl->tk, async_slot_job, sl, 0, true);
-                    }
-                }
-            }
-#endif
-            ok = async_drain(s, &as, flow) && ok;
-            async_destroy(&as);
-        } else
-#endif
-        {
-            for (int i = 0; i < count && ok; ++i) {
-                Bytes part = {0};
-                Buffer memory = {0};
-                ok = flate_borrow(flow, &part, &memory) && receive(s, part);
-                flate_recycle(flow, &memory);
-            }
-        }
-        ok = flate_end(flow) && ok;
-        if (ok) {
-            mem_free(saved);
-            return true;
-        }
-        memcpy(s->im->data, saved, canvas);
-        s->row = 0;
-        s->used = 0;
-        s->prev = NULL;
-        reset_bands(s);
+    enum { FLOW = 4 << 20, SLICE = 8 << 20, HUGE = 32 << 20 };
+    const size_t size = s->bytes * (size_t)s->height;
+    if (!compressed && data.len != size) return false;
+    FlateFlow *flow = compressed && data.len >= FLOW ? flate_window(data, size, pool) : NULL;
+    const bool brief = !flow && pool_mine(pool) && begin_brief(pool);
+    Crew c = {.s = s, .pool = flow || brief ? pool : NULL, .flow = flow, .mapped = !compressed && size >= HUGE};
+    bool ok = true;
+    hire(&c);
+    for (bool more = flow != NULL; ok && more;) {
+        Bytes chunk = {0};
+        Buffer memory = {0};
+        ok = flate_borrow(flow, &chunk, &memory);
+        more = ok && chunk.len;
+        if (more) ok = take_chunk(&c, chunk, &memory);
     }
-    mem_free(saved);
-    bool ok;
-    if (pool_mine(pool) && begin_brief(pool)) {
-        Behind behind = {.s = s, .pool = pool};
-        ok = flate_give(input, hand_on, &behind, size);
-        (void)finish_stream(pool);
-    } else ok = flate_send(input, receive, s, size);
-    if (input.len >= (32u << 20)) mem_past(input.data, input.len);
+    if (compressed && !flow) ok = flate_give(data, take_over_chunk, &c, size);
+    for (size_t at = 0; !compressed && ok && at < size; at += SLICE) {
+        Buffer none = {0};
+        ok = take_chunk(&c, (Bytes){data.data + at, size - at < SLICE ? size - at : SLICE}, &none);
+    }
+    if (c.open && ok) ok = close_piece(&c, false);
+    while (c.count) ok = retire(&c) && ok;
+    if (flow) ok = flate_end(flow) && ok;
+    if (brief) (void)finish_stream(pool);
+    dismiss(&c);
+    if (compressed && !flow && data.len >= HUGE) mem_past(data.data, data.len);
     return ok;
 }
 
@@ -6053,10 +5586,20 @@ static bool try_stream_rgb8(File *file, Frame *im, const Placed *op, bool bare, 
             mem_free(extra);
             return false;
         }
-    } else if (!stream_bytes(file, d, &raw, &compressed, &params)) {
-        codec_icc_release(icc);
-        mem_free(extra);
-        return false;
+    } else {
+        Payload packing;
+        bool ok = stream_open(file, d, &packing) && stream_front(file, &packing) &&
+                  (stream_plain(&packing) || packing.filter[0].kind == BY_FLATE);
+        raw = packing.data;
+        inner = packing.own;
+        compressed = packing.count;
+        if (compressed) params = packing.filter[0].params;
+        if (!ok) {
+            discard(&inner);
+            codec_icc_release(icc);
+            mem_free(extra);
+            return false;
+        }
     }
     Obj pred = get(file, params, "Predictor");
     if (pred.kind && pred.num != 1) {
@@ -6128,53 +5671,18 @@ static bool try_stream_rgb8(File *file, Frame *im, const Placed *op, bool bare, 
     if (s.ring_base < 0) s.ring_base = 0;
     s.row_bytes = is_jpeg ? ((size_t)s.width * (size_t)s.comps) : ((w * (size_t)s.raw_comps * (size_t)bpc + 7) / 8);
     s.bytes = s.row_bytes + s.filter;
-    size_t size = s.bytes * h;
     bool use_vband = is_jpeg && s.row_bytes <= 65536 && s.sy >= 0.005;
     s.ring_count = is_jpeg ? 2 : (s.mode == SM_RGB8 && cols <= 2048 ? 8 : 2);
-    bool need_unpack = (s.mode == SM_SUB8) || (s.mode == SM_INDEXED && bpc < 8) ||
-                       (s.mode == SM_CONVERT_8 && (s.is_cmyk || s.icc != NULL));
-    size_t unpack_bytes = s.mode == SM_INDEXED ? w : w * (size_t)s.comps;
-    if (!is_jpeg) {
-        s.carry = mem_new(s.bytes + 64, 1);
-        s.cur_buf = mem_new(s.row_bytes + 64, 1);
-        s.prev_buf = mem_new(s.row_bytes + 64, 1);
-        s.zero = (s.mode == SM_RGB8 && s.filter) ? mem_zero(s.row_bytes + 64, 1) : NULL;
-        s.horizontal = (s.mode == SM_RGB8) ? mem_new(cols, sizeof *s.horizontal) : NULL;
-        if (s.mode == SM_U16) s.u16_buf = mem_new(w * (size_t)s.comps + 16, sizeof(uint16_t));
-        if (need_unpack) s.unpack_buf = mem_new(unpack_bytes + 64, 1);
-    }
     s.cols = mem_new(cols, sizeof *s.cols);
-    s.ring = use_vband ? NULL : mem_zero(s.ring_count, sizeof *s.ring);
-    bool ok = (is_jpeg || (s.carry && s.cur_buf && s.prev_buf && (!(s.mode == SM_RGB8 && s.filter) || s.zero) &&
-                           (s.mode != SM_RGB8 || s.horizontal) && (s.mode != SM_U16 || s.u16_buf) &&
-                           (!need_unpack || s.unpack_buf))) &&
-              s.cols && (use_vband || s.ring);
-    if (ok && s.mode == SM_RGB8 && s.filter && s.comps == 3 && h >= 16 && w * h >= (1u << 18) &&
-        s.row_bytes <= (256u << 10)) {
-        for (int k = 0; k < MAX_POOL && ok; ++k) {
-            s.strip_buf[k][0] = mem_new(s.row_bytes + 64, 1);
-            s.strip_buf[k][1] = mem_new(s.row_bytes + 64, 1);
-            ok = s.strip_buf[k][0] && s.strip_buf[k][1];
-        }
-        s.way_buf = mem_new(WAY_BYTES, 1);
-        ok = ok && s.way_buf;
-#if defined(__aarch64__) && !defined(EMIPDF_SCALAR)
-        if (narrow_columns(&s)) ok = (s.tall = mem_zero((size_t)s.ring_count, tall_size(&s) * sizeof *s.tall)) && ok;
-#endif
-    }
-    for (int k = 0; ok && s.ring && k < s.ring_count; ++k) {
-        s.ring[k].vert = mem_zero(cols, sizeof(Color));
-        s.ring[k].mid = mem_zero(cols, sizeof(Sum64));
-        s.ring[k].left = mem_zero(cols, sizeof(Sum64));
-        s.ring[k].right = mem_zero(cols, sizeof(Sum64));
-        ok = s.ring[k].vert && s.ring[k].mid && s.ring[k].left && s.ring[k].right;
-        if (ok && s.has_ckey) {
-            s.ring[k].cov_vert = mem_zero(cols, sizeof(double));
-            s.ring[k].cov_mid = mem_zero(cols, sizeof(uint64_t));
-            s.ring[k].cov_left = mem_zero(cols, sizeof(uint64_t));
-            s.ring[k].cov_right = mem_zero(cols, sizeof(uint64_t));
-            ok = s.ring[k].cov_vert && s.ring[k].cov_mid && s.ring[k].cov_left && s.ring[k].cov_right;
-        }
+    bool ok = s.cols != NULL;
+    if (is_jpeg) {
+        s.ring = use_vband ? NULL : mem_zero(s.ring_count, sizeof *s.ring);
+        ok = ok && (use_vband || s.ring);
+        for (int k = 0; ok && s.ring && k < s.ring_count; ++k) ok = open_band(s.ring + k, (size_t)cols, false);
+    } else {
+        s.carry = mem_new(s.bytes + 64, 1);
+        s.zero = mem_zero(s.row_bytes + 64, 1);
+        ok = open_desk(&s, s.ring_count) && s.carry && s.zero && ok;
     }
     if (ok) {
         int vx0 = s.width, vx1 = 0;
@@ -6203,20 +5711,7 @@ static bool try_stream_rgb8(File *file, Frame *im, const Placed *op, bool bare, 
             ok = jpeg_rows(&s, raw, dct_ct, file_pool(file));
         } else if (flate_dct) {
             ok = jpeg_rows(&s, bytes(&inner), dct_ct, file_pool(file));
-        } else if (compressed) {
-            ok = compressed_rows(file_pool(file), &s, raw, size);
-        } else if (raw.len == size) {
-            size_t pos = 0;
-            while (ok && pos < raw.len) {
-                size_t chunk = raw.len - pos;
-                if (chunk > (16u << 20)) chunk = 16u << 20;
-                ok = receive(&s, (Bytes){raw.data + pos, chunk});
-                if (raw.len >= (32u << 20)) mem_past(raw.data + pos, chunk);
-                pos += chunk;
-            }
-        } else {
-            ok = false;
-        }
+        } else ok = stream_rows(&s, file_pool(file), raw, compressed);
         ok = ok && (is_jpeg || (s.row == s.height && !s.used));
         if (ok && s.ring) flush_all(&s);
         else if (!ok && is_jpeg && !s.flushed_any) *handled = false;
@@ -6224,33 +5719,10 @@ static bool try_stream_rgb8(File *file, Frame *im, const Placed *op, bool bare, 
     discard(&inner);
     codec_icc_release(icc);
     mem_free(extra);
-    if (s.ring) {
-        for (int k = 0; k < s.ring_count; ++k) {
-            mem_free(s.ring[k].vert);
-            mem_free(s.ring[k].mid);
-            mem_free(s.ring[k].left);
-            mem_free(s.ring[k].right);
-            mem_free(s.ring[k].cov_vert);
-            mem_free(s.ring[k].cov_mid);
-            mem_free(s.ring[k].cov_left);
-            mem_free(s.ring[k].cov_right);
-        }
-    }
-    for (int k = 0; k < MAX_POOL; ++k) {
-        mem_free(s.strip_buf[k][0]);
-        mem_free(s.strip_buf[k][1]);
-    }
-    mem_free(s.way_buf);
-    mem_free(s.tall);
-    mem_free(s.ring);
+    close_desk(&s);
     mem_free(s.carry);
-    mem_free(s.cur_buf);
-    mem_free(s.prev_buf);
     mem_free(s.zero);
-    mem_free(s.unpack_buf);
-    mem_free(s.u16_buf);
     mem_free(s.cols);
-    mem_free(s.horizontal);
     return ok;
 }
 

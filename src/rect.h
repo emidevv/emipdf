@@ -30,8 +30,10 @@ void rect_resolve(List *l, Box viewport);
 // side, and the sums on all lines take a single step from cell to cell.
 enum { FINE = 32, TEETH = 16 };
 typedef uint16_t Lines __attribute__((vector_size(2 * TEETH)));
+typedef int32_t Broad __attribute__((vector_size(2 * TEETH)));  // a half of the lines
 typedef struct {
     Lines *cells;           // one pixel more than the row has
+    Broad (*wide)[2];        // as many of these, or NULL, see comb_empty()
     Lines shift;            // of the places on each line, in 1/256 cell
     double top, step, inv;  // line i is at top+(i+.5)*step
     double left, right;     // in cells; what lies beyond is met there
@@ -96,6 +98,25 @@ static inline void comb_edge(Comb *c, double x, double slope, double lo, double 
         if (k > c->high) c->high = k;
         c->cells[k][i] += (uint16_t)winding;
     }
+}
+
+// A cell counts up to 32,767 windings. Where more edges than a CROWD meet a row, empty the
+// cells into wider ones after the CELL_MAX that they can hold. When all are there, put windings
+// back which are of the same kind but not too high: even or odd, and 0, 1 or -1 as they were.
+enum { CELL_MAX = INT16_MAX, CROWD = 2 * CELL_MAX };
+void comb_empty(Comb *c);
+void comb_refill(Comb *c);
+
+// All lines begin with this winding.
+static inline void comb_begin(Comb *c, int winding)
+{
+    if (!c->wide) {
+        c->cells[0] += (uint16_t)winding;
+        return;
+    }
+    for (int k = 0; k < 2; ++k) c->wide[0][k] += winding;
+    c->low = 0;
+    if (c->high < 0) c->high = 0;
 }
 
 // Add up how many cells of each pixel are inside the path, and clear them.
@@ -178,3 +199,4 @@ static inline Lines *comb_cells(void **store, int w)
     *store = mem_zero((size_t)(w + 1) * FINE + 1, sizeof(Lines));
     return *store ? (Lines *)(((uintptr_t)*store + sizeof(Lines) - 1) & ~(uintptr_t)(sizeof(Lines) - 1)) : NULL;
 }
+static inline void *comb_wide(void **store, int w) { return comb_cells(store, 2 * w + 1); }

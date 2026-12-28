@@ -24,7 +24,7 @@ static double side(Point a, Point b, Point p) { return (b.x - a.x) * (p.y - a.y)
 
 static bool opposite(double a, double b) { return (a < 0 && b > 0) || (a > 0 && b < 0); }
 
-bool cell_coverage(const Point *vertices, int n, int x, int y, double area[CELL_SIDE][CELL_SIDE])
+bool cell_coverage(const Point *vertices, int n, bool even, int x, int y, double area[CELL_SIDE][CELL_SIDE])
 {
     if (n < 3 || n > CELL_EDGES) return false;
     Point v[CELL_EDGES + 1];
@@ -72,12 +72,12 @@ bool cell_coverage(const Point *vertices, int n, int x, int y, double area[CELL_
             }
             hit[j] = (Crossing){pos, b.y > a.y ? 1 : -1};
         }
-        int winding = 0;
+        int winding = 0, rule = even ? 1 : -1;
         double left = 0;
         for (int i = 0; i < m; ++i) {
-            if (!winding) left = hit[i].x;
+            if (!(winding & rule)) left = hit[i].x;
             winding += hit[i].step;
-            if (winding) continue;
+            if (winding & rule) continue;
             double a = fmax(0, left), b = fmin(CELL_SIDE, hit[i].x);
             for (int j = (int)a; j < b; ++j) area[row][j] += dy * (fmin(b, j + 1) - fmax(a, j));
         }

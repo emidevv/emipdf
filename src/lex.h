@@ -28,6 +28,7 @@ extern _Thread_local Recall recall_large;
 Obj token(Lexer *s);
 Obj object(Lexer *s);  // consumes all of a dictionary, array, or indirect reference
 Lexer elements(Obj v);
+Obj next_key(Lexer *s);  // of a dictionary: a name, or no kind at its end
 bool word(Obj v, const char *literal);
 bool name(Obj v, const char *literal);
 bool same_name(Obj v, Obj key);

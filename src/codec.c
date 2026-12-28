@@ -153,9 +153,9 @@ static bool apply_predictor(File *f, Obj parms, Buffer *out)
     return true;
 }
 
-static bool rle_decode_lenient(Bytes src, Buffer *out, size_t limit)
+static bool rle_decode_lenient(Bytes src, Buffer *out, size_t limit, Pool *pool)
 {
-    if (filter_decode(RUN_FILTER, src, out, limit, false)) return true;
+    if (filter_decode(RUN_FILTER, src, out, limit, false, pool)) return true;
     out->len = 0;
     for (size_t i = 0; i < src.len;) {
         unsigned c = src.data[i++];
@@ -6582,13 +6582,13 @@ static bool decode_image_stream(File *f, Obj d, int w, int h, int n, int bits, B
         } else if (name(fl, "LZWDecode") || name(fl, "LZW")) {
             size_t early;
             ok = param_nat(f, dp, "EarlyChange", 1, 1, &early) &&
-                 filter_decode(LZW_FILTER, in, dst, MAX_STREAM_BYTES, early != 0) && apply_predictor(f, dp, dst);
+                 filter_decode(LZW_FILTER, in, dst, MAX_STREAM_BYTES, early != 0, NULL) && apply_predictor(f, dp, dst);
         } else if (name(fl, "ASCIIHexDecode") || name(fl, "AHx")) {
-            ok = !dp.kind && filter_decode(HEX_FILTER, in, dst, MAX_STREAM_BYTES, false);
+            ok = !dp.kind && filter_decode(HEX_FILTER, in, dst, MAX_STREAM_BYTES, false, file_pool(f));
         } else if (name(fl, "ASCII85Decode") || name(fl, "A85")) {
-            ok = !dp.kind && filter_decode(A85_FILTER, in, dst, MAX_STREAM_BYTES, false);
+            ok = !dp.kind && filter_decode(A85_FILTER, in, dst, MAX_STREAM_BYTES, false, file_pool(f));
         } else if (name(fl, "RunLengthDecode") || name(fl, "RL")) {
-            ok = !dp.kind && rle_decode_lenient(in, dst, MAX_STREAM_BYTES);
+            ok = !dp.kind && rle_decode_lenient(in, dst, MAX_STREAM_BYTES, file_pool(f));
         } else if (name(fl, "DCTDecode") || name(fl, "DCT")) {
             if (!last) {
                 ok = false;

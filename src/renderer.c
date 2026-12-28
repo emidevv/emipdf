@@ -53,7 +53,7 @@ struct Renderer {
     int together;          // marks at most that the geometric clipper gets at once
     bool crowded;          // it gave up on the way because they overlap too often
     unsigned steps;
-    int peeled;  // clips that have been taken off one by one
+    int layers;  // for clips, one in the other
 };
 enum { FEW = 64, CLIPS = 16 };
 
@@ -438,18 +438,89 @@ static bool render_marks(Renderer *r, Frame *im, List list, Arena *arena, bool c
 static bool blended(const Program *p, bool multiplied, int depth, int *left);
 static bool copy_layer(Renderer *r, Frame *im, Placed op);
 static Box reached(const Placed *op, Box page);
-static int clip_layer(Renderer *r, Frame *im, const Placed *ops, int count, bool heavy);
+static bool clip_layer(Renderer *r, Frame *im, const Placed *ops, int count, const Clip *outer, bool heavy);
 
-// How many marks follow each other under the same clip, if it is not a box.
-// The colours of a batch have been counted for its place on the page.
-static int shared_clip(const Placed *ops, int count)
+// Whether a clip is one of those of a mark, at most so many clips further out. The colours
+// of a batch have been counted for its place on the page: it does not go with others.
+enum { NEAR = 63 };
+static bool within(const Placed *op, const Clip *outer, Matrix base, int steps)
 {
+    const Clip *c = op->draw->clip;
+    const int depth = outer ? outer->depth : 0;
+    return op->draw->kind != BATCH && !memcmp(&op->base, &base, sizeof base) && (c ? c->depth : 0) - depth <= steps &&
+           clip_up(c, depth) == outer;
+}
+
+// W f and W* f* can paint the very path which clips the next mark.
+// A solid fill with the same winding rule supplies the backdrop anywhere
+// that mark can be seen. Upright boxes use a different rule for clips.
+static bool paints_clip(const Placed *op, const Clip *c)
+{
+    const Draw *d = op->draw;
+    Box box;
+    if (d->kind != FILL || d->path.v != c->path.v || d->path.n != c->path.n || d->even != c->even ||
+        d->clip != c->parent || !plain(d->ink) || (axial(op->ctm) && path_box(d->path, &box)) ||
+        memcmp(&op->base, &op[1].base, sizeof op->base) || !rectangular_clip(op, &box))
+        return false;
+    Matrix m = concat(op->base, c->ctm);
+    return !memcmp(&m, &op->ctm, sizeof m);
+}
+
+// Marks that lie within one clip, if it is not a box.
+typedef struct {
+    const Clip *clip;
+    int first, end;
+} Shared;
+
+// The clip that the marks before and after some place in a list have in common, and
+// all marks around that place that it cuts.
+static Shared shared_clip(const Placed *ops, int at, int count)
+{
+    Shared s = {NULL, at, at};
+    if (at < 1 || at >= count) return s;
+    const Clip *c = clip_common(ops[at - 1].draw->clip, ops[at].draw->clip);
+    if (at == 1 && ops->draw->clip == c && ops[1].draw->clip != c) {
+        const Clip *inner = clip_up(ops[1].draw->clip, c ? c->depth + 1 : 1);
+        if (paints_clip(ops, inner)) {
+            c = inner;
+            s.first = 0;
+        }
+    }
+    // A painted edge must cover the whole stack. Cutting it into
+    // shorter runs would apply the same coverage again at every break.
+    const int steps = s.first ? NEAR : INT_MAX;
+    Draw all = {.clip = c};
+    Placed cut = {&all, ops[at].base, ops[at].base, ops[at].bounds};
     Box b;
-    int n = 0;
-    while (n < count && ops->draw->clip && ops[n].draw->clip == ops->draw->clip && ops[n].draw->kind != BATCH &&
-           !memcmp(&ops[n].base, &ops->base, sizeof ops->base))
-        if (++n == 2 && rectangular_clip(ops, &b)) return 0;
-    return n > 1 ? n : 0;
+    if (!c || (s.first && !within(ops + at - 1, c, cut.base, NEAR)) ||
+        !within(ops + at, c, cut.base, steps) || rectangular_clip(&cut, &b))
+        return s;
+    s.clip = c;
+    while (s.first && within(ops + s.first - 1, c, cut.base, NEAR)) --s.first;
+    while (s.end < count && within(ops + s.end, c, cut.base, steps)) ++s.end;
+    return s;
+}
+
+// The quick painters of a stack of clips, one within the other with a mark in each, know only
+// boxes around it. Below other clips the general sweep cuts all areas exactly, but it takes up
+// to a third of a millisecond for each level. A longer stack goes into a layer below its first
+// clip: the share of a pixel that this one and those around it leave is found in one go.
+static Shared shared_frame(const Placed *ops, int count)
+{
+    enum { LONG = 1000 };
+    Shared s = {NULL, 0, count};
+    const Clip *first = ops->draw->clip;
+    int i = 1;
+    if (count <= LONG || !first || !first->parent) return s;
+    while (i < count && ops[i].draw->clip == first) ++i;
+    Draw all = {.clip = first->parent};
+    Placed frame = {&all, ops->base, ops->base, ops->bounds};
+    Box b;
+    if (i == count || !ops[i].draw->clip || ops[i].draw->clip->parent != first || rectangular_clip(&frame, &b)) return s;
+    for (; i < count; ++i)
+        if (!within(ops + i, first, ops->base, INT_MAX)) return s;
+    s.clip = first;
+    return s;
 }
 
 // Do only boxes clip this mark? Most have the clip of the one before.
@@ -501,52 +572,6 @@ static bool page_marks(Renderer *r, Frame *im, List list, Arena *arena, bool cle
     return true;
 }
 
-// Whether a side of an outline stays out of the box. Counts how often the sides
-// go around its middle.
-static bool passes(Point a, Point c, Box b, int *winding)
-{
-    if (!((a.x <= b.x0 && c.x <= b.x0) || (a.x >= b.x1 && c.x >= b.x1) || (a.y <= b.y0 && c.y <= b.y0) ||
-          (a.y >= b.y1 && c.y >= b.y1))) {
-        double dx = c.x - a.x, dy = c.y - a.y;
-        double s[] = {dx * (b.y0 - a.y) - dy * (b.x0 - a.x), dx * (b.y0 - a.y) - dy * (b.x1 - a.x),
-                      dx * (b.y1 - a.y) - dy * (b.x0 - a.x), dx * (b.y1 - a.y) - dy * (b.x1 - a.x)};
-        if (!((s[0] >= 0 && s[1] >= 0 && s[2] >= 0 && s[3] >= 0) || (s[0] <= 0 && s[1] <= 0 && s[2] <= 0 && s[3] <= 0)))
-            return false;
-    }
-    double x = .5 * (b.x0 + b.x1), y = .5 * (b.y0 + b.y1);
-    if ((a.y > y) != (c.y > y) && a.x + (y - a.y) / (c.y - a.y) * (c.x - a.x) > x) *winding += c.y > y ? 1 : -1;
-    return true;
-}
-
-static bool surrounds(Path path, Matrix m, bool even, Box b, int *points)
-{
-    Point first = {0}, last = {0};
-    int winding = 0;
-    if ((*points -= path.n) < 0 || !matrix_ok(m)) return false;
-    for (int i = 0; i < path.n; ++i) {
-        Point p = map(m, path.v[i].p.x, path.v[i].p.y), from = last;
-        if (path.v[i].verb == MOVE) {
-            if (i && !passes(last, first, b, &winding)) return false;
-            first = last = p;
-            continue;
-        }
-        if (path.v[i].verb == CONTROL) {
-            // A curve lies between its four points.
-            if (i + 2 >= path.n) return false;
-            Point q = map(m, path.v[i + 1].p.x, path.v[i + 1].p.y);
-            i += 2;
-            Point to = map(m, path.v[i].p.x, path.v[i].p.y);
-            Box h = {fmin(fmin(from.x, p.x), fmin(q.x, to.x)), fmin(fmin(from.y, p.y), fmin(q.y, to.y)),
-                     fmax(fmax(from.x, p.x), fmax(q.x, to.x)), fmax(fmax(from.y, p.y), fmax(q.y, to.y))};
-            if (!(h.x1 <= b.x0 || h.x0 >= b.x1 || h.y1 <= b.y0 || h.y0 >= b.y1)) return false;
-            p = to;
-        }
-        if (!passes(from, p, b, &winding)) return false;
-        last = p;
-    }
-    return path.n && passes(last, first, b, &winding) && (even ? winding & 1 : winding != 0);
-}
-
 // Whether a shading has a colour everywhere: between two different points, or two
 // circles one inside the other, and on beyond them.
 static bool endless(File *file, Obj shading)
@@ -570,9 +595,9 @@ static bool hides_all(File *file, const Frame *im, const Placed *op, int *points
     if ((d->kind != FILL && d->kind != SHADING) || d->ink.alpha != 1 || d->ink.mode != NORMAL || d->ink.mask ||
         d->ink.pattern || !contains(op->bounds, all))
         return false;
-    if (d->kind == FILL && !surrounds(d->path, op->ctm, d->even, all, points)) return false;
+    if (d->kind == FILL && ((*points -= d->path.n) < 0 || !surrounds(d->path, op->ctm, d->even, all))) return false;
     for (const Clip *c = d->clip; c; c = c->parent)
-        if (!surrounds(c->path, concat(op->base, c->ctm), c->even, all, points)) return false;
+        if ((*points -= c->path.n) < 0 || !surrounds(c->path, concat(op->base, c->ctm), c->even, all)) return false;
     return d->kind == FILL || endless(file, d->resource);
 }
 
@@ -908,16 +933,17 @@ static int repeat_mask(Renderer *r, Frame *im, const Placed *v, int count, int *
         ok = render_marks(r, &mask, (List){paths, n, n, 0}, &arena, false, NULL);
     }
     if (ok) {
+        Builder box = {0};
+        Draw fill = {.kind = FILL, .ink = {.alpha = 1, .pattern = v->draw->ink.pattern}};
+        Placed cell = {&fill, IDENTITY, v->base, {0, 0, im->w, im->h}};
+        ok = rectangle(&box, 0, 0, im->w, im->h);
+        fill.path = view_path(&box);
         memcpy(tile.data, im->data, 3 * area);
-        if (nested) {
-            Builder box = {0};
-            Draw fill = {.kind = FILL, .ink = {.alpha = 1, .pattern = v->draw->ink.pattern}};
-            Placed cell = {&fill, IDENTITY, v->base, {0, 0, im->w, im->h}};
-            ok = rectangle(&box, 0, 0, im->w, im->h);
-            fill.path = view_path(&box);
-            ok = ok && tile_fill(r->pool, &tile, &cell);
-            clear_path(&box);
-        } else ok = pattern_cells(r, &tile, p, world);
+        if (ok && !tile_fill(r->pool, &tile, &cell)) {
+            memcpy(tile.data, im->data, 3 * area);
+            ok = !nested && pattern_cells(r, &tile, p, world);
+        }
+        clear_path(&box);
     }
     for (size_t i = 0; ok && i < area * 3; ++i) {
         unsigned a = mask.data[i];
@@ -1022,10 +1048,29 @@ static bool picture_fill(Renderer *r, Frame *im, const Placed *op)
     return image_repeat(r->file, im, p, concat(op->base, p->matrix), clip, d->ink.alpha);
 }
 
+// The end of the marks from a place on that are painted one by one. The next ones have a clip in
+// common and go into a layer, which looks after its own pictures.
+static int one_by_one(List list, int i)
+{
+    const Placed *box = NULL;
+    while (++i < list.n && (boxed(list.v + i, &box) || !shared_clip(list.v + i, 1, list.n - i).clip)) {}
+    return i;
+}
+
+// Draws the picture at i, together with some behind it if they are alike. Those before end can be
+// made ahead of their turn. Returns their number, or 0 on failure.
+static int pictures(Renderer *r, Frame *im, List list, int i, int end, Album **album)
+{
+    if (album_picture(album, r->file, im, list.v, i, end)) return 1;
+    const int n = list.n - i >= 4 ? image_run(r->file, im, list.v + i, list.n - i) : 0;
+    if (n) return n > 0 ? n : 0;
+    return image_layer(r->file, im, list.v + i) || (list.v[i].draw->ink.mask && copy_layer(r, im, list.v[i]));
+}
+
 static bool render_in_order(Renderer *r, Frame *im, List list, Arena *arena, bool clear, const Byte *initial,
                             Waiting *wait)
 {
-    int first = initial ? list.prefix : 0, ordinary = 0, large = 0, next_mask = 0, single = 0;
+    int first = initial ? list.prefix : 0, ordinary = 0, large = 0, next_mask = 0, single = 0, alone = 0;
     const Clip *intricate = NULL;
     const Placed *box = NULL;
     for (int i = first; i < list.n;) {
@@ -1033,6 +1078,14 @@ static bool render_in_order(Renderer *r, Frame *im, List list, Arena *arena, boo
         bool layer = i >= large && !boxed(list.v + i, &box) && heavy_layer(list.v + i, list.n - i);
         bool skip_clip = layer || i < ordinary || (intricate && list.v[i].draw->clip == intricate);
         int clipped = skip_clip ? 0 : clip_run(list.v + i, list.n - i);
+        // The joint sweep stops at a mark that it does not know. If that one has a
+        // clip in common with those before it, they go into a layer together.
+        Shared shared = {0};
+        if (i >= large) {
+            shared = shared_frame(list.v + i, clipped);
+            if (!shared.clip) shared = shared_clip(list.v + i, clipped ? clipped : 1, list.n - i);
+        }
+        if (shared.clip) clipped = shared.first;
         if (clipped > r->together) clipped = r->together;
         if (clipped) {
             pool_quiet(r->pool, !clear && !initial && !wait->n && little(list.v + first, i - first));
@@ -1064,26 +1117,20 @@ static bool render_in_order(Renderer *r, Frame *im, List list, Arena *arena, boo
             first = i;
             continue;
         }
-        int shared = i < large ? 0 : shared_clip(list.v + i, list.n - i);
-        if (!shared && layer) shared = 1;
-        if (shared) {
+        if (!shared.clip && layer) shared = (Shared){list.v[i].draw->clip, 0, 1};
+        if (shared.clip) {
             pool_quiet(r->pool, !clear && !initial && !wait->n && little(list.v + first, i - first));
             bool painted = paint_waiting(r, im, wait, list.v + first, i - first, clear, initial);
             pool_quiet(r->pool, false);
             if (!painted) return false;
             clear = false;
             initial = NULL;
-            int done = clip_layer(r, im, list.v + i, shared, layer);
-            if (done < 0 && !layer) return false;
+            // If the layer is too much or fails, nothing has been painted, and
+            // the marks are cut one after the other.
+            if (clip_layer(r, im, list.v + i, shared.end, shared.clip, layer)) i += shared.end;
+            else large = i + shared.end;
             first = i;
-            if (done > 0) {
-                first = (i += shared);
-                continue;
-            }
-            large = i + shared;
-            // A speculative layer did not touch the frame. Let the
-            // ordinary clip sweep try the original list.
-            if (layer) continue;
+            continue;
         }
         if (list.v[i].draw->clip && !exchange_clip(r, arena, list.v + i)) return false;
         bool form = list.v[i].draw->kind == FORM;
@@ -1118,11 +1165,7 @@ static bool render_in_order(Renderer *r, Frame *im, List list, Arena *arena, boo
         initial = NULL;
         clear = false;
         if (cut) {
-            if (r->peeled == CLIPS) return false;
-            ++r->peeled;
-            const int done = clip_layer(r, im, list.v + i, 1, true);
-            --r->peeled;
-            if (done <= 0) return false;
+            if (!clip_layer(r, im, list.v + i, 1, d->clip, true)) return false;
             first = ++i;
             continue;
         }
@@ -1174,19 +1217,14 @@ static bool render_in_order(Renderer *r, Frame *im, List list, Arena *arena, boo
             continue;
         }
         if (image) {
-            if (!album_picture(&wait->album, r->file, im, list.v, i, list.n)) {
-                if (list.n - i >= 4) {
-                    int n = image_run(r->file, im, list.v + i, list.n - i);
-                    if (n < 0) return false;
-                    if (n > 0) {
-                        first = (i += n);
-                        continue;
-                    }
-                }
-                if (!image_layer(r->file, im, list.v + i) && !(d->ink.mask && copy_layer(r, im, list.v[i])))
-                    return false;
-            }
-            first = ++i;
+            const double before = spent(r, 0);
+            if (i >= alone) alone = i < large ? large : one_by_one(list, i);
+            const int n = pictures(r, im, list, i, alone, &wait->album);
+            if (!n) return false;
+            // Whoever reads a huge picture needs that long. It says nothing about our painters.
+            const double time = spent(r, 0) - before;
+            if (time > .1) r->begun[0] += time;
+            first = (i += n);
             continue;
         }
         if (form) {
@@ -1218,7 +1256,7 @@ static bool render_in_order(Renderer *r, Frame *im, List list, Arena *arena, boo
                 continue;
             }
             if (!(p->group && transparency_form(r->file, im, list.v[i])) && !blend_form(r->file, im, list.v + i) &&
-                !copy_layer(r, im, list.v[i]))
+                !copy_layer(r, im, list.v[i]) && (p->group || !transparency_form(r->file, im, list.v[i])))
                 return false;
             first = ++i;
             continue;
@@ -1314,6 +1352,14 @@ static bool uniform_box(const Frame *im, int x0, int y0, int cw, int ch, Byte bg
     return true;
 }
 
+static void solid_frame(Frame *im, const Byte rgb[3])
+{
+    size_t area = (size_t)im->w * im->h;
+    if (rgb[0] == rgb[1] && rgb[0] == rgb[2]) memset(im->data, rgb[0], 3 * area);
+    else
+        for (size_t k = 0; k < area; ++k) memcpy(im->data + 3 * k, rgb, 3);
+}
+
 static bool mark_cell_images(Arena *arena, List *list)
 {
     for (int k = 0; k < list->n; ++k)
@@ -1393,13 +1439,7 @@ static bool direct_pattern_fill(Renderer *r, Frame *im, const Placed *op)
         return false;
     Frame cell = {.w = nx, .h = ny, .data = mem_new(cell_px, 3)};
     if (!cell.data) return false;
-    if (bg[0] == bg[1] && bg[1] == bg[2]) memset(cell.data, bg[0], 3 * cell_px);
-    else
-        for (size_t k = 0; k < cell_px; ++k) {
-            cell.data[3 * k] = bg[0];
-            cell.data[3 * k + 1] = bg[1];
-            cell.data[3 * k + 2] = bg[2];
-        }
+    solid_frame(&cell, bg);
     bool ok = true;
     for (double j = cj0; ok && j <= cj1; ++j)
         for (double i = ci0; ok && i <= ci1; ++i) {
@@ -1844,27 +1884,69 @@ static void framed_letter(Arena *arena, Draw *d, Placed *op)
     op->ctm = op->base;
 }
 
+// The clips of a mark that lie within an outer one, without that one. Those that it has in
+// common with the marks before stay the same.
+typedef struct {
+    const Clip *old, *own;
+} Inner;
+typedef struct {
+    const Clip *outer;
+    Inner *v;  // by depth
+    int room;
+} Inners;
+
+static bool inner_clips(Arena *arena, Inners *s, const Clip *c, const Clip **inner)
+{
+    const int top = s->outer ? s->outer->depth : 0, n = c ? c->depth - top : 0;
+    *inner = NULL;
+    if (n <= 0) return true;
+    if (n > s->room) {
+        const int room = 2 * n + 16;
+        Inner *v = mem_resize(s->v, (size_t)room, sizeof *v);
+        if (!v) return false;
+        memset(v + s->room, 0, (size_t)(room - s->room) * sizeof *v);
+        s->v = v;
+        s->room = room;
+    }
+    int k = n;
+    for (; k && s->v[k - 1].old != c; c = c->parent) s->v[--k].old = c;
+    for (; k < n; ++k) {
+        const Clip *old = s->v[k].old;
+        Clip *own = take(arena, 1, sizeof *own);
+        if (!own) return false;
+        *own = clip_within(k ? s->v[k - 1].own : NULL, old->path, old->ctm, old->even);
+        s->v[k].own = own;
+    }
+    *inner = s->v[n - 1].own;
+    return true;
+}
+
 // One after the other, marks under one clip shine through each other at its
 // edge, where each covers only a part of a pixel. clip.c cuts them all exactly,
 // but not everything and not at any price. The others are painted without the
-// clip on a copy, and the clip says how much of the copy is seen.
-// 1: painted. 0: too large, nothing was painted. -1: failed.
-static int clip_layer(Renderer *r, Frame *im, const Placed *ops, int count, bool heavy)
+// clip on a copy, and the clip says how much of the copy is seen. If false,
+// nothing was painted.
+static bool clip_layer(Renderer *r, Frame *im, const Placed *ops, int count, const Clip *outer, bool heavy)
 {
     Box box = {INFINITY, INFINITY, -INFINITY, -INFINITY};
     for (int i = 0; i < count; ++i)
         box = hull(box, count == 1 ? reached(ops, (Box){0, 0, im->w, im->h}) : ops[i].bounds);
-    for (const Clip *c = ops->draw->clip; c; c = c->parent) {
+    for (const Clip *c = outer; c; c = c->parent) {
         Draw inside = {.kind = FILL, .path = c->path, .ink = {.alpha = 1}};
         Placed at = {&inside, concat(ops->base, c->ctm), ops->base, box};
-        if (!matrix_ok(at.ctm) || !mark_bounds(at, &box)) return 0;
+        if (!matrix_ok(at.ctm) || !mark_bounds(at, &box)) return false;
     }
     box = intersect((Box){floor(box.x0), floor(box.y0), ceil(box.x1), ceil(box.y1)}, (Box){0, 0, im->w, im->h});
-    if (!nonempty(box)) return 1;
+    if (!nonempty(box)) return true;
     int x0 = (int)box.x0, y0 = (int)box.y0, w = (int)box.x1 - x0, h = (int)box.y1 - y0;
     size_t area = (size_t)w * h;
-    if (area > (1u << 25) || r->copied + area > (size_t)1 << 30) return 0;
+    bool painted = count > 1 && ops->draw->clip == outer->parent;
+    // One mark alone comes here because nobody else knows it.
+    if (r->layers >= (count > 1 ? CLIPS : 2 * CLIPS) || (painted && !contains(ops->bounds, box))) return false;
+    if (area > (1u << 25) || r->copied + area > (size_t)1 << 30) return false;
     r->copied += area;
+    r->steps |= 15;  // layers take long: ask the clocks before the next mark
+    ++r->layers;
     Frame copy = {.w = w, .h = h, .data = mem_new(area, 3)}, shape = {.w = w, .h = h, .data = mem_zero(area, 3)};
     Matrix shift = {1, 0, 0, 1, -x0, -y0}, base = concat(shift, ops->base);
     Box window = {0, 0, w, h};
@@ -1873,24 +1955,41 @@ static int clip_layer(Renderer *r, Frame *im, const Placed *ops, int count, bool
     Draw *own = take(&arena, (size_t)count, sizeof *own);
     Placed *marks = take(&arena, (size_t)count, sizeof *marks);
     bool ok = copy.data && shape.data && own && marks && rectangle(&path, 0, 0, w, h);
-    for (int y = 0; ok && y < h; ++y)
-        memcpy(copy.data + 3 * (size_t)y * w, im->data + 3 * ((size_t)(y + y0) * im->w + x0), 3 * (size_t)w);
+    if (ok && painted) {
+        // The first mark painted the clip. Apply its edge only once,
+        // after the marks inside it, just as for a separate clipped fill.
+        Color c = ops->draw->ink.color;
+        solid_frame(&copy, (Byte[]){channel(c.r), channel(c.g), channel(c.b)});
+        ++ops;
+        --count;
+        heavy = heavy_layer(ops, count);
+    } else {
+        for (int y = 0; ok && y < h; ++y)
+            memcpy(copy.data + 3 * (size_t)y * w, im->data + 3 * ((size_t)(y + y0) * im->w + x0), 3 * (size_t)w);
+    }
     bool form = false, same = true;
+    const Clip *seen = outer, *inner = NULL;
+    Inners inners = {.outer = outer};
     for (int i = 0; ok && i < count; ++i) {
         own[i] = *ops[i].draw;
-        own[i].clip = NULL;
-        form |= own[i].kind == FORM && !own[i].child->group;
+        if (own[i].clip != seen) {
+            seen = own[i].clip;
+            ok = inner_clips(&arena, &inners, seen, &inner);
+        }
+        own[i].clip = inner;
+        form |= own[i].kind == FORM && !own[i].child->isolated && !own[i].child->knockout;
         Matrix m = concat(ops[i].base, own[i].ctm);
         bool original = !memcmp(&ops[i].ctm, &m, sizeof m);
         same &= original && !memcmp(&ops[i].bounds, &ops->bounds, sizeof ops->bounds);
         marks[i] =
             (Placed){own + i, concat(shift, ops[i].ctm), base, intersect(window, mapped_box(shift, ops[i].bounds))};
-        if (original && own[i].kind == FILL && own[i].stamp) framed_letter(&arena, own + i, marks + i);
+        if (original && !inner && own[i].kind == FILL && own[i].stamp) framed_letter(&arena, own + i, marks + i);
     }
+    mem_free(inners.v);
     if (ok) {
         Draw all = {.kind = FILL,
                     .ctm = IDENTITY,
-                    .clip = ops->draw->clip,
+                    .clip = outer,
                     .path = view_path(&path),
                     .ink = {.color = {1, 1, 1}, .alpha = 1}};
         Placed at = {&all, IDENTITY, base, window};
@@ -1907,7 +2006,7 @@ static int clip_layer(Renderer *r, Frame *im, const Placed *ops, int count, bool
         // Without the outer clip an upright form can be opened up,
         // under exactly the same conditions as an ordinary placement.
         List flat = {0}, inside = {marks, count, count, 0};
-        if (ok && heavy && form && same) {
+        if (ok && form && same) {
             for (int i = 0; i < count; ++i) own[i].next = i + 1 < count ? own + i + 1 : NULL;
             Program group = {.first = own, .last = own + count - 1, .complete = true};
             if (place(&flat, &group, base, marks->bounds)) inside = flat;
@@ -1921,11 +2020,12 @@ static int clip_layer(Renderer *r, Frame *im, const Placed *ops, int count, bool
         for (int i = 0; i < 3 * w; ++i)
             q[i] = s[i] == 255 ? c[i] : (Byte)((q[i] * (255 - s[i]) + c[i] * s[i] + 127) / 255);
     }
+    --r->layers;
     reset(&arena);
     clear_path(&path);
     mem_free(copy.data);
     mem_free(shape.data);
-    return ok ? 1 : -1;
+    return ok;
 }
 
 // Whether a mark is blended with what lies below it. With multiplied that
@@ -1953,8 +2053,8 @@ static bool render_notes(Renderer *r, Frame *im, const Program *notes)
 
 // Only the painter of ordinary marks knows letters that are one mark together.
 // Blending, any other clip than a box, and a program that is drawn as a whole
-// need one for each.
-static bool letters_only(List list, Box page)
+// need one for each. A page in parts is never blended as a whole.
+static bool letters_only(List list, Box page, bool parts)
 {
     bool some = false;
     Box b;
@@ -1963,16 +2063,16 @@ static bool letters_only(List list, Box page)
             if (!rectangular_clip(list.v + i, &b)) return false;
             some = true;
         }
-    return !some || !transparency_required(list, page);
+    return !some || parts || !transparency_required(list, page);
 }
 typedef enum { NO_NOTES, NOTES, NOTES_APART } Notes;
-static bool place_page(Scene *s, List *list, Matrix m, Box page, Notes notes)
+static bool place_page(Scene *s, List *list, Matrix m, Box page, Notes notes, bool parts)
 {
     bool ok = true;
     for (int again = 0; again < 2; ++again) {
         list->n = list->prefix = 0;
         ok = ok && place(list, &s->page, m, page) && (notes != NOTES || place(list, &s->notes, m, page));
-        if (!ok || again || letters_only(*list, page)) break;
+        if (!ok || again || letters_only(*list, page, parts)) break;
         ok = letters_apart(&s->marks, &s->page) && (notes == NO_NOTES || letters_apart(&s->arena, &s->notes));
     }
     for (int i = 0; ok && i < list->n; ++i) {
@@ -1994,7 +2094,7 @@ typedef struct {
     Frame *im;
     const Page *page;
     List list;
-    bool begun, covered;  // something is painted, and an opaque rectangle over all of the page
+    bool begun, covered;  // something is painted, and an opaque mark over all of the page
     bool whole;
 } Ahead;
 
@@ -2004,29 +2104,30 @@ static bool room_to_paint(Frame *im)
     return im->data != NULL;
 }
 
-// Would these marks be drawn in another way with all that is before them?
-static bool needs_all(Ahead *a)
+// The marks of this part. Those under an opaque mark over all of the page do not matter.
+static List next_marks(Ahead *a)
 {
-    const List l = a->list;
-    Box page = {0, 0, a->im->w, a->im->h}, b, clip;
+    int points = 1 << 20;
+    List l = uncovered(a->r, a->im, a->list);
+    a->covered = a->covered || (l.n && hides_all(a->r->file, a->im, l.v, &points));
+    return l;
+}
+
+// Would these marks be drawn in another way with all that is before them? Over an opaque mark each
+// can be blended with the picture so far, and on a long page it is, see transparency_required().
+static bool needs_all(const Ahead *a, List l, const Scene *s)
+{
+    Box page = {0, 0, a->im->w, a->im->h};
     bool special = false;
     for (int i = 0; i < l.n; ++i) {
         const Draw *d = l.v[i].draw;
         special |= d->kind == FORM || d->ink.mode != NORMAL || d->ink.mask;
     }
-    if (!special) {
-        for (int i = 0; i < l.n && !a->covered; ++i) {
-            const Placed *op = l.v + i;
-            a->covered = op->draw->kind == FILL && plain(op->draw->ink) && axial(op->ctm) &&
-                         path_box(op->draw->path, &b) && rectangular_clip(op, &clip) &&
-                         contains(intersect(clip, mapped_box(op->ctm, b)), page);
-        }
-        return false;
-    }
+    if (!special || (a->covered && s->decoded > LONG_TEXT)) return false;
     Zones open;
     if (on_paper(a->r->file, l, page, &open) && !open.n && !shader_stack(l)) return false;
     if (!a->covered) return transparency_required(l, page);
-    // The rectangle is gone. Put another one in its place.
+    // That mark may be gone, and have any shape. Put a rectangle in its place.
     Vertex v[5] = {
         {{0, 0}, MOVE}, {{page.x1, 0}, LINE}, {{page.x1, page.y1}, LINE}, {{0, page.y1}, LINE}, {{0, 0}, LINE}};
     Draw cover = {.kind = FILL, .ctm = IDENTITY, .path = {v, 5}, .ink = {.alpha = 1}};
@@ -2047,15 +2148,17 @@ static int paint_part(void *arg, Scene *s)
     Ahead *a = arg;
     Box page = {0, 0, a->im->w, a->im->h};
     s->page.complete = true;
-    if (!place_page(s, &a->list, a->page->ctm, page, NO_NOTES)) return -1;
+    if (!place_page(s, &a->list, a->page->ctm, page, NO_NOTES, true)) return -1;
     s->page.complete = false;
-    if (needs_all(a)) {
+    const List l = next_marks(a);
+    const bool all = needs_all(a, l, s);
+    if (all && a->covered) return 2;
+    if (all || !(a->begun || a->covered || s->promised)) {
         a->whole = a->begun;
         return 0;
     }
     a->r->contours.path = NULL;  // of a clip that will be gone
-    bool ok = room_to_paint(a->im) &&
-              page_marks(a->r, a->im, uncovered(a->r, a->im, a->list), &s->marks, !a->begun, NULL);
+    bool ok = room_to_paint(a->im) && page_marks(a->r, a->im, l, &s->marks, !a->begun, NULL);
     a->r->contours.path = NULL;
     repeat_forget(a->r->pool);
     a->begun = true;
@@ -2074,16 +2177,17 @@ static bool paint_rest(Ahead *a, Scene *s)
     Renderer *r = a->r;
     int left = 65536;
     bool apart = blended(&s->notes, false, 0, &left);
-    if (!place_page(s, &a->list, a->page->ctm, (Box){0, 0, a->im->w, a->im->h}, apart ? NOTES_APART : NOTES) ||
-        !room_to_paint(a->im))
+    const Box page = {0, 0, a->im->w, a->im->h};
+    if (!place_page(s, &a->list, a->page->ctm, page, apart ? NOTES_APART : NOTES, a->begun) || !room_to_paint(a->im))
         return false;
-    if (a->begun && needs_all(a)) {
+    const List l = a->begun ? next_marks(a) : a->list;
+    if (a->begun && needs_all(a, l, s)) {
         a->whole = true;
         return false;
     }
     r->contours.path = NULL;
     if (a->begun) {
-        if (!page_marks(r, a->im, uncovered(r, a->im, a->list), &s->marks, false, NULL)) {
+        if (!page_marks(r, a->im, l, &s->marks, false, NULL)) {
             a->whole = compositor(a);
             return false;
         }
@@ -2100,18 +2204,18 @@ static bool draw_page(Renderer *r, int number, int side, Frame *im)
 #ifndef EMIPDF_NO_CACHE
     forms = &r->forms;
 #endif
-    bool contiguous = false, plain_paths = false, whole = false, entire = false;
+    bool contiguous = false, plain_paths = false, whole = false, entire = false, closed = false;
     for (;;) {
         Scene scene = {0};
         Ahead ahead = {.r = r, .im = im, .page = &page};
         r->contours.path = NULL;
         r->contours.left = 1 << 22;
         r->cells = r->copied = 0;
-        bool ok = interpret(&scene, r->file, &r->fonts, &page, forms, contiguous, plain_paths,
+        bool ok = interpret(&scene, r->file, &r->fonts, &page, forms, contiguous, plain_paths, closed,
                             whole ? (Painter){0} : (Painter){paint_part, settle_part, &ahead, entire});
         ok = ok && paint_rest(&ahead, &scene);
         bool fragments = scene.fragments != NULL || scene.miscut, packed = scene.packed;
-        bool misled = scene.misled, oversized = scene.oversized;
+        bool misled = scene.misled, oversized = scene.oversized, opened = scene.opened != NULL;
         mem_free(ahead.list.v);
         repeat_forget(r->pool);
         scene_free(&scene);
@@ -2130,6 +2234,7 @@ static bool draw_page(Renderer *r, int number, int side, Frame *im)
         else if (misled || ahead.whole) whole = true;
         else if ((fragments || packed) && !contiguous) contiguous = true;
         else if (packed && !plain_paths) contiguous = plain_paths = true;
+        else if (opened && !closed) closed = true;
         else return false;
     }
 }

@@ -3,10 +3,10 @@
 #include "draw.h"
 
 // Exact scan intervals for a single small closed contour, including
-// self-crossings and repeated edges. Output is nonzero fill coverage in
-// unit cells starting at (x,y). Reject coordinates outside this grid.
+// self-crossings and repeated edges. Output is fill coverage in unit
+// cells starting at (x,y). Reject coordinates outside this grid.
 enum { CELL_EDGES = 24, CELL_SIDE = 13 };
-bool cell_coverage(const Point *vertices, int n, int x, int y, double area[CELL_SIDE][CELL_SIDE]);
+bool cell_coverage(const Point *vertices, int n, bool even, int x, int y, double area[CELL_SIDE][CELL_SIDE]);
 
 // ---- Sums over the edges ----
 // If an outline winds once around its inside and around nothing else, the area

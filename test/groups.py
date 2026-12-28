@@ -113,6 +113,30 @@ def field(layers):
     )
 
 
+def ruled(retrace, wrapper=None):
+    """Faint ruled paper repeated in a grid of isolated groups."""
+    form = "/Type /XObject /Subtype /Form /BBox [0 0 64 64]"
+    domain = "/Domain [0 64 0 64]"
+    fn = stream("{pop pop 1 1 1}", f"/FunctionType 4 {domain} /Range [0 1 0 1 0 1]")
+    sh = f"/ShadingType 1 {domain} /ColorSpace /DeviceRGB /Function 4 0 R"
+    lines = " ".join(f"8 {y} m 56 {y} l" + (f" 8 {y} l" if retrace else "") for y in range(8, 57, 4))
+    leaf = stream(f"/S sh 0 G .1 w 1 J 1 j {lines} S", f"{form} /Resources << /Shading << /S << {sh} >> >> >>")
+    parts = [fn, leaf]
+    draw = " ".join(f"q /M gs .5 0 0 .5 {x} {y} cm /F Do Q" for x in (0, 32) for y in (0, 32))
+    for k in range(4):
+        state = "/ExtGState << /M << /BM /Multiply >> >>"
+        bank = f"/Resources << {state} /XObject << /F {5 + k} 0 R >> >>"
+        parts.append(stream(draw, f"{form} /Group << /S /Transparency /I true /CS /DeviceRGB >> {bank}"))
+
+    res = "/XObject << /F 9 0 R >>"
+    if wrapper is None:
+        return document("/F Do", parts, res, size=(64, 64))
+    ink = "/Group << /S /Transparency >>" if wrapper else ""
+    parts.append(stream("/F Do 0 g 11 14 17 20 re f", f"{form} {ink} /Resources << {res} >>"))
+    clip = "0 0 64 64 re 38 38 m 38 58 l 58 38 l h W* n"
+    return document(f"{clip} 1 g 0 0 64 64 re f /G Do", parts, "/XObject << /G 10 0 R >>", size=(64, 64))
+
+
 def turned(clip):
     """A half-opaque group on the slant whose marks take up little of its box."""
     form = stream(
@@ -149,6 +173,16 @@ def masked():
 
 def check(binary):
     with tempfile.TemporaryDirectory() as work:
+        # A round join at a reversal covers exactly the round cap.
+        single, doubled = [render(Path(work), binary, ruled(back), 112) for back in (False, True)]
+        assert single and doubled and single[:2] == doubled[:2]
+        assert max(abs(a - b) for a, b in zip(single[2], doubled[2])) <= 1
+        # Thirteen lines, each 48 units long and a tenth wide.
+        assert abs(255 - sum(single[2]) / len(single[2]) - 255 * 13 * 48 * .1 / 64**2) < .5
+        # Once the outer clip is applied, a nonisolated group with
+        # default ink must leave the same filtering as a plain form.
+        plain, group = [render(Path(work), binary, ruled(False, wrapper), 112) for wrapper in (False, True)]
+        assert plain and plain == group
         out = render(Path(work), binary, masked(), 240)
         assert out
         for i in range(27):

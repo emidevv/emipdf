@@ -113,7 +113,7 @@ int main(int argc, char **argv)
     void *volatile block = malloc((size_t)2 << 20);
     free(block);
     setvbuf(stdout, NULL, _IOLBF, 0);
-    puts("{\"paso\":\"motor\",\"nombre\":\"emiPDF\",\"version\":\"1.0.0\"}");
+    puts("{\"paso\":\"motor\",\"nombre\":\"emiPDF\",\"version\":\"1.1.0\"}");
     int side = argc >= 5 ? positive(argv[2]) : 0;
     if (!side || side > 16384) {
         puts("{\"paso\":\"abrir\",\"error\":\"invalid arguments\"}");
@@ -143,22 +143,22 @@ int main(int argc, char **argv)
             start_timer(n, i > 4);
             Frame frame = {0};
             start = now();
-            bool ok = false;
+            bool ok = false, library = false;
             if (n && n <= count) {
                 if (native) ok = render_page(native, n, side, &frame);
 #ifndef EMIPDF_NATIVE_ONLY
                 if (!ok) {
                     int pages = count;
                     if (!mu) mu = fallback_open(file, &pages);
-                    ok = mu && n <= pages && fallback_page(mu, n, side, &frame);
+                    ok = library = mu && n <= pages && fallback_page(mu, n, side, &frame);
                 }
 #endif
             }
             double elapsed = now() - start;
             alarm(0);
             if (ok && save_ppm(&frame, argv[3], n))
-                printf("{\"paso\":\"pagina\",\"n\":%d,\"s\":%.7f,\"pt\":[%.5f,%.5f],\"px\":[%d,%d]}\n", n, elapsed,
-                       frame.width, frame.height, frame.w, frame.h);
+                printf("{\"paso\":\"pagina\",\"n\":%d,\"s\":%.7f,\"pt\":[%.5f,%.5f],\"px\":[%d,%d]%s}\n", n, elapsed,
+                       frame.width, frame.height, frame.w, frame.h, library ? ",\"mupdf\":true" : "");
             else
                 printf("{\"paso\":\"pagina\",\"n\":%d,\"error\":\"%s\"}\n", n,
                        ok ? "output failure" : "page unavailable");

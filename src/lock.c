@@ -324,7 +324,7 @@ bool lock_open(Lock *lock, Obj dict, Obj trailer, Obj (*see)(void *, Obj), void 
 // ---- What it hides ---------------------------------------------------------
 
 // A stream may have a cipher of its own, mostly none for the metadata. It
-// keeps its filter, which no reader here knows.
+// keeps its filter, and who reads it has to see that this is none.
 Cipher lock_stream(const Lock *lock, Obj filter)
 {
     const Byte *p = filter.raw.data, *end = p ? p + filter.raw.len : NULL;

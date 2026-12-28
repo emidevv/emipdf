@@ -2,6 +2,7 @@
 #pragma once
 #include "draw.h"
 
+enum { MOST_EDGES = 2500000 };  // of one mark. See sweep_fill() for longer ones
 bool place(List *l, const Program *p, Matrix m, Box clip);
 // A non-NULL initial image is copied band by band before drawing.
 bool paint_over(Pool *pool, Frame *im, const Placed *ops, int count, bool clear, const Byte *initial);

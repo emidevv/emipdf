@@ -8,6 +8,7 @@ import hashlib
 import re
 import sys
 import tempfile
+import zlib
 
 PAD = bytes.fromhex("28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A")
 RIGHTS = -44
@@ -141,6 +142,9 @@ def encrypt(pdf, version, revision, bits=40, method="", password=b""):
     records = []
     for number, record in objects(pdf):
         head, mid, tail = record.partition(b"stream\n")
+        if b"/Crypt" in head:  # It has a cipher of its own, which is none.
+            records.append((number, record))
+            continue
         head = re.sub(
             rb"<([0-9a-f]+)>(?!>)",
             lambda m: b"<" + close(number, bytes.fromhex(m[1].decode())).hex().encode() + b">",
@@ -195,6 +199,12 @@ def packed(records, inside):
     )
 
 
+def cut_off(data):
+    """All of the data, and then a block of a kind that does not exist."""
+    flate = zlib.compressobj()
+    return flate.compress(data) + flate.flush(zlib.Z_FULL_FLUSH) + b"\7"
+
+
 if __name__ == "__main__":
     folder = tempfile.TemporaryDirectory(prefix="damaged-")
     draw = lambda pdf: render(folder.name, sys.argv[1], bytes(pdf), 96)
@@ -247,6 +257,24 @@ if __name__ == "__main__":
                 % (re.search(rb"/Encrypt \d+ 0 R", sealed)[0])
             )
         )(encrypt(good, 4, 4, 128, "AESV2")),
+        "contents that are not encrypted": encrypt(
+            document(
+                code,
+                [picture],
+                "/XObject << /I 4 0 R >>",
+                pack=lambda data: stream(data).replace(b"/Filter /FlateDecode", b"/Filter [/Crypt /FlateDecode]"),
+            ),
+            4,
+            4,
+            128,
+            "AESV2",
+        ),
+        "an end that is damaged": document(
+            code,
+            [picture],
+            "/XObject << /I 4 0 R >>",
+            pack=lambda data: stream(cut_off(data.encode()), "/Filter /FlateDecode", compress=False),
+        ),
         "only attachments encrypted": write(
             records
             + [

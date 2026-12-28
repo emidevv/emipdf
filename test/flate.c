@@ -25,7 +25,7 @@ static bool members(Pool *pool, Bytes in, const Buffer *expected)
         for (int k = 0; k < n; ++k) {
             Buffer b = {0};
             bool first;
-            if (!flate_next(flow, &b, &first)) break;
+            if (!flate_next(flow, &b, &first) || !b.len) break;
             if (first) {
                 if (members_seen && off != expected->len) ok = false;
                 ++members_seen;
@@ -51,10 +51,10 @@ static int split_whole(Bytes in, Buffer *fragments, size_t limit, Pool *pool)
     if (!f) return 0;
     while (count < n) {
         fragments[count] = (Buffer){0};
-        if (!flate_next(f, fragments + count, NULL)) break;
+        if (!flate_next(f, fragments + count, NULL) || !fragments[count].len) break;
         ++count;
     }
-    if (flate_end(f)) return n;
+    if (flate_end(f)) return count;
     for (int i = 0; i < count; ++i) discard(fragments + i);
     return 0;
 }
@@ -86,15 +86,14 @@ int main(int argc, char **argv)
         }
         if (total && used != out.len) return 6;
         if (total && !members(pool, bytes(&input), &out)) return 7;
-        int nwindow;
-        FlateFlow *window = flate_window(bytes(&input), max, pool, &nwindow);
+        FlateFlow *window = flate_window(bytes(&input), max, pool);
         if (window) {
             used = 0;
             bool matched = true;
-            for (int j = 0; j < nwindow; ++j) {
+            for (;;) {
                 Bytes part;
                 Buffer memory = {0};
-                if (!flate_borrow(window, &part, &memory)) break;
+                if (!flate_borrow(window, &part, &memory) || !part.len) break;
                 if (ok && (part.len > out.len - used || memcmp(part.data, out.data + used, part.len))) matched = false;
                 used += part.len;
                 flate_recycle(window, &memory);

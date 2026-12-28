@@ -6,6 +6,12 @@ PYTHON ?= python3
 build/native: src/main.c $(filter-out build/main.o,$(OBJ)) $(HEADERS) Makefile | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DEMIPDF_NATIVE_ONLY $(LDFLAGS) -o $@ src/main.c $(filter-out build/main.o,$(OBJ)) $(LDLIBS)
 
+# With the fonts that a test installs.
+APART := src/main.c src/installed.c
+build/trial: $(APART) $(OBJ) $(HEADERS) Makefile | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DEMIPDF_FONTS='"build/fonts"' $(LDFLAGS) -o $@ $(APART) \
+		$(filter-out $(APART:src/%.c=build/%.o),$(OBJ)) $(LDLIBS)
+
 # Without the shorter ways that have a switch, or without one of them: make build/slow DISABLE=NO_BOX
 # test/compare.py draws files with it and with the normal program and compares the pictures.
 DISABLE ?= SCALAR NO_FUNCTION_PREFIX NO_RESOURCE_INDEX NO_FORM_INDEX NO_FONT_RUNS NO_PARALLEL_FLATE NO_CACHE NO_BOX \
@@ -34,14 +40,15 @@ check-all: check-$(1)
 endef
 $(eval $(call part,area,coverage paint rect $(SHAPES)))
 $(eval $(call part,backdrop,backdrop paint coverage rect $(SHAPES)))
-$(eval $(call part,batch,batch micro layout coverage text program codes type3 geometry path $(READER)))
+$(eval $(call part,batch,batch micro layout coverage text installed program codes type3 geometry path $(READER)))
+$(eval $(call part,blocks,flate pool memory,1 8))
 $(eval $(call part,blend,blend paint coverage rect stroke shade gradient func geometry path $(READER)))
 $(eval $(call part,color,color gradient func $(READER)))
 $(eval $(call part,core,pool memory))
 $(eval $(call part,dash,dash paint coverage rect $(SHAPES)))
 $(eval $(call part,decimal))
 $(eval $(call part,dots,points geometry path lex pool memory))
-$(eval $(call part,filters,filters memory))
+$(eval $(call part,filters,filters pool memory))
 $(eval $(call part,flate,flate pool memory,,$(PYTHON) test/flate.py))
 $(eval $(call part,func,func $(READER)))
 $(eval $(call part,gradient,gradient $(READER)))
@@ -68,14 +75,17 @@ $(eval $(call program,jpx,$(filter-out main fallback,$(SRC:src/%.c=%)) device,$$
 
 # Whole pages, by our own code alone.
 check-render: build/native
-	@set -e; for case in alpha annotations appearances blend_variants brushes chains clip_fill clips combined damaged dense \
-	    direct_fonts groups images interrupt mesh page_values preferences process_ink program_variants repeat revisions \
-	    shadings text_modes tolerance; do $(PYTHON) -B test/$$case.py build/native; done
+	@set -e; for case in alpha annotations appearances blend_variants brushes chains clip_fill clips combined company \
+	    damaged deep dense direct_fonts fine_cells groups images interrupt large marks mesh packings page_values preferences \
+	    process_ink program_variants repeat revisions rims shadings specks stacks text_modes tolerance \
+	    wrapped; do $(PYTHON) -B test/$$case.py build/native; done
 	$(PYTHON) -B test/many.py build/native 20000
 # Pages that go to MuPDF.
-check-nested: emipdf
+check-nested: emipdf build/trial
 	$(PYTHON) -B test/nested.py ./emipdf
 	$(PYTHON) -B test/refused.py ./emipdf
+	$(PYTHON) -B test/far.py ./emipdf
+	$(PYTHON) -B test/installed.py build/trial build/fonts
 # Small files that ask for a lot. Each has to end in time with a picture or an error.
 check-attack: emipdf
 	$(PYTHON) -B test/attack/run.py ./emipdf

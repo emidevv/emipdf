@@ -47,11 +47,37 @@ def cases():
             yield i, split, document(code, trio if split else [rgb], res, size=(8, 8)), pixels
 
 
+def page_grid(folder, binary):
+    # The six-unit pitch cannot be stored exactly as pixels per point.
+    # Every center maps to an integer, even after shifting the crop box.
+    opts = "/CropBox [5 7 155 97] /UserUnit 1.25"
+    dom = "[-2 50 -2 50]"
+    fn = stream(
+        "{2 copy dup cvi eq exch dup cvi eq and {1} {0} ifelse 3 1 roll 48 div exch 48 div exch}",
+        f"/FunctionType 4 /Domain {dom} /Range [0 1 0 1 0 1]",
+    )
+    for rotate in range(0, 360, 90):
+        for swap in (False, True):
+            mat = "0 3 -3 0 152 10" if swap else "3 0 0 3 8 10"
+            sh = f"<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain {dom} /Matrix [{mat}] /Function 4 0 R >>"
+            pdf = document("/H sh", [fn], f"/Shading << /H {sh} >>", size=(190, 130), rotate=rotate, options=opts)
+            w, h, out = render(folder, binary, pdf, 25)
+            assert (w, h) == ((15, 25) if rotate % 180 else (25, 15))
+            for j in range(h):
+                for i in range(w):
+                    x, y = [(i, 14 - j), (j, i), (24 - i, j), (24 - j, 14 - i)][rotate // 90]
+                    u, v = (y, 24 - x) if swap else (x, y)
+                    start = 3 * (j * w + i)
+                    r, g, b = out[start : start + 3]
+                    assert r == 255 and abs(g - 255 * u / 24) <= 1 and abs(b - 255 * v / 24) <= 1, (rotate, swap, i, j, r, g, b)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
+        page_grid(Path(work), sys.argv[1])
         for i, split, pdf, expected in cases():
             output = render(Path(work), sys.argv[1], pdf, 8)
             assert output and output[:2] == (8, 8), (i, split)
             errors = [abs(a - b) for a, b in zip(output[2], expected)]
             assert max(errors) <= 1, (i, split, max(errors))
-    print("All 12 shading representations agree with analytic pixels")
+    print("All 20 shading representations agree with analytic pixels")

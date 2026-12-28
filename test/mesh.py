@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Each diagonal of a square, with short flag bits and either reuse code."""
+"""Each diagonal of a square, with short flag bits and either reuse code. Stacked lattices, thousands of patches."""
 
-import tempfile
+import struct
 import sys
+import tempfile
 from pathlib import Path
 from pdfwriter import document, render, stream
 
@@ -40,6 +41,25 @@ def stacked(prefix=""):
     return document(prefix + "/M gs /R sh /B sh", [layer((255, 0, 0)), layer((0, 0, 255))], resources, size=(16, 16))
 
 
+def folded(n=9000):
+    """Bow ties as wide as the page, each of which needs thousands of cells to follow its twist"""
+    border = (0, 0), (0, 1), (0, 2), (0, 3), (1, 3), (2, 3), (3, 3), (3, 2), (3, 1), (3, 0), (2, 0), (1, 0)
+    inner = (1, 1), (1, 2), (2, 2), (2, 1)
+    data = bytearray()
+    for i in range(n):
+        data += b"\0"
+        for u, v in border + inner:
+            x, y = (u * (3 - v) + (3 - u) * v) / 9, (798 * i / (n - 1) + 2 * v / 3) / 800
+            data += struct.pack(">HH", round(65535 * x), round(65535 * y))
+        data += bytes((40, 120, 200)) * 4
+    mesh = stream(
+        data,
+        "/ShadingType 7 /ColorSpace /DeviceRGB /Decode [0 800 0 800 0 1 0 1 0 1] "
+        "/BitsPerFlag 8 /BitsPerCoordinate 16 /BitsPerComponent 8",
+    )
+    return document("/S sh", [mesh], "/Shading << /S 4 0 R >>", size=(800, 800))
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         for bits in (2, 4, 8):
@@ -55,4 +75,9 @@ if __name__ == "__main__":
         out = render(Path(work), sys.argv[1], stacked("0 1 0 rg 0 0 8 16 re f "), 16)
         assert out and out[2] == (bytes((0, 64, 0)) * 8 + bytes((128, 64, 128)) * 8) * 16
         print("Two semitransparent lattice meshes multiplied on a transparent page passed")
+        out = render(Path(work), sys.argv[1], folded(), 800)
+        assert out
+        for y in range(3, 797):
+            assert out[2][2400 * y + 300 : 2400 * y + 2100] == bytes((40, 120, 200)) * 600, y
+        print("9000 patches that fold passed")
     print("Both triangle reuse flags at all three flag widths passed")

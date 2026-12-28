@@ -36,13 +36,17 @@ static inline double longest(Matrix m) { return .5 * (hypot(m.a + m.d, m.b - m.c
 // Lines are drawn at least this many pixels wide. In proportion to their width
 // the finest lines of maps and technical drawings would leave no trace. Those
 // that are finer yet are not made to be seen at this scale: thousands of them
-// may lie in one pixel.
+// may lie in one pixel. Nor does a line get wider than it is long, which is
+// given in pixels: dots and other specks that lie close together have to take
+// the area that they have. So do lines that follow each other in less than a
+// pixel: nobody sees one of them, only how dark all of them are.
 #define THINNEST .2
+#define APART 1.
 #define UNSEEN .01
-static inline double visible_width(double width, double scale)
+static inline double visible_width(double width, double scale, double length)
 {
-    double wide = width * scale;
-    return wide < THINNEST && wide >= UNSEEN ? THINNEST / scale : width;
+    double wide = width * scale, least = length < THINNEST ? length : THINNEST;
+    return wide < least && wide >= UNSEEN ? least / scale : width;
 }
 
 static inline bool invert(Matrix m, Matrix *result)

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "text.h"
+#include "installed.h"
 #include "type3.h"
 #include "paint.h"
 #include "program.h"
@@ -916,6 +917,7 @@ struct Face {
     bool named, differs;  // has a base encoding or /Differences
     bool expert;          // its program has the Expert encoding
     bool local;           // has a name in GBK, and so has its text
+    bool installed;       // comes from this machine, not from the file
     Map cmap, unicode;    // codes to characters, characters to Unicode
     File *file;
     Obj procedures, resources;
@@ -944,6 +946,7 @@ struct FontCache {
     Stamp *stamps[THREADS];
     Unpacked *unpacked;
     Face *faces, *bin[256];  // by the last bits of the number of the object
+    Installed *installed;
     int count, maps;
 };
 
@@ -1317,6 +1320,24 @@ static bool substitute(Face *f, Obj d, unsigned flags, bool described)
     return stands_in(f, data, len);
 }
 
+// The font itself, if the file only names it or brings it damaged and it is installed
+// on this machine. The standard fonts have stand-ins that are the same everywhere.
+static bool installed(Face *f, Obj d)
+{
+    char text[128];
+    Obj n = get(f->file, d, "BaseFont");
+    const char *given = n.kind == NAME ? plain_name(n.raw, text) : NULL;
+    if (!given) return false;
+    const char *known = pdf_clean_font_name(given);
+    if (known != given && (!strcmp(known, given) || !strcmp(known, "Symbol") || !strcmp(known, "ZapfDingbats"))) return false;
+    const Bytes b = installed_font(&f->owner->installed, given);
+    if (program_kind(b) != TRUETYPE || !(f->shapes = shapes_open(f->owner->outlines, b))) return false;
+    f->program = b;
+    f->kind = TRUETYPE;
+    f->charts = charts(b, 0);
+    return f->installed = f->stretch = true;
+}
+
 static const char *const *known_encoding(Obj v)
 {
     return name(v, "WinAnsiEncoding")     ? fz_glyph_name_from_win_ansi
@@ -1436,10 +1457,17 @@ static bool composite(Face *f, File *file, Obj d)
     f->cid = true;
     Obj desc = get(file, c, "FontDescriptor"), to_gid = get(file, c, "CIDToGIDMap");
     int state = program(f, file, desc);
-    if (state == BROKEN) return false;
-    if (state == ABSENT) {
-        if (!collection(f, get(file, get(file, c, "CIDSystemInfo"), "Ordering")) && !readable(f, d, c)) return false;
-    } else if (to_gid.kind == DICT) {
+    if (state == ABSENT && collection(f, get(file, get(file, c, "CIDSystemInfo"), "Ordering"))) state = OPENED;
+    else if (state != OPENED && f->two_bytes && installed(f, c)) {
+        // Codes are the numbers of glyphs in the font that the writer had. A map to
+        // Unicode is surer, as there are several versions of most fonts.
+        Obj map = get(file, d, "ToUnicode");
+        if (map.kind == DICT) (void)read_map(f, &f->unicode, map);
+        state = OPENED;
+    }
+    if (state == BROKEN || (state == ABSENT && !readable(f, d, c))) return false;
+    if (f->kind == SUBSTITUTE) return widths(file, c, f) && (!f->vertical || tall_metrics(file, c, f));
+    if (to_gid.kind == DICT) {
         if (!decode_stream(file, to_gid, &f->to_gid, 1u << 20) || f->to_gid.len < 2) return false;
     } else if (to_gid.kind && !name(to_gid, "Identity") && !word(to_gid, "null")) return false;
     else if (f->kind == OPENTYPE) {
@@ -1483,6 +1511,10 @@ static bool simple(Face *f, File *file, Obj d)
     f->symbolic = flags & SYMBOLIC;
     f->nonsymbolic = flags & NONSYMBOLIC;
     int state = program(f, file, desc);
+    if (state != OPENED && installed(f, d)) {
+        f->base = fz_glyph_name_from_adobe_standard;
+        state = OPENED;
+    }
     if (state == BROKEN) return false;
     if (state == ABSENT && local_name(get(file, d, "BaseFont")) && name(enc, "WinAnsiEncoding")) {
         f->cid = f->local = true;
@@ -1738,10 +1770,9 @@ static int composite_glyph(Face *f, int cid, bool *blank)
 {
     if (f->unicode.part[0]) {
         int unicode = map_character(&f->unicode, (unsigned)cid);
-        if (unicode <= 0) return -2;
         *blank = unicode == 32 || unicode == 160 || unicode == 0x3000;
-        int gid = by_character(f, unicode);
-        return gid ? gid : -1;
+        int gid = unicode > 0 ? by_character(f, unicode) : 0;
+        if (gid || !f->installed) return gid ? gid : unicode > 0 ? -1 : -2;
     }
     int gid = f->to_gid.len ? (int)half(bytes(&f->to_gid), 2 * (size_t)cid) : cid;
     return gid ? gid : -1;
@@ -1813,13 +1844,14 @@ static bool outline(Face *f, int code, int found, bool blank, int thread, Glyph 
     if (isnan(way)) way = own;
     // The Latin letters of an East Asian font stand in wide cells, but
     // are not wide themselves.
-    else if (f->stretch && way > 0 && own > (f->cid ? way : 0))
+    else if (f->stretch && way > 0 && own > (f->cid || f->installed ? way : 0))
         for (int i = 0; i < path.n; ++i) path.v[i].p.x *= way / own;
     // An embedded font shows its own glyph for a missing character, mostly
-    // a box. We leave that to the library for a space and for a font that
-    // stands in for another.
-    ok = ok && found != -2 && !(found < 0 && path.n && (blank || f->kind == SUBSTITUTE)) &&
-         freeze(&path, f->owner->outlines + thread, &glyph->path);
+    // a box. We leave that to the library for a space, for a font that stands
+    // in for another, and for one of this machine whatever it shows.
+    const bool missing = found < 0 || (f->installed && !found);
+    const bool other = f->installed ? path.n || !blank : path.n && (blank || f->kind == SUBSTITUTE);
+    ok = ok && found != -2 && !(missing && other) && freeze(&path, f->owner->outlines + thread, &glyph->path);
     clear_path(&path);
     if (!ok) return false;
     glyph->advance = way;
@@ -2047,12 +2079,11 @@ void fonts_ahead(FontCache **cache, File *file, const Selected *font, int count,
         memset(a.codes[i], 0, size);
         if (font_known(c, d)) continue;
         const Obj stream = program_stream(file, get(file, composed ? descendant(file, d) : d, "FontDescriptor"));
-        Obj params;
-        bool flat = false;
+        Payload packing;
         Unpacked *u = stream.kind == DICT ? unpacked(c, stream) : NULL;
-        if (!u || u->state != PACKED || u->raw.data || !stream_bytes(file, stream, &u->raw, &flat, &params) || !flat ||
-            params.kind)
+        if (!u || u->state != PACKED || u->raw.data || !stream_open(file, stream, &packing) || !stream_flate(&packing))
             continue;
+        u->raw = packing.data;
         int at = a.programs++;
         for (; at && a.program[at - 1]->raw.len < u->raw.len; --at) a.program[at] = a.program[at - 1];
         a.program[at] = u;
@@ -2115,5 +2146,6 @@ void font_drop(FontCache *c)
         mem_free(u);
     }
     fz_drop_context(c->ctx);
+    installed_drop(c->installed);
     mem_free(c);
 }

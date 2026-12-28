@@ -23,6 +23,7 @@
 #define BORDER 65535
 #define MAX_CELLS 512
 #define MAX_PAINTS 4096
+#define COPIES 1024
 #define MAX_CLIPS 32
 #define MAX_CONTOUR 32768
 #define MAX_OUTLINE 65536
@@ -427,11 +428,11 @@ static bool opaque(const Tile *t)
     return true;
 }
 
-static void measure_program_scales(Library *lib, const Program *prog, double dev_scale, int depth, int *visits);
+static void measure_program_scales(Library *lib, const Program *prog, double dev_scale, int *visits);
 
-static void measure_tile_scale(Library *lib, const Program *p, double dev_scale, int depth, int *visits)
+static void measure_tile_scale(Library *lib, const Program *p, double dev_scale, int *visits)
 {
-    if (!p || depth >= 96 || --*visits < 0 || !isfinite(dev_scale) || !(dev_scale > 0)) return;
+    if (!p || --*visits < 0 || !isfinite(dev_scale) || !(dev_scale > 0)) return;
     int idx = -1;
     for (int i = 0; i < lib->nscales; ++i) {
         if (lib->scales[i].source == p) {
@@ -447,19 +448,19 @@ static void measure_tile_scale(Library *lib, const Program *p, double dev_scale,
         idx = lib->nscales++;
         lib->scales[idx] = (ScaleEntry){p, dev_scale};
     }
-    measure_program_scales(lib, p, dev_scale, depth + 1, visits);
+    measure_program_scales(lib, p, dev_scale, visits);
 }
 
-static void measure_program_scales(Library *lib, const Program *prog, double dev_scale, int depth, int *visits)
+static void measure_program_scales(Library *lib, const Program *prog, double dev_scale, int *visits)
 {
-    if (!prog || depth >= 96 || *visits < 0) return;
+    if (!prog || *visits < 0) return;
     for (const Draw *d = prog->first; d; d = d->next) {
         if (d->kind == FORM && d->child) {
             double fs = dev_scale * norm(concat(d->ctm, d->child->matrix));
-            measure_program_scales(lib, d->child, fs, depth + 1, visits);
+            measure_program_scales(lib, d->child, fs, visits);
         } else if (d->ink.pattern && !d->ink.pattern->shading.kind) {
             double ps = dev_scale * norm(d->ink.pattern->matrix);
-            measure_tile_scale(lib, d->ink.pattern, ps, depth + 1, visits);
+            measure_tile_scale(lib, d->ink.pattern, ps, visits);
         }
     }
 }
@@ -501,12 +502,12 @@ static bool paired_path(const Program *p)
            b->ink.alpha > 0 && !a->ink.pattern && !b->ink.pattern;
 }
 
-static bool form_is_plain_normal(const Program *p, int depth)
+static bool form_is_plain_normal(const Program *p)
 {
-    if (!p || !p->complete || depth > 32 || (p->knockout && !paired_path(p))) return false;
+    if (!p || !p->complete || (p->knockout && !paired_path(p))) return false;
     for (const Draw *d = p->first; d; d = d->next) {
         if (d->ink.mode != NORMAL || d->ink.mask) return false;
-        if (d->kind == FORM && !form_is_plain_normal(d->child, depth + 1)) return false;
+        if (d->kind == FORM && !form_is_plain_normal(d->child)) return false;
     }
     return true;
 }
@@ -587,12 +588,11 @@ static void remove_hidden(Region *r, const Paint *cover)
     r->count = kept;
 }
 
-static Tile *build(Library *lib, const Program *p, int depth);
+static Tile *build(Library *lib, const Program *p);
 
 static bool collect_paints(Library *lib, Tile *t, const Program *prog, Matrix base_m, Box clip_box,
-                           const Region *in_clips, int in_nclips, double tol, int depth, int form_depth, PaintBuf *buf)
+                           const Region *in_clips, int in_nclips, double tol, PaintBuf *buf)
 {
-    if (form_depth >= 32) return false;
     for (const Draw *d = prog->first; d; d = d->next) {
         if (d->ink.mask) return false;
         Box dbox = clip_box;
@@ -625,7 +625,7 @@ static bool collect_paints(Library *lib, Tile *t, const Program *prog, Matrix ba
             const Program *form = d->child;
             if (!form || !form->complete || (form->knockout && !form->group)) return false;
             if (d->ink.alpha != 1.0 || d->stroke_alpha != 1.0 || d->ink.mode != NORMAL) return false;
-            if (form->group && !form_is_plain_normal(form, 0)) return false;
+            if (form->group && !form_is_plain_normal(form)) return false;
             Matrix fm = concat(base_m, concat(d->ctm, form->matrix));
             if (!matrix_ok(fm)) return false;
             if (axial(fm)) {
@@ -640,7 +640,7 @@ static bool collect_paints(Library *lib, Tile *t, const Program *prog, Matrix ba
             }
             if (!nonempty(dbox)) continue;
             int first = buf->n;
-            if (!collect_paints(lib, t, form, fm, dbox, dclips, dnclips, tol, depth, form_depth + 1, buf)) return false;
+            if (!collect_paints(lib, t, form, fm, dbox, dclips, dnclips, tol, buf)) return false;
             if (form->knockout && buf->n == first + 2) buf->v[first + 1].knocks_out_fill = true;
             continue;
         }
@@ -674,7 +674,7 @@ static bool collect_paints(Library *lib, Tile *t, const Program *prog, Matrix ba
         if (op.alpha < 1.0 || op.mode != NORMAL) t->has_trans = true;
         if (d->ink.pattern) {
             if (d->ink.pattern->shading.kind) return false;
-            op.child = build(lib, d->ink.pattern, depth + 1);
+            op.child = build(lib, d->ink.pattern);
             if (!op.child) return false;
             Matrix m_c2p = concat(base_m, d->ink.pattern->matrix);
             if (!invert(m_c2p, &op.child_inv)) return false;
@@ -723,14 +723,14 @@ static bool buried(Library *lib, Tile *t, const Program *p, double tol)
 }
 
 // How many copies at the end of the last row hide all others, 0 if none do.
-static int hiding(Library *lib, Tile *t, const Program *p, Box cell, int most, double tol, int depth)
+static int hiding(Library *lib, Tile *t, const Program *p, Box cell, int most, double tol)
 {
     PaintBuf buf = {0};
     int found = 0;
     for (int n = 0; n < most && !found; ++n) {
         double x = -n * t->dx;
         Box box = intersect(t->box, (Box){cell.x0 + x, cell.y0, cell.x1 + x, cell.y1});
-        if (!nonempty(box) || !collect_paints(lib, t, p, (Matrix){1, 0, 0, 1, x, 0}, box, NULL, 0, tol, depth, 0, &buf))
+        if (!nonempty(box) || !collect_paints(lib, t, p, (Matrix){1, 0, 0, 1, x, 0}, box, NULL, 0, tol, &buf))
             break;
         if (opaque(&(Tile){.box = t->box, .paint = buf.v, .n = buf.n})) found = n + 1;
     }
@@ -738,9 +738,9 @@ static int hiding(Library *lib, Tile *t, const Program *p, Box cell, int most, d
     return found;
 }
 
-static Tile *build(Library *lib, const Program *p, int depth)
+static Tile *build(Library *lib, const Program *p)
 {
-    if (!p || depth >= 96 || !p->complete || !p->pattern || lib->n >= MAX_CELLS ||
+    if (!p || !p->complete || !p->pattern || lib->n >= MAX_CELLS ||
         !(p->dx > 1e-12 && p->dy > 1e-12 && p->dx < 1e15 && p->dy < 1e15))
         return NULL;
     for (int i = 0; i < lib->n; ++i)
@@ -758,7 +758,10 @@ static Tile *build(Library *lib, const Program *p, int depth)
     }
     double kx = bw > p->dx ? ceil((bw - 1e-9 * p->dx) / p->dx) : 1,
            ky = bh > p->dy ? ceil((bh - 1e-9 * p->dy) / p->dy) : 1;
-    bool many = kx * ky > 64;
+    int marks = 0;
+    for (const Draw *d = p->first; d && marks < COPIES; d = d->next) ++marks;
+    // Below this it is quick to look at each copy, whatever is in it.
+    bool many = kx * ky > 64 && kx * ky * marks > COPIES;
     if (many && (bw < p->dx || bh < p->dy)) return NULL;
 
     Tile *t = take(&lib->arena, 1, sizeof *t);
@@ -783,7 +786,7 @@ static Tile *build(Library *lib, const Program *p, int depth)
         return lib->tiles[lib->n++] = t;
     }
     if (many) {
-        kx = hiding(lib, t, p, pbox, (int)fmin(kx, 64), tol, depth);
+        kx = hiding(lib, t, p, pbox, (int)fmin(kx, 64), tol);
         ky = 1;
         if (!kx || lib->n == MAX_CELLS) return NULL;
     }
@@ -797,7 +800,7 @@ static Tile *build(Library *lib, const Program *p, int depth)
             Box copy_box = intersect(fund, (Box){pbox.x0 + sx, pbox.y0 + sy, pbox.x1 + sx, pbox.y1 + sy});
             if (!nonempty(copy_box)) continue;
             Matrix shift = {1, 0, 0, 1, sx, sy};
-            ok = collect_paints(lib, t, p, shift, copy_box, NULL, 0, tol, depth, 0, &buf);
+            ok = collect_paints(lib, t, p, shift, copy_box, NULL, 0, tol, &buf);
         }
     }
     if (ok && buf.n > 0) {
@@ -1599,7 +1602,7 @@ static bool integrate(JobData *job, double x, double y, double r, int depth, boo
 // the actual affine footprint. Retain the filtered values, including alpha,
 // for interpolation at arbitrary phases. Partial outer pixels still use
 // their own geometry.
-enum { OVERSAMPLE = 2, MAX_TAPS = 4096 };
+enum { OVERSAMPLE = 2, MAX_TAPS = 4096, SMALL_CELL = 32 };
 typedef struct {
     int x, y;
     double weight;
@@ -3406,7 +3409,7 @@ static void finish_paper(Pyramid *p)
 
 static int pyramid_fill(Pool *pool, JobData *job, Library *lib)
 {
-    if (!job->tile->has_child || job->tile->level >= 96 || job->outer_alpha != 1 || !rectilinear_mask(job, false))
+    if (!job->tile->has_child || job->outer_alpha != 1 || !rectilinear_mask(job, false))
         return 0;
     bool aligned = rectilinear_mask(job, true);
     Pyramid p = {.job = job, .pool = pool, .space = GRID_LIMIT};
@@ -3817,8 +3820,8 @@ static int paint_union(Library *lib, Pool *pool, Frame *im, const Placed *v, int
     Matrix world = concat(v->base, source->matrix), local;
     if (!invert(world, &local)) return 0;
     int budget = 16384;
-    measure_tile_scale(lib, source, norm(world), 0, &budget);
-    Tile *t = build(lib, source, 0);
+    measure_tile_scale(lib, source, norm(world), &budget);
+    Tile *t = build(lib, source);
     if (!t || lib->n != 1 || t->has_child) return 0;
     Arena *arena = &lib->arena;
     Paint *shapes = take(arena, (size_t)n, sizeof *shapes);
@@ -4585,8 +4588,8 @@ static int dense_run(Pool *pool, Frame *im, const Placed *v, int count, Library 
     for (const Draw *d = source->first; d; d = d->next)
         if (d->ink.pattern || d->kind == FORM) return 0;
     int visits = 16384;
-    measure_tile_scale(lib, source, norm(m), 0, &visits);
-    Tile *t = build(lib, source, 0);
+    measure_tile_scale(lib, source, norm(m), &visits);
+    Tile *t = build(lib, source);
     if (!t || t->has_child) return 0;
     // Bound the cost of all phase integrals before filling any patch.
     // The integrator sweeps the shorter of the two periods horizontally.
@@ -4743,8 +4746,8 @@ static bool filter_texture(Library *lib, Program *p, int w, int h, Byte *rgb, By
 {
     double scale = fmax(w / p->dx, h / p->dy);
     int visits = 16384;
-    measure_tile_scale(lib, p, scale, 0, &visits);
-    Tile *t = build(lib, p, 0);
+    measure_tile_scale(lib, p, scale, &visits);
+    Tile *t = build(lib, p);
     if (!t || !t->has_child) return false;
     Matrix m = {p->dx / w, 0, 0, -p->dy / h, p->box.x0, p->box.y0 + p->dy};
     if (!prepare_library(NULL, lib, t, m, scale)) return false;
@@ -4777,7 +4780,7 @@ bool tile_texture(Bytes data, int w, int h, Byte *rgb, Byte *alpha)
     FontCache *fonts = NULL;
     Library lib = {0};
     bool ok = count == 1 && file_page(file, 1, w, &page, &im) &&
-              interpret(&scene, file, &fonts, &page, NULL, true, true, (Painter){0});
+              interpret(&scene, file, &fonts, &page, NULL, true, true, false, (Painter){0});
     if (ok) {
         Draw *d = scene.page.first;
         ok = d && d->kind == FILL && d->ink.pattern && filter_texture(&lib, d->ink.pattern, w, h, rgb, alpha);
@@ -4844,8 +4847,7 @@ static Tile *visible_tile(Library *lib, const Program *source, JobData *job)
     Matrix m = job->transform;
     double scale = job->scale;
     const Program *p = source;
-    int depth = 0;
-    while (!job->nclips && depth < 95) {
+    while (!job->nclips) {
         const Program *c = view_child(p, mapped_box(m, job->clip));
         Matrix inv;
         if (!c || !c->pattern || c->shading.kind || !invert(c->matrix, &inv)) break;
@@ -4855,11 +4857,10 @@ static Tile *visible_tile(Library *lib, const Program *source, JobData *job)
         m = next;
         scale = size;
         p = c;
-        ++depth;
     }
-    if (depth && simple_repeat(p)) {
+    if (p != source && simple_repeat(p)) {
         // Only a proved opaque descendant hides all earlier paints.
-        Tile *t = build(lib, p, depth);
+        Tile *t = build(lib, p);
         if (t && t->solid && t->level >= 2) {
             job->transform = m;
             job->scale = scale;
@@ -4872,7 +4873,7 @@ static Tile *visible_tile(Library *lib, const Program *source, JobData *job)
 #else
     (void)job;
 #endif
-    return build(lib, source, 0);
+    return build(lib, source);
 }
 
 #ifndef EMIPDF_NO_TILE_CACHE
@@ -4974,13 +4975,15 @@ static bool rich_row(void *ctx, int y, int slot)
     return true;
 }
 
-static bool affine_picture(const Program *source, int depth, int *left)
+// Normal marks, whatever their opacity and masks, change what is beneath them by a
+// share that does not depend on it.
+static bool affine_picture(const Program *source, int *left)
 {
-    if (!source || depth > 32 || !source->complete || source->knockout || --*left < 0) return false;
+    if (!source || !source->complete || source->knockout || --*left < 0) return false;
     for (const Draw *d = source->first; d; d = d->next) {
-        if (d->ink.mode != NORMAL || d->ink.mask || --*left < 0) return false;
-        if (d->kind == FORM && !affine_picture(d->child, depth + 1, left)) return false;
-        if (d->ink.pattern && !affine_picture(d->ink.pattern, depth + 1, left)) return false;
+        if (d->ink.mode != NORMAL || --*left < 0) return false;
+        if (d->kind == FORM && !affine_picture(d->child, left)) return false;
+        if (d->ink.pattern && !affine_picture(d->ink.pattern, left)) return false;
     }
     return true;
 }
@@ -5029,12 +5032,75 @@ static void side_filters(Pyramid *p, CellBank *bank, Prepared *item, Texture sid
     p->root->plane->sides = sides;
 }
 
+// The side of a square of pixels that both sides of an upright cell divide, if it is small.
+static int whole_period(Matrix m)
+{
+    double x = fabs(m.a) + fabs(m.c), y = fabs(m.b) + fabs(m.d);
+    if (!axial(m) || x < .5 || y < .5 || fabs(x - round(x)) > 1e-6 || fabs(y - round(y)) > 1e-6) return 0;
+    int n = 1;
+    while (n < SMALL_CELL && (n % (int)round(x) || n % (int)round(y))) ++n;
+    return n < SMALL_CELL ? n : 0;
+}
+
+// One axis of the cell. A pixel is so many periods wide and high along it, and has so
+// many samples between its middle and its corners.
+typedef struct {
+    double x, y, start, reach, step;
+    double mean;  // the share of the whole periods in a pixel
+} Axis;
+
+// Of the periods that a pixel spans, all whole ones show the mean of the cell. Without
+// them the filter is small. A thin cell with many samples is joined to its neighbours.
+static void narrow_axis(Axis *v, bool upright)
+{
+    enum { WHOLE = 3, MANY = 16, FEW = 64, MOST = MAX_TAPS / 20 };
+    double span = fabs(v->x) + fabs(v->y), share = 1;
+    if (upright && span >= WHOLE && span < 1e9) {
+        double whole = floor(span) - 1;
+        v->start = fmod(v->start + copysign(.5 * whole, v->x + v->y), 1);
+        v->mean = whole / span;
+        share = 1 - v->mean;
+    } else if (span >= MANY) {
+        v->start = 0;
+        v->mean = 1;
+        share = FEW / v->reach;
+    }
+    double n = ceil(fmax(1, v->reach * share / MOST));
+    v->x *= share / n;
+    v->y *= share / n;
+    v->start /= n;
+    v->reach *= share / n;
+    v->step *= n;
+}
+
+// Mix the samples of a cell with their means along both axes. Then sum up each row.
+static void sum_picture(Plane *q, float mean_x, float mean_y)
+{
+    int n = q->n;
+    Texel *all = q->prefix + q->pad + 1;
+    for (int x = 0; mean_y > 0 && x < n; ++x) {
+        Texel sum = {0};
+        for (int y = 0; y < n; ++y) sum += all[(size_t)y * q->stride + x];
+        sum *= mean_y / n;
+        for (int y = 0; y < n; ++y) all[(size_t)y * q->stride + x] = sum + all[(size_t)y * q->stride + x] * (1 - mean_y);
+    }
+    for (int y = 0; y < n; ++y) {
+        Texel *row = all + (size_t)y * q->stride - 1, sum = {0};
+        for (int x = 1; mean_x > 0 && x <= n; ++x) sum += row[x];
+        sum *= mean_x / n;
+        for (int x = 1; mean_x > 0 && x <= n; ++x) row[x] = sum + row[x] * (1 - mean_x);
+        row[0] = (Texel){0};
+        for (int x = 0; x < n; ++x) row[x + 1] = row[x] + row[x + 1];
+        extend_row(row, n, q->pad);
+    }
+}
+
 static bool filter_picture(Pool *pool, struct Renderer *r, DrawCells draw, Frame *im, const Program *source,
                            Matrix world, Box clip, double opacity)
 {
     Matrix lattice = concat(world, (Matrix){source->dx, 0, 0, source->dy, source->box.x0, source->box.y0}), unit;
     double major = norm(lattice);
-    if (!(major > 0 && major <= 384 && invert(lattice, &unit) && fabs(unit.e) + fabs(unit.f) < 1e8)) return false;
+    if (!(major > 0 && major <= 384 && invert(lattice, &unit))) return false;
     int w = (int)ceil(clip.x1) - (int)floor(clip.x0);
     int h = (int)ceil(clip.y1) - (int)floor(clip.y0);
     double cell_area = fabs(lattice.a * lattice.d - lattice.b * lattice.c);
@@ -5043,7 +5109,9 @@ static bool filter_picture(Pool *pool, struct Renderer *r, DrawCells draw, Frame
     // pixel, with finer integration on small cells. For large cells
     // (above 96 pixels) scale up to 1024 area samples (512 display knots).
     double samples = major <= 96 ? fmin(384, fmax(8 * major, fmin(160, 12 * major))) : fmin(1024, fmax(384, 4 * major));
-    int n = 8 * (int)fmax(8, ceil(samples / 8)), left = 65536;
+    int n = 8 * (int)fmax(8, ceil(samples / 8)), left = 65536, pixels = whole_period(lattice);
+    // Pixels that recur with the cell have samples of their own, and a knot in the middle.
+    if (pixels) n = 8 * pixels * ((n + 8 * pixels - 1) / (8 * pixels));
     size_t area = (size_t)w * h;
     Pool *rows = area < 16384 ? NULL : pool;
     double rx = .5 * n * (fabs(unit.a) + fabs(unit.c)), ry = .5 * n * (fabs(unit.b) + fabs(unit.d));
@@ -5052,7 +5120,16 @@ static bool filter_picture(Pool *pool, struct Renderer *r, DrawCells draw, Frame
         rx *= .5;
         ry *= .5;
     }
-    if (!(rx + ry < MAX_TAPS / 4)) return false;
+    Axis across = {unit.a, unit.c, unit.e, rx, source->dx, 0}, along = {unit.b, unit.d, unit.f, ry, source->dy, 0};
+    const bool upright = axial(lattice);
+    if (8 * ((upright ? 0 : rx) + ry) >= MAX_TAPS - 16) {
+        narrow_axis(&across, upright);
+        narrow_axis(&along, upright);
+        unit = (Matrix){across.x, along.x, across.y, along.y, across.start, along.start};
+        rx = across.reach;
+        ry = along.reach;
+    }
+    if (!(fabs(unit.e) + fabs(unit.f) < 1e8 && fabs(determinant(unit)) > 0)) return false;
     bool edges = n * (n + 4 * rx + 8) < (1 << 18);
     bool pair = 2 * rx <= n - 2 && 2 * ry < n - 1 && n + 4 * rx + 8 <= 512 + 1 + 2 * 40;
     bool cuts = edges && (clip.x1 - clip.x0 != w || clip.y1 - clip.y0 != h);
@@ -5108,7 +5185,7 @@ static bool filter_picture(Pool *pool, struct Renderer *r, DrawCells draw, Frame
         }
         return false;
     }
-    if (!affine_picture(source, 0, &left)) return false;
+    if (!affine_picture(source, &left)) return false;
     bool ok = false;
     size_t bytes = 3 * (size_t)n * n;
     Frame black = {.w = n, .h = n, .data = take(&p.arena, bytes, 1)};
@@ -5117,7 +5194,7 @@ static bool filter_picture(Pool *pool, struct Renderer *r, DrawCells draw, Frame
     if (!black.data || !white.data || !q.prefix) goto done;
     // Normal source-over is affine in the backdrop. Black gives the
     // premultiplied colour. White minus black gives transmittance.
-    double a = n / source->dx, d = n / source->dy;
+    double a = n / across.step, d = n / along.step;
     Matrix view = {a, 0, 0, d, -a * source->box.x0, -d * source->box.y0};
     memset(black.data, 0, bytes);
     memset(white.data, 255, bytes);
@@ -5130,8 +5207,7 @@ static bool filter_picture(Pool *pool, struct Renderer *r, DrawCells draw, Frame
             const Byte *b = black.data + 3 * y * n, *l = white.data + 3 * y * n;
             cols_equal = !memcmp(b, b + 3, 3 * (n - 1)) && !memcmp(l, l + 3, 3 * (n - 1));
         }
-        Texel *out = q.prefix + (size_t)y * q.stride + q.pad;
-        out[0] = (Texel){0};
+        Texel *out = q.prefix + (size_t)y * q.stride + q.pad + 1;
         for (int x = 0; x < n; ++x) {
             const Byte *b = black.data + 3 * (y * n + x), *light = white.data + 3 * (y * n + x);
             int i = light[0] - b[0], j = light[1] - b[1], k = light[2] - b[2];
@@ -5139,12 +5215,11 @@ static bool filter_picture(Pool *pool, struct Renderer *r, DrawCells draw, Frame
             if (i || j || k) q.alpha = true;
             // These are already rendered colours. Use them as the
             // source raster without the vector grid's deconvolution.
-            Texel c = (Texel){b[0], b[1], b[2], 255 - (i + j + k) / 3.f} * (1.f / 255);
-            out[x + 1] = out[x] + c;
+            out[x] = (Texel){b[0], b[1], b[2], 255 - (i + j + k) / 3.f} * (1.f / 255);
         }
-        extend_row(out, n, q.pad);
     }
-    q.line = rows_equal ? 1 : cols_equal ? 2 : 0;
+    sum_picture(&q, (float)across.mean, (float)along.mean);
+    q.line = rows_equal || along.mean == 1 ? 1 : cols_equal || across.mean == 1 ? 2 : 0;
     node.image.v = texture_space(&p, n / 2 + 2, q.line ? 1 : n / 2 + 2, false);
     if (!node.image.v) goto done;
     if (phase_filter(&p, &q, unit, &node.image, true, true)) {
@@ -5180,7 +5255,7 @@ bool repeat_box(Pool *pool, struct Renderer *r, DrawCells draw, Frame *im, const
     // before applying the parent's filter to avoid filtering it twice.
     if (d->ink.alpha == 1 && axial(m) && clip.x0 == 0 && clip.y0 == 0 && clip.x1 == im->w && clip.y1 == im->h) {
         double x = fabs(m.a) * p->dx + fabs(m.c) * p->dy, y = fabs(m.b) * p->dx + fabs(m.d) * p->dy;
-        if (x == floor(x) && y == floor(y)) return repeat_picture(pool, r, draw, im, p, m);
+        if (x == floor(x) && y == floor(y) && fmin(x, y) >= SMALL_CELL) return repeat_picture(pool, r, draw, im, p, m);
     }
     return filter_picture(pool, r, draw, im, p, m, clip, d->ink.alpha);
 #else
@@ -5197,14 +5272,17 @@ bool repeat_picture(Pool *pool, struct Renderer *r, DrawCells draw, Frame *im, c
 {
 #ifndef EMIPDF_NO_TILE_CACHE
     if (!(source->dx > 0 && source->dy > 0)) return false;
+    const double x = fabs(world.a) * source->dx + fabs(world.c) * source->dy;
+    const double y = fabs(world.b) * source->dx + fabs(world.d) * source->dy;
+    const Box all = {0, 0, im->w, im->h};
+    // A cell sampled in its own coordinates occupies one period.
+    // Do not filter that sample a second time.
+    if (axial(world) && im->w <= x + 1e-8 && im->h <= y + 1e-8) return false;
+    // Shadings and clips fill whole pixels, which is much of a small cell.
+    const bool small = source->rich && fmin(x, y) < SMALL_CELL;
+    if (small && filter_picture(pool, r, draw, im, source, world, all, 1)) return true;
     if (axial(world)) {
-        // A cell sampled in its own coordinates occupies one period.
-        // Do not filter that sample a second time.
-        if (im->w <= fabs(world.a) * source->dx + fabs(world.c) * source->dy + 1e-8 &&
-            im->h <= fabs(world.b) * source->dx + fabs(world.d) * source->dy + 1e-8)
-            return false;
-        int nx = repeat_length(fabs(world.a) * source->dx + fabs(world.c) * source->dy, im->w);
-        int ny = repeat_length(fabs(world.b) * source->dx + fabs(world.d) * source->dy, im->h);
+        int nx = repeat_length(x, im->w), ny = repeat_length(y, im->h);
         size_t area = (size_t)nx * ny;
         if (area && area <= (1 << 20) && 4 * area <= (size_t)im->w * im->h && repeats_under(im, nx, ny)) {
             Frame cell = {.w = nx, .h = ny, .data = mem_new(area, 3)};
@@ -5227,7 +5305,7 @@ bool repeat_picture(Pool *pool, struct Renderer *r, DrawCells draw, Frame *im, c
     }
     // For ordinary vector marks the shared outline sweep can resolve
     // coverage and ink together. Do not resample a separate picture.
-    return source->rich && filter_picture(pool, r, draw, im, source, world, (Box){0, 0, im->w, im->h}, 1);
+    return source->rich && !small && filter_picture(pool, r, draw, im, source, world, all, 1);
 #else
     (void)pool;
     (void)r;
@@ -5313,7 +5391,7 @@ static bool draw_tile(Pool *pool, Frame *im, const Placed *op, BlendPixel *layer
 #endif
     {
         int scale_visits = 16384;
-        measure_tile_scale(&lib, d->ink.pattern, job.scale, 0, &scale_visits);
+        measure_tile_scale(&lib, d->ink.pattern, job.scale, &scale_visits);
         job.tile = visible_tile(&lib, d->ink.pattern, &job);
     }
     bool planar = job.tile && (mask.ready || lib.n == 1) && !job.tile->has_child &&
@@ -5351,7 +5429,7 @@ static bool draw_tile(Pool *pool, Frame *im, const Placed *op, BlendPixel *layer
         // A new aperture can be unsuitable for the sweep. The generic
         // renderer needs the full library, never the temporary header.
         int visits = 16384;
-        measure_tile_scale(&lib, d->ink.pattern, job.scale, 0, &visits);
+        measure_tile_scale(&lib, d->ink.pattern, job.scale, &visits);
         job.tile = visible_tile(&lib, d->ink.pattern, &job);
         ok = job.tile != NULL;
     }

@@ -16,12 +16,13 @@ With the same two paths, `make asan` builds it with AddressSanitizer and Undefin
 
     ./emipdf file.pdf 1000 out 1 3
 
-draws pages 1 and 3 with a long side of 1000 pixels into `out_p1.ppm` and `out_p3.ppm`, and prints one line of JSON per step, in the arena's format. A step that fails has `error` in its line.
+draws pages 1 and 3 with a long side of 1000 pixels into `out_p1.ppm` and `out_p3.ppm`, and prints one line of JSON per step, in the arena's format. A step that fails has `error` in its line, a page that MuPDF has drawn `"mupdf":true`.
 
 ## Good to know
 
 - Pages with extreme contents, such as millions of dots or thousands of nested clips, have shorter ways. Each one checks what is on the page, never the name or the metadata of the file, and nothing about a particular file is stored in the program. If the check fails, the page is drawn the general way or by MuPDF.
 - Where many shapes far thinner than a pixel cross, their ink is an estimate: right on average, not for every pixel.
+- A font that a document names but does not bring is taken from the machine if a TrueType font of this name is installed: in `/System/Library/Fonts` or `/Library/Fonts`, on Linux in `/usr/share/fonts` or `/usr/local/share/fonts`. These files are only read. Otherwise a font of MuPDF stands in, as for the 14 standard fonts.
 - A page that needs more than 28 seconds or 1.75 GB ends with an error.
 
 ## Licence

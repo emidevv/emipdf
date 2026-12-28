@@ -10,7 +10,6 @@
 #include <string.h>
 
 #define STRIPE 24
-#define MAX_SIMPLE_EDGES 2500000
 #define ROW_STEPS 8000000  // before a row is given up
 enum { SOLID = 1 << 16 };  // winding of the joins of a dashed line
 enum { TOGETHER = 2048 };  // marks prepared at a time
@@ -91,9 +90,10 @@ typedef struct {
     Byte *saved;
     int cap;
     double *delta, *stroke, *kept;
-    void *store;
-    Lines *cells;  // in the store
-    int cells_room, *sum, *kinds, width;
+    void *store, *more;
+    Lines *cells;      // in the store
+    Broad (*wide)[2];  // in more, if there are too many edges for them
+    int cells_room, wide_room, *sum, *kinds, width;
     bool blind;  // looking for what lies apart was of no use in a row above
     int apart;   // pieces found so
     uint64_t *events;
@@ -423,14 +423,14 @@ static void side_in(Sides *v, int i, const Side *new, double end)
     v->side[at] = *new;
 }
 
-static void side_out(Sides *v, int i)
+// Those from one place up to another go left, over others that are gone.
+static void sides_shift(Sides *v, int from, int to, int gone)
 {
-    const int at = v->at[i];
-    const size_t rest = (size_t)(--v->n - i);
-    memmove(v->at + i, v->at + i + 1, rest * sizeof *v->at);
-    memmove(v->end + i, v->end + i + 1, rest * sizeof *v->end);
-    memmove(v->meet + i, v->meet + i + 1, rest * sizeof *v->meet);
-    v->at[v->n] = at;
+    const size_t n = gone ? (size_t)(to - from) : 0;
+    if (!n) return;
+    memmove(v->at + from - gone, v->at + from, n * sizeof *v->at);
+    memmove(v->end + from - gone, v->end + from, n * sizeof *v->end);
+    memmove(v->meet + from - gone, v->meet + from, n * sizeof *v->meet);
 }
 
 // From which height on do two neighbours change places? At once if they are in the wrong
@@ -510,6 +510,7 @@ static bool settle(Shape *s, Scratch *scratch, const int *starts)
                 const Side new = {e->x, e->start, (e->to - e->x) / (e->end - e->start), y, 0, e, e->winding, 0};
                 if (!isfinite(new.step) || !sides_room(v, v->n + 1)) return false;
                 const int i = side_place(v, e->x, new.step, y);
+                if ((budget -= (v->n - i) / 8) < 0) return false;
                 side_in(v, i, &new, e->end);
                 if (i < from) from = i;
                 to = to > i ? to + 1 : i + 1;
@@ -585,26 +586,36 @@ static bool settle(Shape *s, Scratch *scratch, const int *starts)
                 count += side_line(s, t, y, line + count, turn ? turn + count : NULL);
                 t->since = y;
             }
-        if (end <= y)
-            for (int i = 0; i < v->n;) {
-                if (v->end[i] > y) {
-                    ++i;
-                    continue;
-                }
-                Side *t = side_of(v, i);
-                count += side_line(s, t, y, line + count, turn ? turn + count : NULL);
-                if (i < from) from = i;
-                const Edge *e = below(s, t->edge);
-                if (e) {
-                    *t = (Side){e->x, y, (e->to - e->x) / (e->end - y), y, t->way, e, t->winding, t->behind};
-                    if (!isfinite(t->step)) return false;
-                    v->end[i] = e->end;
-                    if (++i > to) to = i;
-                } else {
-                    side_out(v, i);
-                    to = to > i ? to - 1 : i;
-                }
+        if (end > y) continue;
+        // The places of those that are gone form a chain until all others are where they belong.
+        int gone = 0, moved = 0, chain = -1;
+        bool fine = true;
+        for (int i = 0; i < n; ++i) {
+            if (v->end[i] > y) continue;
+            Side *t = side_of(v, i);
+            count += side_line(s, t, y, line + count, turn ? turn + count : NULL);
+            to = i - gone;
+            if (to < from) from = to;
+            const Edge *e = below(s, t->edge);
+            if (e) {
+                *t = (Side){e->x, y, (e->to - e->x) / (e->end - y), y, t->way, e, t->winding, t->behind};
+                fine = fine && isfinite(t->step);
+                v->end[i] = e->end;
+                ++to;
+                continue;
             }
+            sides_shift(v, moved, i, gone++);
+            moved = i + 1;
+            t->behind = chain;
+            chain = v->at[i];
+        }
+        sides_shift(v, moved, n, gone);
+        v->n = n - gone;
+        for (int i = v->n; i < n; ++i) {
+            v->at[i] = chain;
+            chain = v->side[chain].behind;
+        }
+        if (!fine) return false;
     }
     Line *lines = take(&scratch->arena, (size_t)count + 1, sizeof *lines);
     if (!lines) return false;
@@ -817,7 +828,7 @@ static bool setup(Shape *s, Scratch *scratch)
         return false;
     int layers = 1 + (s->stroke || s->share);
     if (layers > 1) count += scratch->outline.n;
-    if (count > MAX_SIMPLE_EDGES) return false;
+    if (count > MOST_EDGES) return false;
     if (!count) return true;
     s->few = count <= 64 || !crowded(s, flat, layers > 1 ? &scratch->outline : NULL);
     const bool single = s->few && !s->stroke;
@@ -1162,12 +1173,18 @@ static bool slabs(const Shape *s, Scratch *scratch, const Piece *v, int count, d
     return true;
 }
 
-static bool room_for_lines(Scratch *scratch, int width)
+static bool room_for_lines(Scratch *scratch, int width, bool crowd)
 {
     if (scratch->cells_room < width) {
         mem_free(scratch->store);
         scratch->cells = comb_cells(&scratch->store, width);
         scratch->cells_room = scratch->cells ? width : 0;
+    }
+    if (crowd && scratch->wide_room < width) {
+        mem_free(scratch->more);
+        scratch->wide = comb_wide(&scratch->more, width);
+        scratch->wide_room = scratch->wide ? width : 0;
+        if (!scratch->wide) return false;
     }
     if (!scratch->sum) scratch->sum = mem_new((size_t)scratch->width + 1, 2 * sizeof *scratch->sum);
     if (scratch->sum) scratch->kinds = scratch->sum + scratch->width + 1;
@@ -1180,16 +1197,22 @@ enum { FULL = 256 };
 static bool row_kinds(const Shape *s, Scratch *scratch, const Piece *v, int n, double top, double height, int *all)
 {
     int from = s->x0, width = s->x1 - from, combs = n < 2048 ? 2 : 1;
-    if (!room_for_lines(scratch, width)) return false;
-    Comb c = {
-        .cells = scratch->cells, .left = (s->clip.x0 - from) * FINE, .right = (s->clip.x1 - from) * FINE, .high = -1};
+    if (!room_for_lines(scratch, width, n > CROWD)) return false;
+    Comb c = {.cells = scratch->cells,
+              .wide = n > CROWD ? scratch->wide : NULL,
+              .left = (s->clip.x0 - from) * FINE,
+              .right = (s->clip.x1 - from) * FINE,
+              .high = -1};
     memset(scratch->sum, 0, (size_t)width * sizeof *scratch->sum);
     for (int i = 0; i < combs; ++i) {
         comb_set(&c, top, height, i, combs);
-        for (int k = 0; k < n; ++k)
+        for (int k = 0; k < n; ++k) {
             if (v[k].winding)
                 comb_edge(&c, (v[k].x - from) * FINE, (v[k].to - v[k].x) / (v[k].hi - v[k].lo) * FINE, v[k].lo, v[k].hi,
                           v[k].winding);
+            if (c.wide && k % CELL_MAX == 0) comb_empty(&c);
+        }
+        if (c.wide) comb_refill(&c);
         comb_kinds(&c, scratch->sum, 0, width, s->op->draw->even);
     }
     *all = 0;
@@ -1230,25 +1253,30 @@ static bool count_lines(const Shape *s, Scratch *scratch, const Piece *v, int co
     enum { COMBS = 4 };
     const int width = to - from;
     const bool even = s->op->draw->even, pair = s->stroke != NULL;
-    if (!room_for_lines(scratch, pair ? 2 * width + 1 : width)) return false;
+    const bool crowd = (int64_t)count + abs(before.winding) + abs(before.pen) > CROWD;
+    if (!room_for_lines(scratch, pair ? 2 * width + 1 : width, crowd)) return false;
     int *sum = scratch->sum, *pens = scratch->kinds;
     Comb c[2];
     for (int k = 0; k <= pair; ++k)
         c[k] = (Comb){.cells = scratch->cells + (size_t)k * (size_t)(width + 1) * FINE,
+                      .wide = crowd ? scratch->wide + (size_t)k * (size_t)(width + 1) * FINE : NULL,
                       .left = (fmax(s->clip.x0, from) - from) * FINE,
                       .right = (fmin(s->clip.x1, to) - from) * FINE,
                       .high = -1};
     memset(sum, 0, (size_t)width * sizeof *sum);
     if (pair) memset(pens, 0, (size_t)width * sizeof *pens);
     for (int i = 0; i < COMBS; ++i) {
-        for (int k = 0; k <= pair; ++k) comb_set(c + k, top, height, i, COMBS);
-        c[0].cells[0] += (uint16_t)before.winding;
-        if (pair) c[1].cells[0] += (uint16_t)before.pen;
+        for (int k = 0; k <= pair; ++k) {
+            comb_set(c + k, top, height, i, COMBS);
+            comb_begin(c + k, k ? before.pen : before.winding);
+        }
         for (int k = 0; k < count; ++k) {
             const bool pen = pair && abs(v[k].winding) == 2;
             comb_edge(c + pen, (v[k].x - from) * FINE, (v[k].to - v[k].x) / (v[k].hi - v[k].lo) * FINE, v[k].lo,
                       v[k].hi, pen ? v[k].winding / 2 : v[k].winding);
+            for (int j = 0; crowd && k % CELL_MAX == 0 && j <= pair; ++j) comb_empty(c + j);
         }
+        for (int k = 0; crowd && k <= pair; ++k) comb_refill(c + k);
         if (pair) comb_pair(c, c + 1, sum, pens, 0, width, even);
         else comb_sum(c, sum, 0, width, even);
     }
@@ -1289,6 +1317,7 @@ static bool tangled(Scratch *scratch, const Piece *v, int n, int width)
 
 // Pieces of edges whose extents hang together. Between two such groups no
 // edge passes, so that whatever is inside there is so over the whole row.
+enum { PACKED = 8192 };  // pieces: to sort them alone takes longer than to count
 static bool group(const Shape *s, Scratch *scratch, Piece *v, int n, double right, double top, double bottom,
                   bool known, Between *at, int64_t *budget)
 {
@@ -1316,8 +1345,11 @@ static bool group(const Shape *s, Scratch *scratch, Piece *v, int n, double righ
             return true;
         }
     }
-    sort_pieces(v, m, true);
-    if (m <= 48 || s->share) {
+    const bool packed = m > PACKED && !s->share;
+    if (!packed) sort_pieces(v, m, true);
+    if (packed) {
+        if (!count_lines(s, scratch, v, m, top, bottom - top, from, to, *at, next)) return false;
+    } else if (m <= 48 || s->share) {
         if (!slabs(s, scratch, v, m, top, bottom, *at, budget)) return false;
     } else {
         size_t bytes = (size_t)(to - from + 2) * sizeof(double);
@@ -1378,7 +1410,7 @@ static bool group_row(const Shape *s, Scratch *scratch, int *live, int y)
     if (!known || !add_up(s, scratch, v, n, kinds, 0, 0)) {
         // count_lines() needs the room where the kinds are.
         if (known) memcpy(scratch->kinds, scratch->sum, (size_t)(s->x1 - s->x0) * sizeof *scratch->sum);
-        if (many && !room_for_lines(scratch, s->x1 - s->x0)) return false;
+        if (many && !room_for_lines(scratch, s->x1 - s->x0, false)) return false;
         if (many) sort_row(s, scratch, n);
         else sort_pieces(v, n, false);
         v = scratch->piece;
@@ -1847,13 +1879,15 @@ static bool render_band(void *arg, int index, int slot)
                     scratch->sum = scratch->kinds = NULL;
                     scratch->width = im->w;
                 }
-                if (!scratch->delta) scratch->delta = mem_new((size_t)im->w + 2, sizeof(double));
-                if (!scratch->kept) scratch->kept = mem_new((size_t)im->w + 2, 2 * sizeof(double));
+                // They are kept for frames of other widths, so all of them are as wide as the widest so far.
+                const size_t wide = (size_t)scratch->width;
+                if (!scratch->delta) scratch->delta = mem_new(wide + 2, sizeof(double));
+                if (!scratch->kept) scratch->kept = mem_new(wide + 2, 2 * sizeof(double));
                 if (w->pairs && !scratch->stroke) {
-                    scratch->stroke = mem_new((size_t)im->w + 2, sizeof(double));
+                    scratch->stroke = mem_new(wide + 2, sizeof(double));
                     if (!scratch->stroke) return false;
                 }
-                if (!scratch->events) scratch->events = mem_new((size_t)im->w / 64 + 2, sizeof(uint64_t));
+                if (!scratch->events) scratch->events = mem_new(wide / 64 + 2, sizeof(uint64_t));
                 if (!scratch->delta || !scratch->kept || !scratch->events) return false;
                 if (!scan_rows(s, scratch, row, stride, y0, y1, window)) return false;
             }
@@ -1902,7 +1936,7 @@ static bool paint_batch(Pool *pool, Work *w, const Placed *ops, int count)
     for (int i = 0, load = GROUP; i < count; ++i) {
         const Draw *d = ops[i].draw;
         if ((d->kind != FILL && d->kind != STROKE && d->kind != LETTERS) || d->ink.mode != NORMAL || d->ink.mask ||
-            d->ink.pattern || d->path.n > MAX_SIMPLE_EDGES)
+            d->ink.pattern || d->path.n > MOST_EDGES)
             return false;
         if (load >= GROUP) {
             w->group[w->groups++] = w->count;
@@ -1995,6 +2029,7 @@ static void scratch_drop(Scratch *s)
     mem_free(s->alive);
     mem_free(s->kept);
     mem_free(s->store);
+    mem_free(s->more);
     mem_free(s->sum);
     mem_free(s->delta);
     mem_free(s->events);

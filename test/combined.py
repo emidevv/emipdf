@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Combined path operators must let the stroke see the original backdrop."""
 
+from math import cos, pi, sin
+from pathlib import Path
 from pdfwriter import document, render, stream
+import subprocess
 import sys
 import tempfile
 
@@ -146,6 +149,31 @@ def check(work, binary):
     print(count, "pixels, four operators, masks, 16 blend modes and 108 overlapping pairs passed")
 
 
+def widths(work, binary):
+    """A crowded outline as wide as the page, a pair in a narrow soft mask, and a pair as wide as the page:
+    the painter keeps its rows from one paper to the next."""
+    mask = stream(
+        "1 g .5 G 7 w 17 17 40 45 re B",
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>",
+    )
+    turns = [2 * pi * 173 * i / 901 for i in range(901)]
+    star = " l ".join(f"{100 + 99 * cos(t):.2f} {100 + 99 * sin(t):.2f}" for t in turns).replace("l", "m", 1)
+    page = (
+        f"0 1 0 rg {star} l f* q .9 .7 -.7 .9 90 22 cm /G gs 1 0 0 rg 5 5 80 80 re f Q "
+        "0 0 1 rg 1 0 0 RG 3 w 3 3 m 197 9 l 30 197 l b "
+    )
+    state = "/ExtGState << /G << /SMask << /Type /Mask /S /Luminosity /G 4 0 R >> >> >>"
+    path = Path(work) / "pages.pdf"
+    path.write_bytes(document(page, [mask], state, (200, 200)))
+    pictures = []
+    for times in 1, 6:
+        subprocess.run([Path(binary).resolve(), path, "300", Path(work) / "page", *["1"] * times], capture_output=True, check=True)
+        pictures.append((Path(work) / "page_p1.ppm").read_bytes())
+    assert len(set(pictures)) == 1 and len(set(pictures[0])) > 9
+    print("Pairs on papers of several widths passed")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         check(work, sys.argv[1])
+        widths(work, sys.argv[1])

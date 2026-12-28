@@ -683,6 +683,25 @@ static bool footprint(const Draw *d, Matrix base, Box bounds, Box *b)
     return mark_bounds((Placed){d, concat(base, d->ctm), base, bounds}, b);
 }
 
+// Where a line folds back or crosses itself, length times width counts
+// the overlap twice. Integrate the union of the strips, joins and caps
+// (ISO 32000-1, 8.5.3.2) with the ordinary vector rasterizer.
+static bool stroke_area(Raster *r, const Draw *d, Matrix m)
+{
+    size_t count = (size_t)r->w * r->h;
+    if (count > (1u << 20) || d->path.n >= LONG_PATH) return false;
+    Frame mask = {.w = r->w, .h = r->h, .data = mem_zero(count, 3)};
+    m.e -= r->x;
+    m.f -= r->y;
+    Draw line = {.kind = STROKE, .path = d->path, .pen = d->pen, .ink = {.color = {1, 1, 1}, .alpha = 1}};
+    Placed white = {&line, m, IDENTITY, {0, 0, r->w, r->h}};
+    bool ok = mask.data && paint(NULL, &mask, &white, 1, false);
+    if (ok)
+        for (size_t i = 0; i < count; ++i) r->pixels[i] = times(r->color, mask.data[3 * i] / 255.f);
+    mem_free(mask.data);
+    return ok;
+}
+
 // Combine the form box and the explicit clip chain once for nearby marks
 // sharing the clip. Bound lookahead and avoid allocating the empty space
 // between distant marks.
@@ -775,8 +794,11 @@ static bool component(File *file, const Draw *d, Raster *r, int columns, int row
     if (thin) {
         Matrix local;
         r->pixels = mem_zero(count, sizeof *r->pixels);
-        return r->pixels && invert(base, &local) &&
-               thin_stroke(r->pixels, x, y, w, h, d->path, ctm, width, r->color, local, box);
+        if (!r->pixels || !invert(base, &local)) return false;
+        // Keep the length integral for a single segment and for lines
+        // so fine that a byte of coverage gives fewer than eight steps.
+        if (d->path.n > 2 && width * 255 >= 8 && covers(box, local, b) && stroke_area(r, d, ctm)) return true;
+        return thin_stroke(r->pixels, x, y, w, h, d->path, ctm, width, r->color, local, box);
     }
     if (!raster_clip(r, d, base, box, bounds)) return false;
     if (d->kind == SHADING) {
@@ -832,7 +854,7 @@ typedef struct Texture {
     struct Texture *next;
     const Program *source;
     Layer *layers;
-    double demand, projection, interior;
+    double demand, projection;
     int side, instances, expanded;
     bool complete, backdrop, shape;
 } Texture;
@@ -844,7 +866,7 @@ typedef struct {
     int64_t budget;
     double density;
     int nodes;
-    bool shared, reduce, resolved, joint_edges, projected, refine, probe;
+    bool shared, reduce, resolved, joint_edges, projected, halves, probe;
     int aligned;
 } Atlas;
 
@@ -885,7 +907,7 @@ static Level *choose(Atlas *a, Level *l, double pixels)
     // Let the bilinear filter reconstruct across up to 1.25 output
     // cells. This keeps rotated, minified textures away from the much
     // larger footprints where a single lookup would alias.
-    double minimum = a->refine ? 2 * pixels : a->resolved ? pixels : .8 * pixels;
+    double minimum = a->resolved ? pixels : .8 * pixels;
     while (l->side > 1 && !(l->side & 1) && l->side / 2 >= minimum) {
         if (!l->lower) {
             int m = l->side, r = m / 2;
@@ -1062,7 +1084,7 @@ typedef struct {
     Matrix sample;
     Box clip;
     int x0, x1, y0, y1;
-    float alpha, filter, extra;
+    float alpha, filter;
     Blend mode;
     double width;
     Box interior;
@@ -1244,7 +1266,7 @@ static inline void filtered_row(const Composite *c, Pixel *dst, int y, bool quad
         if (i - margin < span && j - margin < span) {
             const Pixel *p = c->src->data + j * n + i;
             float a = fraction(u), b = fraction(v);
-            s = quadratic ? spline(p, n, a, b, c->extra) : bilinear(p, n, a, b);
+            s = quadratic ? spline(p, n, a, b, 0) : bilinear(p, n, a, b);
         } else {
             Point q = map(mat, x + .5, y + .5);
             if (q.x <= -.5 || q.y <= -.5 || q.x >= n + .5 || q.y >= n + .5) continue;
@@ -1480,7 +1502,6 @@ static bool fit_atlas(Atlas *a, double root_size)
 {
     for (Texture *t = a->cache; t; t = t->next) {
         t->demand = t->projection * a->density;
-        t->interior = 0;
         t->instances = t->projection > 0;
     }
     if (root_size > 0) {
@@ -1496,7 +1517,10 @@ static bool fit_atlas(Atlas *a, double root_size)
         // already filtered inputs and can use a smaller minimum size.
         double floor_size = a->resolved ? (p->group ? 48 : 192) : (p->group ? 80 : 128);
         double extent = fmax(t->demand, floor_size);
-        t->side = 16 * (int)ceil(extent / 16);
+        if (a->halves)
+            for (extent = t->demand; extent < floor_size;) extent *= 2;
+        // The last digits of a rotated matrix must not cost a stride.
+        t->side = 16 * (int)ceil(extent / 16 - 1e-7);
         // Isolated forms are rendered once, nonisolated groups once
         // per distinct backdrop. Count retained planes and mark passes
         // for the whole graph before allocating any of its bitmaps.
@@ -1511,10 +1535,7 @@ static bool fit_atlas(Atlas *a, double root_size)
         // before rounding, retaining the minimum for magnified children.
         // A visible motif has to service the full, rounded grid of
         // its caller too. Propagate that actual footprint in this case.
-        // Keep the inner blends at their working resolution even if
-        // the outer layer is reduced for display. Only the outermost
-        // shared plane is sampled directly in the final quadrature.
-        Matrix base = to_level(p->box, a->resolved ? fmax(t->interior, t->side) : extent);
+        Matrix base = to_level(p->box, a->resolved ? t->side : extent);
         for (const Draw *d = p->first; d; d = d->next) {
             if (!p->group) storage += cells * (int64_t)(sizeof(Pixel) + (t->shape ? sizeof(float) : 0));
             if (d->kind != FORM) {
@@ -1531,8 +1552,6 @@ static bool fit_atlas(Atlas *a, double root_size)
             double pixels = resolution(local, d->child->box);
             if (!(pixels > 0 && isfinite(pixels))) return false;
             child->demand = fmax(child->demand, pixels);
-            if (a->refine && t == a->cache)
-                child->interior = child->demand * fmin(2.5, (double)PROJECTION_SIDE / t->side);
         }
         // Leave space for the document, reduction levels and scratch
         // images in the process allocator.
@@ -1610,7 +1629,7 @@ static bool compose(Atlas *a, Frame *im, Level *dst, const Draw *d, Matrix base,
 #ifdef EMIPDF_NO_MIP_CACHE
         Level root = *l->level;
         // Discard the cached storage while keeping the same filter width.
-        Atlas scratch = {.file = a->file, .budget = a->budget, .resolved = a->resolved, .refine = a->refine};
+        Atlas scratch = {.file = a->file, .budget = a->budget, .resolved = a->resolved};
         c.src = choose(&scratch, &root, desired);
 #else
         c.src = choose(a, l->level, desired);
@@ -1628,17 +1647,9 @@ static bool compose(Atlas *a, Frame *im, Level *dst, const Draw *d, Matrix base,
                 (a->resolved || depth <= 3 || depth <= a->aligned)) {
                 double area = fabs(determinant(c.sample));
                 double major = resolution(c.sample, (Box){0, 0, 1, 1});
-                if (area >= .8 && area <= (a->refine ? 6 : 1.6) && major * major <= area * 1.00001 &&
-                    c.src->side >= 4 && fabs(c.sample.e) < 1e8 && fabs(c.sample.f) < 1e8) {
+                if (area >= .8 && area <= 1.6 && major * major <= area * 1.00001 && c.src->side >= 4 &&
+                    fabs(c.sample.e) < 1e8 && fabs(c.sample.f) < 1e8)
                     c.kernel = !a->resolved && depth == 2 ? SPLINE_FILTER : TENT_FILTER;
-                    // A final inner reduction can span more than a
-                    // tent. The mapped pixel has variance area/12,
-                    // the positive quadratic already supplies 1/4.
-                    if (area > 2.5) {
-                        c.kernel = SPLINE_FILTER;
-                        c.extra = (float)fmax(0, (area - 3) / 12);
-                    }
-                }
             }
         }
         int cost = dst ? 1 : 25;
@@ -2690,13 +2701,7 @@ static void index_coverage(Atlas *a, Level *l)
 // detail. Project each of its callers onto the same footprint and retain
 // only one short row of samples. This avoids a full-size, one-use raster
 // and a further bilinear interpolation before the page reduction.
-enum {
-    JOINT_TAPS = 12,
-    GRID = 2,
-    GRID_TAPS = GRID * GRID,
-    STRIP = 48,
-    MAX_TAPS = JOINT_TAPS > GRID_TAPS ? JOINT_TAPS : GRID_TAPS
-};
+enum { JOINT_TAPS = 12, GRID = 2, GRID_TAPS = GRID * GRID, ACROSS = 4, STRIP = 48, MAX_TAPS = ACROSS * ACROSS };
 typedef struct {
     Instance call;
     uint64_t du[MAX_TAPS], dv[MAX_TAPS];
@@ -2877,15 +2882,9 @@ static bool resolved_stack(Atlas *a, Resolved *f, const Placed *op, Matrix m, Bo
         // With magnification the surface covers more pixels, but a
         // pixel contains fewer source texels. Integrate with at most
         // two source spacings per subdivision.
-        int n = a->density <= 1.5 ? 1 : a->density <= 3 ? 2 : 3;
-        // Match the footprint variance after projection. The three
-        // midpoints have variance 2/27. Reserve 1/12 of one nominal
-        // source cell squared for reconstruction of the filtered input.
-        double step = n == 3 ? sqrt((1 - 1. / 25) / 8) : 1. / n;
+        int n = a->density <= 1.5 ? 1 : a->density <= 3 ? 2 : ACROSS;
         for (int j = 0; j < n; ++j)
-            for (int i = 0; i < n; ++i)
-                r->taps[r->samples++] =
-                    (Tap){.5 + (i - .5 * (n - 1)) * step, .5 + (j - .5 * (n - 1)) * step, 1.f / (n * n)};
+            for (int i = 0; i < n; ++i) r->taps[r->samples++] = (Tap){(i + .5) / n, (j + .5) / n, 1.f / (n * n)};
     } else {
         quadrature(r, true);
         if (r->samples != JOINT_TAPS) return false;
@@ -3150,8 +3149,11 @@ static bool joint_projection(Atlas *a, Frame *im, Byte *second, const Placed *op
     Resolved f = {.replay = {.im = im, .second = second}};
     bool ok = order(&stack, p, 0) && fit_atlas(&stack, size);
     if (ok && folded_field(&stack)) {
-        stack.projected = stack.refine = true;
-        stack.density = fmin(4.5, PROJECTION_SIDE / size);
+        // What comes out of a fold depends on the grid. Take the usual one,
+        // at least four samples across a pixel, on surfaces that are all
+        // reduced to the size at which they are placed by exact halves.
+        stack.projected = stack.halves = true;
+        stack.density = fmin(exp2(ceil(log2(ACROSS * size))), PROJECTION_SIDE) / size;
         ok = fit_atlas(&stack, size);
     }
     ok = ok && resolved_stack(&stack, &f, op, m, clip, false) && prepare_resolved(&stack, &f, p, m, false);

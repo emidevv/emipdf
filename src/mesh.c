@@ -33,6 +33,7 @@ enum {
     MAX_SHEETS = 6,
     MAX_COVERS = 64,
     MAX_VERTICES = 1 << 26,
+    MAX_CELLS = 1 << 24,
     MAX_BINS = 1 << 25,
     CARRIED = 4
 };
@@ -1040,8 +1041,8 @@ static int straight_pieces(const Point *p, int step, int across)
 // Cut a tensor patch into a lattice. Points are p[4*i+j] with weights
 // B_i(u) B_j(v), colours belong to (u,v) = (0,0) (0,1) (1,1) (1,0). Where the
 // patch folds, the largest v is on top, then the largest u: rows run along u
-// and follow each other in v, and later cells win.
-static bool patch(Mesh *g, const Point p[16], const V4 c[4])
+// and follow each other in v, and later cells win. No more than `most` cells.
+static bool patch(Mesh *g, const Point p[16], const V4 c[4], double most)
 {
     double x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY, twist = 0, bend = 0;
     for (int i = 0; i < 16; ++i) {
@@ -1066,6 +1067,11 @@ static bool patch(Mesh *g, const Point p[16], const V4 c[4])
     while ((double)nu * nv < cells) {
         if (nu < nv) ++nu;
         else ++nv;
+    }
+    double over = sqrt((double)nu * nv / most);
+    if (over > 1) {
+        nu = (int)(nu / over);
+        nv = (int)(nv / over);
     }
     if (nu < 1) nu = 1;
     if (nv < 1) nv = 1;
@@ -1121,6 +1127,9 @@ static bool patches(Input *in)
     if (in->convert) wide = 1;
     else g->k = g->k / wide;
     uint64_t at = 0, end = (uint64_t)in->data.len * 8;
+    uint64_t place = 2 * (uint64_t)in->coord, tone = (uint64_t)in->parts * (uint64_t)in->component;
+    // Where there are very many patches, each has its share of the cells.
+    double count = (double)end / (double)((uint64_t)points * place + 4 * tone);
     for (bool first = true; at + (uint64_t)in->flag <= end; first = false) {
         unsigned flag = field_at(in->data.data, at, in->flag) & 3;
         at += (uint64_t)in->flag;
@@ -1135,7 +1144,6 @@ static bool patches(Input *in)
             have = 4;
             colors = 2;
         }
-        uint64_t place = 2 * (uint64_t)in->coord, tone = (uint64_t)in->parts * (uint64_t)in->component;
         if (at + (uint64_t)(points - have) * place + (uint64_t)(4 - colors) * tone > end) break;
         for (int i = have; i < points; ++i, at += place)
             p[ring[i]] = sample_point(g, in->offset[0] + in->scale[0] * field_at(in->data.data, at, in->coord),
@@ -1161,7 +1169,7 @@ static bool patches(Input *in)
 #undef INNER
             }
         }
-        if (!patch(g, p, c)) return false;
+        if (!patch(g, p, c, MAX_CELLS / count)) return false;
     }
     return true;
 }
@@ -1348,10 +1356,9 @@ static bool mesh_read(Mesh *g, File *file, Obj d, Matrix m, int x0, int y0, int 
     Pool *pool = file_pool(file);
     static const Byte more[8];
     Buffer data = {0};
-    bool ok = decode_stream(file, d, &data, (size_t)1 << 30), packed;
+    bool ok = decode_stream(file, d, &data, (size_t)1 << 30);
     Bytes raw;
-    Obj params;
-    if (ok && stream_bytes(file, d, &raw, &packed, &params)) mem_past(raw.data, raw.len);
+    if (ok && stream_payload(file, d, &raw)) mem_past(raw.data, raw.len);
     in.data.len = data.len;
     ok = ok && append(&data, more, sizeof more, ((size_t)1 << 30) + sizeof more);
     in.data.data = data.data;
@@ -2126,6 +2133,7 @@ typedef struct {
     Sheet *sheet;
     Bytes raw;
     bool packed;
+    Buffer own;  // of the data, if they are not in the file
 } Spool;
 
 typedef struct {  // what one thread needs
@@ -2609,13 +2617,11 @@ static bool sheet_open(Sheet *s, Spool *p, File *file, Obj d, Matrix m, int w, i
 {
     double decode[10];
     size_t columns;
-    Obj params;
     *s = (Sheet){.w = w, .h = h};
     if (get(file, d, "ShadingType").num != 5 || get(file, d, "BitsPerCoordinate").num != 16 ||
         get(file, d, "BitsPerComponent").num != 8 || field(d, "Function").kind || field(d, "BBox").kind ||
         !name(get(file, d, "ColorSpace"), "DeviceRGB") || number_list(file, get(file, d, "Decode"), decode, 10) != 10 ||
-        !natural(get(file, d, "VerticesPerRow"), 65536, &columns) || columns < 4 ||
-        !stream_bytes(file, d, &p->raw, &p->packed, &params) || params.kind || p->raw.len < FINE)
+        !natural(get(file, d, "VerticesPerRow"), 65536, &columns) || columns < 4)
         return false;
     s->columns = (int)columns;
     for (int j = 0; j < 3; ++j) {
@@ -2638,7 +2644,13 @@ static bool sheet_open(Sheet *s, Spool *p, File *file, Obj d, Matrix m, int w, i
     s->slack = (unsigned)fmin(slack, 65535);
     s->shade = (unsigned)fmin(tone, 255);
     s->step = s->slack && s->shade ? 2 : 1;
-    p->sheet = s;
+    Payload data;
+    if (!stream_open(file, d, &data)) return false;
+    if (!stream_front(file, &data) || (data.count && !stream_flate(&data)) || data.data.len < FINE) {
+        stream_close(&data);
+        return false;
+    }
+    *p = (Spool){s, data.data, data.count, data.own};
     return true;
 }
 
@@ -3818,6 +3830,7 @@ static bool fabric_paint(File *file, Frame *im, const Placed *ops, int count, bo
     }
     if (ok && f->nsheets && !(read_sheets(spool, f->nsheets, pool) && sort_sheets(f->sheets, f->nsheets, pool)))
         for (int i = 0; i < f->ngrids; ++i) f->grids[i].sheet = -1;
+    for (int i = 0; i < f->nsheets; ++i) discard(&spool[i].own);
     // Many large meshes are better loaded one after another.
     size_t vertices = 0;
     for (int i = 0; ok && i < f->ngrids; ++i) {

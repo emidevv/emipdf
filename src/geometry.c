@@ -86,9 +86,15 @@ void clear_path(Builder *b)
     *b = (Builder){0};
 }
 
+Path without_points(Path p)
+{
+    while (p.n > 1 && (p.v[p.n - 1].verb == MOVE || (p.v[p.n - 1].verb == CLOSE && p.v[p.n - 2].verb == MOVE))) --p.n;
+    return p;
+}
+
 bool path_box(Path p, Box *box)
 {
-    while (p.n > 4 && p.v[p.n - 1].verb == MOVE) --p.n;
+    p = without_points(p);
     if (p.n < 4 || p.n > 6 || p.v[0].verb != MOVE) return false;
     for (int i = 1; i < 4; ++i)
         if (p.v[i].verb != LINE) return false;
@@ -100,4 +106,72 @@ bool path_box(Path p, Box *box)
         return false;
     *box = (Box){fmin(a.x, c.x), fmin(a.y, c.y), fmax(a.x, c.x), fmax(a.y, c.y)};
     return nonempty(*box);
+}
+
+Box outline_box(Path path, Matrix m)
+{
+    Box b = {INFINITY, INFINITY, -INFINITY, -INFINITY};
+    for (int i = 0; i < path.n; ++i) {
+        const Point p = map(m, path.v[i].p.x, path.v[i].p.y);
+        b.x0 = p.x < b.x0 ? p.x : b.x0;
+        b.x1 = p.x > b.x1 ? p.x : b.x1;
+        b.y0 = p.y < b.y0 ? p.y : b.y0;
+        b.y1 = p.y > b.y1 ? p.y : b.y1;
+    }
+    return b;
+}
+
+// Whether a side of an outline stays out of the box. Counts how often the sides
+// go around its middle.
+static bool passes(Point a, Point c, Box b, int *winding)
+{
+    if (!((a.x <= b.x0 && c.x <= b.x0) || (a.x >= b.x1 && c.x >= b.x1) || (a.y <= b.y0 && c.y <= b.y0) ||
+          (a.y >= b.y1 && c.y >= b.y1))) {
+        double dx = c.x - a.x, dy = c.y - a.y;
+        double s[] = {dx * (b.y0 - a.y) - dy * (b.x0 - a.x), dx * (b.y0 - a.y) - dy * (b.x1 - a.x),
+                      dx * (b.y1 - a.y) - dy * (b.x0 - a.x), dx * (b.y1 - a.y) - dy * (b.x1 - a.x)};
+        if (!((s[0] >= 0 && s[1] >= 0 && s[2] >= 0 && s[3] >= 0) || (s[0] <= 0 && s[1] <= 0 && s[2] <= 0 && s[3] <= 0)))
+            return false;
+    }
+    double x = .5 * (b.x0 + b.x1), y = .5 * (b.y0 + b.y1);
+    if ((a.y > y) != (c.y > y) && a.x + (y - a.y) / (c.y - a.y) * (c.x - a.x) > x) *winding += c.y > y ? 1 : -1;
+    return true;
+}
+
+static Point halfway(Point a, Point b) { return (Point){.5 * (a.x + b.x), .5 * (a.y + b.y)}; }
+
+// A curve lies between its four points. Where that is too much its halves are looked at.
+static bool curve_passes(Point a, Point p, Point q, Point d, Box b, int *winding, int halvings)
+{
+    Box h = {fmin(fmin(a.x, p.x), fmin(q.x, d.x)), fmin(fmin(a.y, p.y), fmin(q.y, d.y)),
+             fmax(fmax(a.x, p.x), fmax(q.x, d.x)), fmax(fmax(a.y, p.y), fmax(q.y, d.y))};
+    if (h.x1 <= b.x0 || h.x0 >= b.x1 || h.y1 <= b.y0 || h.y0 >= b.y1) return passes(a, d, b, winding);
+    if (!halvings--) return false;
+    Point l = halfway(a, p), m = halfway(p, q), r = halfway(q, d), s = halfway(l, m), t = halfway(m, r), c = halfway(s, t);
+    if (c.x > b.x0 && c.x < b.x1 && c.y > b.y0 && c.y < b.y1) return false;
+    return curve_passes(a, l, s, c, b, winding, halvings) && curve_passes(c, t, r, d, b, winding, halvings);
+}
+
+bool surrounds(Path path, Matrix m, bool even, Box b)
+{
+    enum { HALVINGS = 8 };
+    Point first = {0}, last = {0};
+    int winding = 0;
+    if (!matrix_ok(m)) return false;
+    for (int i = 0; i < path.n; ++i) {
+        Point p = map(m, path.v[i].p.x, path.v[i].p.y);
+        if (path.v[i].verb == MOVE) {
+            if (i && !passes(last, first, b, &winding)) return false;
+            first = p;
+        } else if (path.v[i].verb == CONTROL) {
+            if (i + 2 >= path.n) return false;
+            Point q = map(m, path.v[i + 1].p.x, path.v[i + 1].p.y);
+            i += 2;
+            Point to = map(m, path.v[i].p.x, path.v[i].p.y);
+            if (!curve_passes(last, p, q, to, b, &winding, HALVINGS)) return false;
+            p = to;
+        } else if (!passes(last, p, b, &winding)) return false;
+        last = p;
+    }
+    return path.n && passes(last, first, b, &winding) && (even ? winding & 1 : winding != 0);
 }

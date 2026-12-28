@@ -16,15 +16,17 @@ def stream(data, fields="", compress=True, trailing=b""):
     return f"<< {fields} /Length {len(data)} >>\nstream\n".encode("ascii") + data + b"\nendstream"
 
 
-def document(contents, extra=(), resources="", size=(96, 80), rotate=0, options=""):
+def document(
+    contents, extra=(), resources="", size=(96, 80), rotate=0, options="", catalog="", pack=stream
+):
     """Object numbers 4 through 3+len(extra) are available to callers."""
-    records = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Count 1 /Kids [3 0 R] >>", None, *extra]
+    records = [f"<< /Type /Catalog /Pages 2 0 R {catalog}>>", "<< /Type /Pages /Count 1 /Kids [3 0 R] >>", None, *extra]
     if isinstance(contents, (str, bytes)):
         contents = [contents]
     refs = []
     for code in contents:
         refs.append(f"{len(records) + 1} 0 R")
-        records.append(stream(code))
+        records.append(pack(code))
     records[2] = (
         f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {size[0]} {size[1]}] "
         f"/Rotate {rotate} /Resources << {resources} >> {options} "

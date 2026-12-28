@@ -27,6 +27,7 @@ SAMPLES = stream(
 PICTURE = "/Resources << /XObject << /I 5 0 R >> >>"
 INK = "%.7f 0 0 .37 k 5 5 40 30 re f %.7f 0 0 .92 k 50 40 40 30 re f"
 ROUND = "80 40 m 80 60 16 60 16 40 c 16 20 80 20 80 40 c W n "
+INKED, INKS = "/C cs .1 .9 .4 .2 sc 50 40 40 30 re f", "/ColorSpace << /C [/ICCBased %d 0 R] >>"
 HALF = "/ExtGState << /G << /ca .5 /CA .5 >> >>"
 LINEAR = "[/CalRGB << /WhitePoint [.95 1 1.09] /Gamma [1 1 1] >>]"
 # Outlines that marks of one shape share, if the same thread prepares them. The bend is above the page at first.
@@ -148,6 +149,15 @@ if __name__ == "__main__":
                 "/Font << /F 4 0 R /Other 5 0 R >>",
             ),
         ),
+        "a name with blanks": (
+            document(
+                WORDS + "(abc) Tj ET " + BLOCK,
+                [FONT.replace("/Helvetica", "/Helvetica Neue 2")],
+                "/Font << /F 4 0 R >> /Other /Name of nothing",
+                options="/Title /What a page /Rotate 90",
+            ),
+            document(WORDS + "(abc) Tj ET " + BLOCK, [FONT], "/Font << /F 4 0 R >>", rotate=90),
+        ),
         "a colour without numbers": (document("/DeviceRGB cs sc 5 5 40 30 re f"), document("5 5 40 30 re f")),
         "points and long numbers": (document(f". . 1. rg 5.{'0' * 120} 5 40 30.{'0' * 99}1 re f " + AFTER), plain),
         "numbers with letters": (document(BLOCK + "1 2e-05 3 -inf 1 1E+2 " + AFTER), plain),
@@ -207,6 +217,23 @@ if __name__ == "__main__":
             ),
             plain,
         ),
+        "a profile that is a form, too": (
+            document("/X Do " + INKED, [stream(inner, FORM + "/N 4")], "/XObject << /X 4 0 R >> " + INKS % 4),
+            document("/X Do " + INKED, [stream(inner, FORM), stream("none", "/N 4")], "/XObject << /X 4 0 R >> " + INKS % 5),
+        ),
+        "a profile that is a layer, too": (
+            rebuilt(
+                catalog(
+                    document(
+                        "/OC /L BDC " + BLOCK + "EMC " + INKED,
+                        [stream("none", "/Type /OCG /N 4")],
+                        "/Properties << /L 4 0 R >> " + INKS % 4,
+                    ),
+                    "/OCProperties << /OCGs [4 0 R] /D << >> >>",
+                )
+            ),
+            document(BLOCK + INKED, [stream("none", "/N 4")], INKS % 4),
+        ),
         "an output intent for a screen": (
             rebuilt(catalog(document(inks, [stream("any", "/N 3")]), printed)),
             document(inks),
@@ -219,6 +246,7 @@ if __name__ == "__main__":
             form("/G gs " + inner, knockout % "/AIS false /TK true"),
             form(inner, knockout % ""),
         ),
+        "shape as opacity where all is opaque": (form("/G gs " + inner, knockout % "/AIS true"), form(inner)),
         "marks without opacity": (state(BLOCK + "q /G gs 0 0 96 80 re B Q " + AFTER, "/ca 0 /CA 0"), plain),
         "a blend mode in a plain form": (
             form("/G gs " + inner, FORM + "/Resources << /ExtGState << /G << /BM /Multiply >> >> >>"),
@@ -379,7 +407,7 @@ if __name__ == "__main__":
             [SAMPLES],
             "/XObject << /I 4 0 R >> /ColorSpace << /DefaultGray [/CalGray << /WhitePoint [.95 1 1.09] /Gamma 3 >>] >>",
         ),
-        "shape as opacity in a knockout group": form("/G gs " + inner, knockout % "/AIS true"),
+        "shape as opacity in a knockout group": form("/G gs " + inner, knockout % "/AIS true /ca .5"),
         "pages of a branch that says it has none": rebuilt(
             document(BLOCK + AFTER).replace(b"/Count 1 /Kids [3 0 R]", b"/Count 0 /Kids [3 0 R]")
         ),

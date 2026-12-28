@@ -3,10 +3,12 @@
 """Shadings that the engine's own evaluators refuse still get their colours.
 
 Run it with the full engine, not with build/native: these pages go to MuPDF,
-whose shading functions mesh.c replaces.
+whose shading functions mesh.c replaces. Their lines say so.
 """
 
 from pathlib import Path
+import json
+import subprocess
 import sys
 import tempfile
 from pdfwriter import document, render, stream
@@ -81,6 +83,11 @@ def cases():
         yield name, f"<< {calls} /Function 4 0 R >>", [stream(code, rgb)], None
 
 
+def from_library(binary, path):
+    run = subprocess.run([Path(binary).resolve(), path, "32", path.with_name("out"), "1"], capture_output=True, check=True)
+    return json.loads(run.stdout.splitlines()[-1]).get("mupdf", False)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         done = 0
@@ -104,4 +111,8 @@ if __name__ == "__main__":
                 else:
                     assert len(set(out[2])) > 1, (name, pattern, "one colour")
                 done += 1
+        path = Path(work) / "case.pdf"
+        assert from_library(sys.argv[1], path)
+        path.write_bytes(document("0 0 5 5 re f"))
+        assert not from_library(sys.argv[1], path)
     print(done, "shadings that nobody but MuPDF or an interpreter can evaluate have their colours")

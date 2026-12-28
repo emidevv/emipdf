@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The program reader restricts predictors to eight-bit components
-// and normally expands form paths before their placement is known.
-// For image runs and neutral top-level form wrappers the batch owner
-// has both the stream parameters and the final transform.
+// The program reader restricts predictors to eight-bit components.
+// For image runs the batch owner has the stream parameters.
 #include "batch.h"
 #include "mark.h"
 #include "coverage.h"
@@ -19,46 +17,18 @@ enum { MAX_SIDES = CELL_EDGES, TILE = 32, MAX_PIECES = 1024 };
 // Private batch kind for groups of independently saved image placements.
 // They leave both the text and graphics state untouched.
 #define RASTERS ((BatchKind)(LABELS + 1))
-#define FORM_RUN ((BatchKind)(LABELS + 2))
 
-// The standalone batch and lexer tests omit the program interpreter
-// and display list painter. Only a full renderer can promote a form.
+// The standalone batch and lexer tests omit the display list painter.
 #if defined(__APPLE__)
 #define OPTIONAL __attribute__((weak_import))
 #else
 #define OPTIONAL __attribute__((weak))
 #endif
-extern bool interpret(Scene *, File *, FontCache **, const Page *, FormCache **, bool, bool, Painter) OPTIONAL;
-extern void scene_free(Scene *) OPTIONAL;
-extern bool place(List *, const Program *, Matrix, Box) OPTIONAL;
 extern bool paint_over(Pool *, Frame *, const Placed *, int, bool, const Byte *) OPTIONAL;
 extern bool stroke_outline(Builder *, Path, Matrix, Pen, double) OPTIONAL;
 extern bool sweep_preferred(const Placed *) OPTIONAL;
 extern bool sweep_fill(Pool *, Frame *, const Placed *) OPTIONAL;
 #undef OPTIONAL
-
-// A lone form invocation can wrap an arbitrarily large drawing. Its
-// outer program must be neutral and the invocation must be complete.
-static Obj invocation(Lexer s, Matrix *outer)
-{
-    Obj first = token(&s);
-    bool saved = word(first, "q");
-    Obj key = saved ? token(&s) : first;
-    *outer = IDENTITY;
-    if (saved && key.kind == NUMBER) {
-        double v[6] = {key.num};
-        for (int i = 1; i < 6; ++i) {
-            Obj next = token(&s);
-            if (next.kind != NUMBER) return (Obj){0};
-            v[i] = next.num;
-        }
-        *outer = (Matrix){v[0], v[1], v[2], v[3], v[4], v[5]};
-        if (!matrix_ok(*outer) || !word(token(&s), "cm")) return (Obj){0};
-        key = token(&s);
-    }
-    if (key.kind == NAME && word(token(&s), "Do") && (!saved || word(token(&s), "Q")) && !token(&s).kind) return key;
-    return (Obj){0};
-}
 
 // Treat a saved fill-and-stroke as one mark. With stroke opacity the
 // stroke shape knocks out the fill even where the stroke is transparent.
@@ -76,6 +46,7 @@ typedef struct {
     Builder path;
     unsigned paint;
     bool even;
+    Obj resources;
 } Combined;
 
 static bool set_pattern(Arena *arena, Pen *pen, Obj pattern, Obj phase)
@@ -127,7 +98,7 @@ static bool pen_value(Pen *pen, Obj key, double x)
 static bool saved_state(Combined *g, Scene *scene, Obj key)
 {
     File *file = scene->file;
-    Obj state = resource(file, scene->page.resources, "ExtGState", key);
+    Obj state = resource(file, g->resources, "ExtGState", key);
     if (state.kind != DICT) return false;
     Lexer s = elements(state);
     for (;;) {
@@ -601,21 +572,10 @@ static bool thin_pen(Matrix m, Pen pen)
 }
 
 bool batch_probe(Batch *batch, Lexer *input, Matrix m, Pen pen, bool initialized, bool final, bool continuing,
-                 bool exhaustive, bool first)
+                 bool exhaustive)
 {
     Lexer s = *input;
     spaces(&s);
-    // A page that shows one form and nothing else.
-    if (first && !continuing && !exhaustive && final && s.p < s.end && s.end - s.p <= 4096 &&
-        (*s.p == 'q' || *s.p == '/') && interpret && scene_free && place && paint_over) {
-        Matrix outer;
-        Obj key = invocation(s, &outer);
-        if (key.kind) {
-            *batch = (Batch){.kind = FORM_RUN, .font = key, .text = outer, .code = {s.p, (size_t)(s.end - s.p)}};
-            input->p = s.end;
-            return true;
-        }
-    }
     if (!continuing && s.p < s.end && *s.p == 'q') { return compound_probe(batch, input, m, pen); }
     // A tile set and its job tickets cost more than dispatching a
     // few hundred ordinary operators. Retain short continuations.
@@ -770,6 +730,19 @@ static inline bool extend(Rows *rows, Box b)
     rows->direction = direction;
     rows->last = b;
     return true;
+}
+
+bool fine_lines(Path path, double width, double scale)
+{
+    if (!(width * scale < THINNEST && width * scale >= UNSEEN)) return false;
+    Rows rows = {0};
+    for (int i = 0, next; i < path.n; i = next) {
+        // What begins where a line ended goes on with it.
+        for (next = i + 1; next < path.n; ++next)
+            if (path.v[next].verb == MOVE && !equal(path.v[next].p, path.v[next - 1].p)) break;
+        if (!extend(&rows, path_hull((Path){path.v + i, next - i}))) return true;
+    }
+    return rows.gap * scale >= APART;
 }
 
 // Four consistently turning, axis-parallel sides. Collinear vertices
@@ -1106,15 +1079,15 @@ static bool image_filter(File *file, Obj type, Obj args, Bytes in, Buffer *out, 
         return flate(in, out, limit, file_pool(file)) && reconstruct(file, args, out);
     if (name(type, "LZWDecode") || name(type, "LZW")) {
         size_t early;
-        return parameter(file, args, "EarlyChange", 1, 1, &early) && filter_decode(LZW_FILTER, in, out, limit, early) &&
-               reconstruct(file, args, out);
+        return parameter(file, args, "EarlyChange", 1, 1, &early) &&
+               filter_decode(LZW_FILTER, in, out, limit, early, NULL) && reconstruct(file, args, out);
     }
     Encoding e;
     if (name(type, "ASCII85Decode") || name(type, "A85")) e = A85_FILTER;
     else if (name(type, "ASCIIHexDecode") || name(type, "AHx")) e = HEX_FILTER;
     else if (name(type, "RunLengthDecode") || name(type, "RL")) e = RUN_FILTER;
     else return false;
-    return filter_decode(e, in, out, limit, false);
+    return filter_decode(e, in, out, limit, false, file_pool(file));
 }
 
 static bool image_bytes(File *file, Obj d, Buffer *out, size_t need)
@@ -1329,7 +1302,7 @@ static bool image_run(Piece *p, Scene *s)
             cursor.p = cursor.end;
         } else if (!image_record(&cursor, p->m, &key, &m)) return false;
         m = picture_place(m, (Box){0, 0, p->w, p->h}, NULL);
-        Obj d = resource(file, s->page.resources, "XObject", key);
+        Obj d = resource(file, p->batch->resources, "XObject", key);
         if (d.kind != DICT) return false;
         Obj alpha = get(file, d, "SMask");
         size_t before = budget;
@@ -1372,7 +1345,7 @@ static bool compound_ink(Piece *p, Scene *scene, Combined *g)
         b.y1 = fmax(b.y1, v.y);
     }
     double norm = fmax(fabs(g->m.a) + fabs(g->m.c), fabs(g->m.b) + fabs(g->m.d));
-    g->pen.width = visible_width(g->pen.width, longest(g->m));
+    g->pen.width = visible_width(g->pen.width, longest(g->m), fmax(b.x1 - b.x0, b.y1 - b.y0));
     double r = 1;
     if (g->paint & 2) {
         r += g->pen.width * .5 * norm * fmax(2, g->pen.join ? 1 : g->pen.miter);
@@ -1428,7 +1401,7 @@ static bool compound_ink(Piece *p, Scene *scene, Combined *g)
 static bool compound_stage(Piece *p, Scene *scene, Pen pen)
 {
     Lexer s = p->range;
-    Combined g = {.m = p->m, .pen = pen, .opacity = {1, 1}};
+    Combined g = {.m = p->m, .pen = pen, .opacity = {1, 1}, .resources = p->batch->resources};
     bool ok = compound_path(&s, scene, &g) && s.p == s.end && !g.pen.dash && compound_ink(p, scene, &g);
     clear_path(&g.path);
     return ok;
@@ -1580,7 +1553,7 @@ static bool simple(const Polygon *poly, Point center)
 static bool folded(Piece *p, const Polygon *poly, const Color *color, int x0, int y0)
 {
     double cells[CELL_SIDE][CELL_SIDE];
-    if (!cell_coverage(poly->p, poly->n, x0, y0, cells)) return false;
+    if (!cell_coverage(poly->p, poly->n, false, x0, y0, cells)) return false;
     for (int j = 0; j < CELL_SIDE; ++j)
         for (int i = 0; i < CELL_SIDE; ++i)
             if (cells[j][i] > 0 && !put(p, x0 + i, y0 + j, cells[j][i], color)) return false;
@@ -2589,7 +2562,6 @@ typedef struct Stage {
     Pass pass;
     int accepted;
     Pen pen;
-    Scene *form;
     bool proof, folded, head_ready;
     Scene *owner;
     bool adjusted;
@@ -2784,91 +2756,6 @@ static bool verified_prefix(Stage *stage, Batch *batch)
     return true;
 }
 
-// A nested parser normally builds all the paths before placement.
-// For a single large top-level form the final placement is known, so
-// give the same streaming interpreter the composed matrix immediately.
-static bool form_stage(Scene *s, Batch *batch, Matrix m)
-{
-    File *file = s->file;
-    if (!file || s->nodes != 1 || s->decoded > 4096 || !name(get(file, s->page.object, "Type"), "Page")) return false;
-    Obj form = resource(file, s->page.resources, "XObject", batch->font);
-    Bytes raw;
-    Matrix fm;
-    Box box;
-    // Normal source-over on plain marks is associative. A transparency
-    // group with no knockout and no color conversion can be flattened.
-    Obj group = get(file, form, "Group");
-    if (group.kind) {
-        Obj space = get(file, group, "CS"), knockout = get(file, group, "K");
-        if (!name(get(file, group, "S"), "Transparency") || (space.kind && !name(space, "DeviceRGB")) ||
-            (knockout.kind && !word(knockout, "false")))
-            return false;
-    }
-    if (!name(get(file, form, "Subtype"), "Form") || field(form, "OC").kind || field(form, "Ref").kind ||
-        !stream_payload(file, form, &raw) || raw.len < (512u << 10) || !read_matrix(get(file, form, "Matrix"), &fm) ||
-        !read_box(get(file, form, "BBox"), &box))
-        return false;
-    Matrix abs = concat(concat(m, batch->text), fm);
-    if (!matrix_ok(abs)) return false;
-    if (!axial(abs)) {
-        Matrix inv;
-        Box frame = {0, 0, s->width, s->height};
-        if (!invert(abs, &inv) || !contains(box, mapped_box(inv, frame))) return false;
-    }
-    // The probe can see a suffix of the program. Verify the complete
-    // stream before assuming the default graphics and text state.
-    Obj code = get(file, s->page.object, "Contents");
-    if (code.kind == ARRAY) {
-        Lexer parts = elements(code);
-        code = resolve(file, object(&parts));
-        if (token(&parts).kind) return false;
-    }
-    Buffer p = {0};
-    Matrix outer;
-    bool neutral = decode_stream(file, code, &p, 4096) &&
-                   same_name(invocation(lexer(bytes(&p)), &outer), batch->font) &&
-                   !memcmp(&outer, &batch->text, sizeof outer);
-    discard(&p);
-    if (!neutral) return false;
-    Obj res = get(file, form, "Resources");
-    if (!res.kind) res = s->page.resources;
-    if (res.kind != DICT && res.kind != END) return false;
-    Stage *stage = take(&s->arena, 1, sizeof *stage);
-    Scene *child = take(&s->arena, 1, sizeof *child);
-    if (!stage || !child) return false;
-    *stage = (Stage){.form = child, .next = s->stages};
-    batch->stage = s->stages = stage;
-    Page page = {form, res, form, box, abs, s->width, s->height};
-    if (interpret(child, file, s->fonts, &page, NULL, false, false, (Painter){0})) return true;
-    if (!child->fragments) return false;
-    scene_free(child);
-    return interpret(child, file, s->fonts, &page, NULL, true, false, (Painter){0});
-}
-
-static bool form_paint(Pool *pool, Frame *im, Scene *child, Box clip)
-{
-    Program *p = &child->page;
-    clip = intersect(clip, mapped_box(p->matrix, p->box));
-    if (!nonempty(clip)) return true;
-    List list = {0};
-    bool ok = place(&list, p, p->matrix, clip);
-    int first = 0;
-    for (int i = 0; ok && i < list.n; ++i) {
-        const Draw *d = list.v[i].draw;
-        if (d->kind == BATCH) {
-            ok = paint_over(pool, im, list.v + first, i - first, false, NULL) && batch_paint(pool, im, list.v + i);
-            first = i + 1;
-        } else if ((d->kind != FILL && d->kind != STROKE) || !plain(d->ink)) ok = false;
-        else if (sweep_preferred && sweep_preferred(list.v + i)) {
-            ok = paint_over(pool, im, list.v + first, i - first, false, NULL) && sweep_fill(pool, im, list.v + i);
-            first = i + 1;
-        }
-    }
-    if (ok && first < list.n) ok = paint_over(pool, im, list.v + first, list.n - first, false, NULL);
-    mem_free(list.v);
-    return ok;
-}
-
 // Some writers revisit a row, repeat a path or insert a different
 // contour in a stroke. In that case the fast order proof is insufficient.
 // Recover the rectangles, sort them and discard identical contours (a
@@ -3058,12 +2945,6 @@ static bool label_set(const Batch *batch, bool used[128])
 static bool new_stage(Scene *s, Batch *batch, Matrix m, Pen pen, Chunk *chunk)
 {
     if (!matrix_ok(m)) return false;
-    if (batch->kind == FORM_RUN) {
-        if (!s->file) return false;
-        Obj xo = resource(s->file, s->page.resources, "XObject", batch->font);
-        if (!name(get(s->file, xo, "Subtype"), "Form")) return false;
-        return !chunk && form_stage(s, batch, m);
-    }
     double scale = sqrt(fabs(determinant(m)));
     if (batch->kind == OUTLINES && !thin_pen(m, pen)) return false;
     Pool *pool = s->file ? file_pool(s->file) : NULL;
@@ -3190,16 +3071,20 @@ bool batch_stage(Scene *s, Batch *batch, Matrix m, Pen pen, Chunk *chunk)
     if (!new_stage(s, batch, m, pen, chunk)) return false;
     if (chunk) return true;  // still being painted, and folded into others later
     const Stage *stage = batch->stage;
-    const Scene *form = stage->form;
     for (int j = 0; j < stage->pass.n; ++j) s->batched += piece_held(stage->pass.pieces + j);
-    if (form) s->batched += form->arena.held + form->marks.held + form->batched;
     return true;
+}
+
+bool batch_busy(const Scene *s)
+{
+    for (const Stage *stage = s->stages; stage; stage = stage->next)
+        if (stage->tickets) return true;
+    return false;
 }
 
 void batch_drop(Scene *s)
 {
     for (Stage *stage = s->stages; stage; stage = stage->next) {
-        if (stage->form) scene_free(stage->form);
         for (int j = 0; j < stage->pass.n; ++j) {
             Piece *piece = stage->pass.pieces + j;
             reset(&piece->arena);
@@ -3263,16 +3148,15 @@ static bool clip_mask(Pool *pool, const Placed *op, Pass *pass)
 
 // Give isolated fine rules at least one step of four-bit antialias
 // contrast. Keep their true projected support and integrate first.
-// Choose the stroke adjustment consistently across a drawing. When
-// even the minimum visible rule would close gaps in the linework,
-// preserve the actual ink density at every scale. Check the gaps
-// between adjacent pieces as well as those within a worker's rows.
+// Choose the stroke adjustment consistently across a path. When its
+// lines are too close to each other to be seen one by one, preserve
+// the actual ink density at every scale. Check the gaps between
+// adjacent pieces as well as those within a worker's rows.
 static void rule_contrast(Scene *s)
 {
-    const double minimum = THINNEST;
-    bool separate = true;
     for (Draw *d = s->page.first; d; d = d->next) {
         if (d->kind != BATCH || d->batch->kind != OUTLINES) continue;
+        bool separate = true;
         Rows proof = {0};
         for (const Batch *b = d->batch; b; b = b->next) {
             Stage *stage = b->stage;
@@ -3282,17 +3166,14 @@ static void rule_contrast(Scene *s)
                 if (p->unordered || !r.any || !extend(&proof, r.first) || (r.direction && !extend(&proof, r.last)))
                     separate = false;
                 double gap = r.gap < proof.gap ? r.gap : proof.gap;
-                if ((gap + 2 * p->radius) * p->scale < minimum) separate = false;
+                if ((gap + 2 * p->radius) * p->scale < APART) separate = false;
             }
         }
-    }
-    for (Draw *d = s->page.first; d; d = d->next) {
-        if (d->kind != BATCH || d->batch->kind != OUTLINES) continue;
         Stage *stage = d->batch->stage;
         Piece *p = stage->pass.pieces;
         stage->adjusted = true;
-        if (separate && !p->dashed && p->width < minimum && p->width >= UNSEEN)
-            stage->pass.gain = (float)(minimum / p->width);
+        if (separate && !p->dashed && p->width < THINNEST && p->width >= UNSEEN)
+            stage->pass.gain = (float)(THINNEST / p->width);
     }
 }
 
@@ -3319,8 +3200,6 @@ bool batch_paint(Pool *pool, Frame *im, const Placed *op)
         memcpy(im->data, src.data, (size_t)im->w * im->h * 3);
         return true;
     }
-    if (batch->kind == FORM_RUN)
-        return rect && batch->stage && batch->stage->form && form_paint(pool, im, batch->stage->form, window);
     int nx = (im->w + TILE - 1) / TILE, ny = (im->h + TILE - 1) / TILE;
     // Keep references only. The number of pieces depends on byte sizes
     // and fragment boundaries as well as the geometry.
@@ -3607,6 +3486,36 @@ static void dust_rounds(Dust *d, const Corner *v, const int *ends, int contours,
     }
 }
 
+// Do any two sides of a small outline cross?
+static bool dust_crosses(const Corner *v, int n)
+{
+    if (n < 4 || n > CELL_EDGES) return false;
+    for (int i = 0; i < n; ++i) {
+        const Corner a = v[i], b = v[(i + 1) % n];
+        for (int j = i + 2; j < n - !i; ++j) {
+            const Corner c = v[j], d = v[(j + 1) % n];
+            const float p = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x),
+                        q = (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x),
+                        r = (d.x - c.x) * (a.y - c.y) - (d.y - c.y) * (a.x - c.x),
+                        t = (d.x - c.x) * (b.y - c.y) - (d.y - c.y) * (b.x - c.x);
+            if (p * q < 0 && r * t < 0) return true;
+        }
+    }
+    return false;
+}
+
+// What an outline covers of each pixel, if it crosses itself and has few sides.
+static void dust_exact(Dust *d, const Corner *v, int n, int w, int h, bool even)
+{
+    Point p[CELL_EDGES];
+    double area[CELL_SIDE][CELL_SIDE];
+    if (n > CELL_EDGES || w > CELL_SIDE || h > CELL_SIDE) return;
+    for (int i = 0; i < n; ++i) p[i] = (Point){v[i].x, v[i].y};
+    if (!cell_coverage(p, n, even, 0, 0, area)) return;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) d->part[y][x] = (float)area[y][x];
+}
+
 // One mark of any shape. The corners count from the pixel at (left,top).
 static void dust_shape(Dust *d, const Corner *v, const int *ends, int contours, int left, int top, int w, int h,
                        bool even)
@@ -3668,7 +3577,12 @@ static void dust_shape(Dust *d, const Corner *v, const int *ends, int contours, 
             float off = d->part[y][x] - (float)__builtin_popcountll(d->cells[y][x]) / 64;
             crossing |= off > .22f || off < -.22f;
         }
-    if (crossing) dust_rounds(d, v, ends, contours, w, h, even);
+    // Parts that go round the other way cancel others in the sum. Of a very small mark the cells do not show it.
+    if (!crossing && contours == 1) crossing = dust_crosses(v, ends[0]);
+    if (crossing) {
+        dust_rounds(d, v, ends, contours, w, h, even);
+        if (contours == 1) dust_exact(d, v, ends[0], w, h, even);
+    }
     for (int y = 0; y < h; ++y) {
         if (top + y < 0 || top + y >= d->h) continue;
         for (int x = 0; x < w; ++x) {
@@ -3712,19 +3626,6 @@ static int dust_cut(const Corner *v, int n, Corner *out, bool upright, float at,
         }
     }
     return count;
-}
-
-static inline Box dust_hull(const Vertex *v, int n)
-{
-    Box b = {INFINITY, INFINITY, -INFINITY, -INFINITY};
-    for (int i = 0; i < n; ++i) {
-        Point p = v[i].p;
-        if (p.x < b.x0) b.x0 = p.x;
-        if (p.x > b.x1) b.x1 = p.x;
-        if (p.y < b.y0) b.y0 = p.y;
-        if (p.y > b.y1) b.y1 = p.y;
-    }
-    return b;
 }
 
 // Paint an outline whose corners count from the pixel at (left,top). The box
@@ -3828,8 +3729,28 @@ static bool dust_mark(Dust *d, const Vertex *v, int n, Matrix m, Box box, Box cl
 
 bool dust_tiny(Path path, Matrix m)
 {
-    Box b = mapped_box(m, dust_hull(path.v, path.n));
+    Box b = mapped_box(m, path_hull(path));
     return b.x1 - b.x0 <= DUST_SPAN - 1 && b.y1 - b.y0 <= DUST_SPAN - 1;
+}
+
+// Of marks smaller than some cells nobody knows here whether they lie on each other or side by
+// side. They paint their union if they share a path, so that this counts where they are close.
+bool dust_dense(Path path, Matrix m)
+{
+    enum { SOME = 1 << 16 };
+    int n = path.n, marks = 0;
+    if (n > SOME)
+        for (n = SOME; n && path.v[n].verb != MOVE; --n) {}
+    double sum = 0;
+    for (int i = 0, next; i < n; i = next, ++marks) {
+        const Vertex *v = path.v + i;
+        double turn = 0;
+        for (next = i + 1; next < n && path.v[next].verb != MOVE; ++next)
+            if (next > i + 1) turn += side(v[0].p, path.v[next - 1].p, path.v[next].p);
+        sum += .5 * fabs(turn * determinant(m));
+    }
+    Box b = mapped_box(m, path_hull((Path){path.v, n}));
+    return sum < marks / 16. && sum > (b.x1 - b.x0) * (b.y1 - b.y0) / 8;
 }
 
 // Paint a filled path if it is a tiny mark, or if it is many of them and it is
@@ -3841,7 +3762,7 @@ bool dust_tiny(Path path, Matrix m)
 int dust_fill(Dust *d, Path path, Matrix m, Box clip, Color color, double opacity, bool even, int *way)
 {
     const double most = DUST_SPAN - 1;
-    Box all = mapped_box(m, dust_hull(path.v, path.n));
+    Box all = mapped_box(m, path_hull(path));
     if (!(all.x1 - all.x0 < 1e9 && all.y1 - all.y0 < 1e9 && fabs(all.x0) < 1e9 && fabs(all.y0) < 1e9)) return 0;
     float a = (float)opacity;
     dust_ready(d);
@@ -3857,7 +3778,7 @@ int dust_fill(Dust *d, Path path, Matrix m, Box clip, Color color, double opacit
         for (next = i + 1; next < path.n && path.v[next].verb != MOVE; ++next) {}
         const Vertex *v = path.v + i;
         int n = next - i;
-        Box b = mapped_box(m, dust_hull(v, n));
+        Box b = mapped_box(m, path_hull((Path){v, n}));
         if (!(b.x1 - b.x0 <= most && b.y1 - b.y0 <= most) || n > DUST_CORNERS / 8) return 0;
         double turn = 0;
         for (int j = 1; j + 1 < n; ++j)
@@ -3869,7 +3790,8 @@ int dust_fill(Dust *d, Path path, Matrix m, Box clip, Color color, double opacit
     if (way) *way = sign;
     for (int i = 0, next; i < path.n; i = next) {
         for (next = i + 1; next < path.n && path.v[next].verb != MOVE; ++next) {}
-        if (!dust_mark(d, path.v + i, next - i, m, mapped_box(m, dust_hull(path.v + i, next - i)), clip, false))
+        const Path one = {path.v + i, next - i};
+        if (!dust_mark(d, one.v, one.n, m, mapped_box(m, path_hull(one)), clip, false))
             return -1;
     }
     return 1;
@@ -4079,7 +4001,7 @@ static void ribbon(Ribbon *r, Point *p, int n, bool closed)
 // that lies on itself in many places, where only the union of all pieces counts.
 int dust_ribbon(Path path, Matrix m, const Pen *pen)
 {
-    double scale = hypot(m.a, m.b), width = visible_width(pen->width, scale) * scale;
+    double scale = hypot(m.a, m.b), width = pen->width * scale;
     // The pen must stay round.
     if (pen->dash || !(width > 0 && width <= 3) || fabs(hypot(m.c, m.d) - scale) > .001 * scale ||
         fabs(m.a * m.c + m.b * m.d) > .001 * scale * scale)
@@ -4116,9 +4038,12 @@ int dust_stroke(Dust *d, Path path, Matrix m, Box clip, const Pen *pen, Color co
     d->line = d->lines;
     d->ink = (F4){257 * channel(color.r), 257 * channel(color.g), 257 * channel(color.b), 65535};
     double scale = hypot(m.a, m.b);
-    Ribbon r = {d, clip, .5 * visible_width(pen->width, scale) * scale, pen->join, pen->cap, pen->miter, true};
+    Ribbon r = {d, clip, 0, pen->join, pen->cap, pen->miter, true};
+    const bool fine = fine_lines(path, pen->width, scale);
     for (int i = 0, next; i < path.n && r.ok; i = next) {
         for (next = i + 1; next < path.n && path.v[next].verb != MOVE; ++next) {}
+        const double length = scale * path_extent((Path){path.v + i, next - i});
+        r.half = .5 * scale * (fine ? visible_width(pen->width, scale, length) : pen->width);
         int n = 0;
         bool closed = false;
         for (int j = i; j < next; ++j) {

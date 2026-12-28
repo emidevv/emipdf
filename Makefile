@@ -13,9 +13,9 @@ endif
 LDLIBS := $(LIBDIR)/libmupdf.a $(LIBDIR)/libmupdf-third.a -lm -pthread
 SRC := $(addprefix src/, \
 	main.c fallback.c memory.c pool.c flate.c filters.c lex.c lock.c file.c geometry.c path.c text.c program.c \
-	codes.c type3.c color.c content.c stroke.c paint.c rect.c backdrop.c renderer.c dash.c clip.c func.c shade.c \
-	gradient.c sweep.c repeat.c periodic.c tile.c transparency.c blend.c image.c album.c codec.c press.c samples.c \
-	points.c micro.c batch.c layout.c coverage.c bilevel.c jbig2.c jpx.c comb.c mesh.c)
+	installed.c codes.c type3.c color.c content.c stroke.c paint.c rect.c backdrop.c renderer.c dash.c clip.c func.c \
+	shade.c gradient.c sweep.c repeat.c periodic.c tile.c transparency.c blend.c image.c album.c codec.c press.c \
+	samples.c points.c micro.c batch.c layout.c coverage.c bilevel.c jbig2.c jpx.c comb.c mesh.c)
 # One source file is written by a program that runs while the renderer is built, see grid.c.
 OBJ := $(SRC:src/%.c=build/%.o) build/device.o
 HEADERS := $(wildcard src/*.h)

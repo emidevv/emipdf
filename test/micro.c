@@ -30,7 +30,7 @@ int main(void)
             v[j] = (Point){1 + u - x, 1 + t - y};
         }
         double a[CELL_SIDE][CELL_SIDE];
-        CHECK(cell_coverage(v, n, 0, 0, a));
+        CHECK(cell_coverage(v, n, false, 0, 0, a));
         CHECK(micro_prepare(&g, &arena, view_path(&b), IDENTITY));
         double errors[] = {micro_corner(&g, x, y) - a[0][0], micro_cut(&g, 0, x) - a[0][0] - a[1][0],
                            micro_cut(&g, 1, y) - a[0][0] - a[0][1], g.area - a[0][0] - a[1][0] - a[0][1] - a[1][1]};

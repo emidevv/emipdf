@@ -24,12 +24,34 @@ def mixed(work, binary):
             assert max(abs(c - level) for c in out[2][k : k + 3]) <= 1, (reverse, x, y)
 
 
+def wound(work, binary):
+    # As often round the same place as a counter of 16 bits can hold, and once more: over the page,
+    # where rows of pixels are painted one by one, with a border, and with others across it.
+    across = " ".join(f"{9 + i % 5} {16 + i * 7 % 32} m {11 + i % 5} {i * 5 % 64} l 16 {i * 3 % 64} l h" for i in range(80))
+    for box, more, op in (
+        ("8 8 48 48 re", "", "f"),
+        ("8 -8 8 80 re", "", "f"),
+        ("8 -8 8 80 re", across, "f"),
+        ("8 -8 8 80 re", "", "B"),
+        ("8 8 m 40 8 l 40 40 l 8 40 l", "h", "f"),
+    ):
+        for n in (65535, 65536, 131072):
+            pdf = document(".5 w 1 0 0 RG " + (box + " ") * n + more + " " + op, size=(64, 64))
+            out = render(Path(work), binary, pdf, 64)
+            assert out, (box, n)
+            for x, y in ((12, 32), (10, 10), (14, 12)):
+                k = 3 * ((63 - y) * 64 + x)
+                assert out[2][k : k + 3] == bytes(3), (box, more[:9], op, n, x, y)
+            assert out[2][3 * (32 * 64 + 60) :][:3] == bytes([255]) * 3, (box, n)
+
+
 def check(binary):
     w, h = 600, 80
     rects = " ".join(f"{i}.375 0 .25 {h} re" for i in range(w))
     lines = " ".join(f"{i}.5 0 m {i}.5 {h} l" for i in range(w))
     with tempfile.TemporaryDirectory() as work:
         mixed(work, binary)
+        wound(work, binary)
         for commands in (rects + " f", rects + " f*", ".25 w " + lines + " S"):
             out = render(Path(work), binary, document(commands, size=(w, h)), w)
             assert out and out[2] == bytes([191]) * 3 * w * h

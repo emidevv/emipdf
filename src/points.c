@@ -372,11 +372,7 @@ PointRun *points_scan(Arena *arena, Lexer *s, bool *stroke, Matrix ctm, Pen pen,
     return collect(arena, s, stroke);
 }
 
-static double dot_radius(Matrix m, DotStyle s)
-{
-    double scale = fabs(m.a) + fabs(m.b);
-    return .5 * scale * visible_width(s.width, scale);
-}
+static double dot_radius(Matrix m, DotStyle s) { return .5 * (fabs(m.a) + fabs(m.b)) * s.width; }
 
 static bool dot_command(Lexer *s, DotStyle *style, int *space, Dot *dot)
 {
@@ -841,6 +837,7 @@ typedef struct {
 static bool shape(Shape *m, Point p, Point q, double r, int cap)
 {
     double dx = q.x - p.x, dy = q.y - p.y, d2 = dx * dx + dy * dy;
+    r = .5 * visible_width(2 * r, 1, fmax(fabs(dx), fabs(dy)));
     bool round = cap == 1;
     double extent = (dx && dy) || !round ? r * sqrt(d2) : 0, margin = cap == 2 ? r * 1.415 : r;
     *m = (Shape){p,
@@ -975,7 +972,8 @@ static bool visits(const Marks *m, int *count, Visit *visit)
         const PointRun *r = s->run;
         Matrix t = s->ctm;
         if (!nonempty(s->bounds)) continue;
-        double pad = 1.5 * s->radius, reach = fabs(t.b * (r->right - r->left)) + fabs(t.d * (r->hi - r->lo)) + 2 * pad;
+        double pad = s->radius ? 1.5 * fmax(s->radius, .5 * THINNEST) : 0;
+        double reach = fabs(t.b * (r->right - r->left)) + fabs(t.d * (r->hi - r->lo)) + 2 * pad;
         bool apart = r->rows || reach > 4 * BAND + 4 * pad;
         for (int j = apart ? 0 : -1, end = apart ? r->count : 0; j < end; ++j) {
             Mark d = j < 0 ? (Mark){r->left, r->lo, r->right, r->hi} : mark_of(r, j);

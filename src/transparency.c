@@ -229,7 +229,7 @@ static bool clip_path(Plan *plan, const Clip **clips, Box *bounds, Path path, Ma
     }
     Clip *c = take(&plan->arena, 1, sizeof *c);
     if (!c) return false;
-    *c = (Clip){*clips, path, m, even, false};
+    *c = clip_within(*clips, path, m, even);
     *clips = c;
     return true;
 }
@@ -277,7 +277,7 @@ bool unambiguous(File *file, const Program *p, const Ink *ink, double stroke)
 static bool expand(Plan *plan, Sequence *seq, const Program *p, Matrix m, Box b, const Clip *clips, const Ink *inherit,
                    double stroke, int depth)
 {
-    if (!p->complete || !matrix_ok(m) || depth > 48 || !clip_box(plan, &clips, &b, p->box, m)) return false;
+    if (!p->complete || !matrix_ok(m) || depth > MAX_CALLS || !clip_box(plan, &clips, &b, p->box, m)) return false;
     if (!nonempty(b)) return true;
     if (inherit && !unambiguous(plan->file, p, inherit, stroke)) return false;
     for (const Draw *d = p->first; d; d = d->next) {
@@ -709,7 +709,7 @@ static bool raster(Merge *m, Pool *pool, int zoom)
         outline.n = 0;
         Box b = n->bounds;
         ok = rectangle(&outline, b.x0 - w.x, b.y0 - w.y, b.x1 - b.x0, b.y1 - b.y0);
-        box = (Clip){c, view_path(&outline), IDENTITY, false, false};
+        box = clip_within(c, view_path(&outline), IDENTITY, false);
         c = &box;
     }
     for (; ok && c; c = c->parent) {
@@ -1785,7 +1785,7 @@ static bool strip_raster(Merge *m, StripScratch *sc, Window sw, int zoom)
         outline.n = 0;
         Box b = intersect(n->bounds, frame_box(sw));
         ok = rectangle(&outline, b.x0 - sw.x, b.y0 - sw.y, b.x1 - b.x0, b.y1 - b.y0);
-        box = (Clip){c, view_path(&outline), IDENTITY, false, false};
+        box = clip_within(c, view_path(&outline), IDENTITY, false);
         c = &box;
     }
     for (; ok && c; c = c->parent) {

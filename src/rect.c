@@ -399,3 +399,33 @@ void rect_resolve(List *l, Box viewport)
     }
     mem_free(r);
 }
+
+// ---- Counting on scan lines ----
+void comb_empty(Comb *c)
+{
+    typedef int16_t Half __attribute__((vector_size(TEETH)));
+    for (int x = c->low; c->wide && x <= c->high; ++x) {
+        Half v[2];
+        memcpy(v, c->cells + x, sizeof v);
+        c->cells[x] = (Lines){0};
+        for (int k = 0; k < 2; ++k) c->wide[x][k] += __builtin_convertvector(v[k], Broad);
+    }
+}
+
+void comb_refill(Comb *c)
+{
+    typedef uint16_t Half __attribute__((vector_size(TEETH)));
+    comb_empty(c);
+    Broad winding[2] = {{0}, {0}};
+    Lines before = {0}, now;
+    for (int x = c->low; c->wide && x <= c->high; ++x, before = now) {
+        Half v[2];
+        for (int k = 0; k < 2; ++k) {
+            Broad w = winding[k] += c->wide[x][k], high = (w > CELL_MAX) | (w < -CELL_MAX);
+            v[k] = __builtin_convertvector((w & ~high) | ((2 + (w & 1)) & high), Half);
+            c->wide[x][k] = (Broad){0};
+        }
+        memcpy(&now, v, sizeof now);
+        c->cells[x] = now - before;
+    }
+}

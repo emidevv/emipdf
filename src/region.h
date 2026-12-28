@@ -36,7 +36,9 @@ void sweep_drop(Sweep *w);
 // colour of each pixel, premultiplied by the share that the shading paints.
 typedef struct {
     int type;
-    Matrix ctm, inverse, residual;
+    Matrix ctm, inverse;
+    Matrix grid, local;  // type 1, pixel to user space and shading to user space
+    int pixels;
     bool extend[2], closed;  // closed: the region has the ends already
     Curve curve;
     Point start, delta;

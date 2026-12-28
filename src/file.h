@@ -41,6 +41,10 @@ File *file_open_anew(const Anew *copy, Pool *pool, int *pages);
 bool file_damaged(const File *file);
 bool file_packed(const File *file, Obj v);  // is in an object stream, and so has no data of its own
 bool file_page(File *file, int number, int side, Page *page, Frame *im);
+// On the default page grid, go from pixels to user space by dividing
+// the linear part of the result by the returned pixel count before translating.
+// Return zero for any other transform.
+int file_grid(const File *file, Matrix ctm, Matrix *user);
 // While a file is shared, other threads can look up values and decode streams, too.
 void file_share(File *file, bool shared);
 // The lock of a shared file, for what others keep with it. Whoever holds it can enter once more.
@@ -69,11 +73,40 @@ typedef struct Pieces Pieces;
 Pieces *pieces_open(Bytes raw);
 bool pieces_next(Pieces *p, Buffer *text, size_t *used, size_t size, bool *more);
 void pieces_close(Pieces *p);
-bool stream_bytes(File *file, Obj stream, Bytes *raw, bool *compressed, Obj *params);
+// The data of a stream and the filters around them, in the order in which they come off. Each
+// has a dictionary of parameters or none.
+typedef enum { BY_FLATE, BY_LZW, BY_ASCII85, BY_HEX, BY_RUNS, BY_DCT, BY_FAX, BY_JPX, BY_JBIG2 } Packing;
+typedef struct {
+    Packing kind;
+    Obj params;
+} Wrap;
+enum { FILTERS = 8 };
+typedef struct {
+    Bytes data;
+    int count;
+    Wrap filter[FILTERS];
+    Buffer own;  // of the data, once they are not those in the file
+} Payload;
+// Decodes nothing yet. False if the data cannot be found or nobody knows one of the filters.
+bool stream_open(File *file, Obj stream, Payload *s);
+void stream_close(Payload *s);
+// Take off filters until so many are left. After a failure the stream can only be closed.
+bool stream_strip(File *file, Payload *s, int left, size_t limit);
+// The same for what is in front of a last Flate filter or codec, which have quick ways of
+// their own, and for all filters if there is none of these.
+bool stream_front(File *file, Payload *s);
+// Up to cap bytes from the beginning of what it says, to choose a way of reading it. They are
+// not verified, and there can be none at all.
+size_t stream_peek(const Payload *s, Byte *text, size_t cap);
+static inline bool stream_plain(const Payload *s) { return !s->count; }
+static inline bool stream_flate(const Payload *s)
+{ return s->count == 1 && s->filter[0].kind == BY_FLATE && !s->filter[0].params.kind; }
 bool decode_stream(File *file, Obj stream, Buffer *output, size_t limit);
 // What somebody made of a stream, to find it on the next page as well. It has to live as long as the
 // file. A new note takes the place of none, and NULL asks for it.
 void *file_note(File *file, Obj stream, void *note);
+// The same for press.c, which looks into its notes. An object can be a profile and something else at once.
+void *file_profile(File *file, Obj stream, void *note);
 // A place for what DeviceCMYK means in this file, for press.c.
 void **file_inks(File *file);
 // A place for the colour spaces of its pictures, for codec.c. They are dropped with the file.

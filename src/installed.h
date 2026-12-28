@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#pragma once
+#include "common.h"
+
+// The TrueType fonts that are installed on this machine. A document that does not
+// bring a font means the one of this name, and other viewers show that.
+typedef struct Installed Installed;
+// The program of the font with this name, or nothing. The folders are read at the
+// first call. What was found stays in memory until the list is dropped.
+Bytes installed_font(Installed **all, const char *name);
+void installed_drop(Installed *all);

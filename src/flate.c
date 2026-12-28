@@ -432,14 +432,23 @@ static void prepare(Decoder *dec, bool full, bool history)
 #endif
 }
 
-static bool read_dynamic_lens(Bits *b, Byte *lens, unsigned *nl_out, unsigned *nd_out)
+// The head of a dynamic block: how many codes there are, and the runs of their lengths by the next
+// seven bits. Every entry is a run: bits 0..3 of the code and its count together, 4..7
+// of the code, 8..15 the mask of the count's bits, 16..23 the count without them, 24..27 the length
+// that is repeated, or bit 28: the one before. 0: no code.
+typedef struct {
+    unsigned nl, nd;
+    uint32_t entry[128];
+} Runs;
+
+static bool read_runs(Bits *b, Runs *runs)
 {
     static const Byte order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
     if (b->bit + 14 > b->end) return false;
-    unsigned nl = pull(b, 5) + 257;
-    unsigned nd = pull(b, 5) + 1;
+    runs->nl = pull(b, 5) + 257;
+    runs->nd = pull(b, 5) + 1;
     unsigned nc = pull(b, 4) + 4;
-    if (nl > 286 || nd > 32) return false;
+    if (runs->nl > 286 || runs->nd > 32) return false;
     Byte cl[19] = {0};
     for (unsigned i = 0; i < nc; ++i) cl[order[i]] = (Byte)pull(b, 3);
     int count[8] = {0}, maxlen = 0;
@@ -454,10 +463,7 @@ static bool read_dynamic_lens(Bits *b, Byte *lens, unsigned *nl_out, unsigned *n
         if (left < 0) return false;
     }
     if (left > 0 && !(maxlen == 1 && count[1] == 1)) return false;
-    // Every entry is a run: bits 0..3 of the code and its count together, 4..7
-    // of the code, 8..15 the mask of the count's bits, 16..23 the count without them, 24..27 the length
-    // that is repeated, or bit 28: the one before. 0: no code.
-    uint32_t cltab[128] = {0};
+    memset(runs->entry, 0, sizeof runs->entry);
     uint32_t next[8], code = 0;
     for (int l = 1; l < 8; ++l) {
         next[l] = code;
@@ -471,23 +477,33 @@ static bool read_dynamic_lens(Bits *b, Byte *lens, unsigned *nl_out, unsigned *n
                            : i == 16 ? (l + 2) | l << 4 | 3u << 8 | 3u << 16 | 1u << 28
                            : i == 17 ? (l + 3) | l << 4 | 7u << 8 | 3u << 16
                                      : (l + 7) | l << 4 | 127u << 8 | 11u << 16;
-        for (uint32_t k = c; k < 128; k += 1u << l) cltab[k] = e;
+        for (uint32_t k = c; k < 128; k += 1u << l) runs->entry[k] = e;
     }
-    const unsigned total = nl + nd;
+    return true;
+}
+
+// The bits from here on, 57 at least where there are so many.
+static inline uint64_t load_bits(const Bits *b)
+{
+    const size_t byte = b->bit >> 3;
+    return byte + 8 <= (b->end + 7) >> 3 ? load64_le(b->data + byte) >> (b->bit & 7) : look(b);
+}
+
+static bool read_dynamic_lens(Bits *b, Byte *lens, unsigned *nl_out, unsigned *nd_out)
+{
+    Runs runs;
+    if (!read_runs(b, &runs)) return false;
+    const unsigned total = runs.nl + runs.nd;
     unsigned i = 0;
     uint32_t before = 16;  // no length yet
     uint64_t w = 0;
-    size_t bit = b->bit, byte = bit >> 3;
-    const size_t bytes = (b->end + 7) >> 3;
     // Four runs of up to 14 bits fit into what is left of a word.
     for (unsigned turn = 0; i < total; ++turn) {
         if (!(turn & 3)) {
-            if (bit >= b->end) return false;
-            byte = bit >> 3;
-            if (byte + 8 <= bytes) w = load64_le(b->data + byte) >> (bit & 7);
-            else w = look(&(Bits){b->data, bit, b->end});
+            if (b->bit >= b->end) return false;
+            w = load_bits(b);
         }
-        const uint32_t e = cltab[w & 127];
+        const uint32_t e = runs.entry[w & 127];
         if (!e) return false;
         const unsigned run = (e >> 16 & 255) + ((unsigned)(w >> (e >> 4 & 15)) & (e >> 8 & 255));
         const uint32_t v = e >> 28 ? before : e >> 24;
@@ -499,45 +515,52 @@ static bool read_dynamic_lens(Bits *b, Byte *lens, unsigned *nl_out, unsigned *n
         i += run;
         before = v;
         w >>= e & 15;
-        bit += e & 15;
+        b->bit += e & 15;
     }
-    b->bit = bit;
     if (!lens[256] || b->bit > b->end) return false;
-    *nl_out = nl;
-    *nd_out = nd;
+    *nl_out = runs.nl;
+    *nd_out = runs.nd;
     return true;
 }
 
+// Is this the head of a block as a writer makes it? Most others soon have too many short codes.
 static bool valid_dynamic(Bits *b)
 {
-    Byte lens[LENS_ROOM];
-    unsigned nl, nd;
-    if (!read_dynamic_lens(b, lens, &nl, &nd)) return false;
-    int count[16] = {0}, maxlen = 0;
-    for (unsigned i = 0; i < nl; ++i) {
-        ++count[lens[i]];
-        if (lens[i] > maxlen) maxlen = lens[i];
+    enum { ALL = 1 << 15 };  // the space of a complete code
+    Runs runs;
+    if (!read_runs(b, &runs)) return false;
+    const unsigned total = runs.nl + runs.nd;
+    uint32_t before = 16, space[2] = {0}, number[2] = {0};
+    bool ends = false, matches = false;
+    uint64_t w = 0;
+    for (unsigned i = 0, turn = 0; i < total; ++turn) {
+        if (!(turn & 3)) {
+            if (b->bit >= b->end) return false;
+            w = load_bits(b);
+        }
+        const uint32_t e = runs.entry[w & 127];
+        if (!e) return false;
+        const unsigned run = (e >> 16 & 255) + ((unsigned)(w >> (e >> 4 & 15)) & (e >> 8 & 255));
+        const uint32_t v = e >> 28 ? before : e >> 24;
+        if (v > 15 || run > total - i) return false;
+        if (v) {
+            const unsigned first = i >= runs.nl ? 0 : run < runs.nl - i ? run : runs.nl - i;
+            number[0] += first;
+            number[1] += run - first;
+            space[0] += first << (15 - v);
+            space[1] += (run - first) << (15 - v);
+            if (space[0] > ALL || space[1] > ALL) return false;
+            ends |= i <= 256 && i + first > 256;
+            matches |= i + first > 257;
+        }
+        i += run;
+        before = v;
+        w >>= e & 15;
+        b->bit += e & 15;
     }
-    int left = 1;
-    for (int l = 1; l <= 15; ++l) {
-        left = left * 2 - count[l];
-        if (left < 0) return false;
-    }
-    if (left > 0 && !(maxlen == 1 && count[1] == 1)) return false;
-    memset(count, 0, sizeof count);
-    maxlen = 0;
-    for (unsigned i = 0; i < nd; ++i) {
-        Byte v = lens[nl + i];
-        ++count[v];
-        if (v > maxlen) maxlen = v;
-    }
-    if (!maxlen) return true;
-    left = 1;
-    for (int l = 1; l <= 15; ++l) {
-        left = left * 2 - count[l];
-        if (left < 0) return false;
-    }
-    return left == 0 || (maxlen == 1 && count[1] == 1);
+    // There may be a single distance, or none if there are no matches.
+    return ends && b->bit <= b->end && space[0] == ALL &&
+           (space[1] == ALL || (number[1] == 1 && space[1] == ALL / 2) || (!number[1] && !matches));
 }
 
 static Decoder fixed_dec;
@@ -718,6 +741,7 @@ static uint32_t checksum(uint32_t initial, const Byte *p, size_t len) { return s
 typedef struct {
     Buffer *buf;
     size_t limit, sent;
+    size_t from;  // what is before that in the buffer is not of this stream
     Sink sink;
     Keeper keep;  // or this one, who takes the memory too
     void *ctx;
@@ -735,7 +759,7 @@ static bool emit(Output *o, bool last)
         n -= HISTORY;
     }
     if (!n) return true;
-    o->adler = checksum(o->adler, v->data, n);
+    o->adler = checksum(o->adler, v->data + o->from, n - o->from);
     if (o->keep) {
         // Go on in other memory, behind a copy of the window.
         Byte window[HISTORY];
@@ -1678,8 +1702,11 @@ static bool compressed(Bits *b, Output *o, const Decoder *dec, bool use_fast)
         }
         size_t cap = v->cap < want ? v->cap : want;
         bool growable = cap < avail || (in_chunks(o) && cap >= (1u << 20));
-        int r = use_fast ? inflate_block8_nohist(b, dec, v->data, &v->len, cap, true, growable)
-                         : inflate_block8_simple(b, dec, v->data, &v->len, cap, growable);
+        Byte *const own = v->data + o->from;
+        size_t len = v->len - o->from;
+        int r = use_fast ? inflate_block8_nohist(b, dec, own, &len, cap - o->from, true, growable)
+                         : inflate_block8_simple(b, dec, own, &len, cap - o->from, growable);
+        v->len = o->from + len;
         if (r == 1) return true;
         if (r < 0) return false;
         if (in_chunks(o) && v->len >= (1u << 20)) {
@@ -1693,15 +1720,17 @@ static bool compressed(Bits *b, Output *o, const Decoder *dec, bool use_fast)
     }
 }
 
+// Writers that flush without finishing leave an empty stored block at the
+// end, and neither a final block nor a checksum.
+static bool ends_flushed(Bytes in) { return !memcmp(in.data + in.len - 4, "\0\0\377\377", 4); }
+
 static bool decode(Bytes in, Output *o)
 {
     if (in.len < 6 || in.len > SIZE_MAX / 8 || (in.data[0] & 15) != 8 || in.data[0] > 0x78 || (in.data[1] & 32) ||
         (in.data[0] * 256 + in.data[1]) % 31)
         return false;
-    // Writers that flush without finishing leave an empty stored block at the
-    // end, and neither a final block nor a checksum.
-    size_t all = in.len * 8;
-    bool flushed = !memcmp(in.data + in.len - 4, "\0\0\377\377", 4);
+    const size_t all = in.len * 8;
+    const bool flushed = ends_flushed(in);
     Bits b = {in.data, 16, flushed ? all : all - 32};
     size_t released = 0;
     Decoder dec;
@@ -1726,7 +1755,7 @@ static bool decode(Bytes in, Output *o)
             bool use_fast = false;
 #ifndef EMIPDF_SCALAR
             if (b.end - b.bit >= (12u << 10)) {
-                prepare(&dec, true, o->buf->len >= HISTORY);
+                prepare(&dec, true, o->buf->len - o->from >= HISTORY);
                 use_fast = true;
             }
 #endif
@@ -1747,23 +1776,27 @@ static bool decode(Bytes in, Output *o)
 
 // Parallel DEFLATE with symbolic history, as published by Kerbiriou
 // and Chikhi (pugz, 2019) and Knespel and Brunst (rapidgzip, 2023).
-// Guess candidate *dynamic* block boundaries near equal
-// splits of the input. They are hints only. Every decoder must consume
-// exactly the distance to the next split and only the last may see BFINAL.
-// A stream without suitable boundaries uses the serial reader.
+// The stream is cut at equal distances. Behind each cut a reader looks for the first block
+// whose header can hardly be an accident, and reads on from there, with symbols for the
+// history that it does not know. It ends where it arrives at the start of another reader. It
+// passes over a start that was none, and over a cut behind which none was found. So the parts
+// that follow each other from the first one on are right whatever was guessed, and the others
+// are left out: a wrong guess costs time, nothing else.
 enum { MAX_PARTS = FLATE_FRAGMENTS };
+#define NOWHERE SIZE_MAX
 typedef struct Part Part;
 struct Part {
-    size_t bit, len, cap, cut, compact, checksum_at;
+    size_t from, to;  // the bits that were read
+    size_t len, cap, cut, compact;
     uint16_t refs[16];
     unsigned nrefs;
     uint16_t expand[256];
     uint32_t reserved;
     uint16_t *raw;
     Byte *dest;
-    Byte *translate;
     uint32_t adler, clean_adler;
     bool clean, has_clean_adler;
+    bool right, final;  // read without an error, and up to the last block
     // While the second half of a part is read, it lodges at the end of the
     // memory of the first: cap then ends in front of it, and whole is the old one.
     Part *lodger, *host;
@@ -1777,89 +1810,209 @@ typedef struct {
 } Spares;
 typedef struct {
     Bytes src;
-    size_t limit;
-    Part *parts;
-    int count;
+    size_t step, end;  // in bits: from cut to cut, and behind the last block
+    bool flushed;      // there is no last block and no checksum
+    bool dense;        // the parts will need much of what they reserve
+    int cuts;
+    _Atomic size_t *start;  // where the reader behind a cut began, NOWHERE, or 0: not known yet
+    _Atomic bool over;      // nobody needs the rest
+    size_t room, most;      // symbols that a part reserves at first, and at most
     Spares *spares;
-    size_t share;  // symbols that a part may reserve before it needs them
 } Split;
 enum { RESERVED = 1 << 29 };  // by all parts together, which is 1 GB
 
-// What three code lengths of three bits take of the code space, in 128ths.
-static Byte kraft3[512];
-static pthread_once_t kraft3_once = PTHREAD_ONCE_INIT;
+static size_t cut_at(const Split *s, int k) { return 16 + (size_t)k * s->step; }
 
-static void init_kraft3(void)
+// What four code lengths of three bits take of the code space, in 128ths.
+static Byte space4[4096];
+static pthread_once_t space4_once = PTHREAD_ONCE_INIT;
+
+static void init_space4(void)
 {
-    static const Byte kraft[8] = {0, 64, 32, 16, 8, 4, 2, 1};
-    for (unsigned i = 0; i < 512; ++i) kraft3[i] = (Byte)(kraft[i & 7] + kraft[i >> 3 & 7] + kraft[i >> 6]);
+    static const Byte space[8] = {0, 64, 32, 16, 8, 4, 2, 1};
+    for (unsigned i = 0; i < 4096; ++i) {
+        const unsigned sum = space[i & 7] + space[i >> 3 & 7] + space[i >> 6 & 7] + space[i >> 9];
+        space4[i] = sum < 256 ? (Byte)sum : 255;
+    }
 }
 
-// May a dynamic block begin here? word holds its first 64 bits or fewer (57 at least).
-static inline bool plausible(Bytes src, size_t bit, size_t end, uint64_t word)
+// Do the first n + 4 code lengths in v make a complete code?
+static inline bool complete_lens(uint64_t v, unsigned n)
 {
-    if ((word & 7) != 4 || ((word >> 3) & 31) > 29) return false;
-    const unsigned n = 3 * (4 + ((word >> 13) & 15));
-    Bits t = {src.data, bit + 17, end};
-    const uint64_t w = look(&t) & (((uint64_t)1 << n) - 1);
-    const unsigned sum = kraft3[w & 511] + kraft3[w >> 9 & 511] + kraft3[w >> 18 & 511] + kraft3[w >> 27 & 511] +
-                         kraft3[w >> 36 & 511] + kraft3[w >> 45 & 511] + kraft3[w >> 54 & 511];
-    if (sum != 128) return false;
-    t.bit = bit + 3;
-    return valid_dynamic(&t);
+    v <<= 52 - 3 * n;
+    return space4[v >> 52] + space4[v >> 40 & 4095] + space4[v >> 28 & 4095] + space4[v >> 16 & 4095] +
+               space4[v >> 4 & 4095] == 128;
 }
 
-// The first place between start and stop where a dynamic block may begin, or 0.
-static size_t find_block(Bytes src, size_t start, size_t stop, size_t end)
+// May a dynamic block begin here?
+static bool plausible(Bytes src, size_t bit, size_t end)
 {
-    pthread_once(&kraft3_once, init_kraft3);
+    Bits b = {src.data, bit, end};
+    const uint64_t word = look(&b);
+    if ((word & 6) != 4 || (word >> 3 & 31) > 29 || (word >> 8 & 31) > 29) return false;
+    b.bit = bit + 17;
+    if (!complete_lens(look(&b), word >> 13 & 15)) return false;
+    b.bit = bit + 3;
+    return valid_dynamic(&b);
+}
+
+// Reads a block with the fixed codes, *left of them at most. Returns 1 if it ends, 0 if there was
+// no error for a long time, or else -1.
+static int try_fixed(Bits *b, size_t *left)
+{
+    pthread_once(&fixed_dec_once, init_fixed_dec);
+    for (int i = 0; i < 1 << 16; ++i) {
+        if (!*left) return -1;
+        --*left;
+        const uint64_t w = look(b);
+        const uint32_t e = fixed_dec.lit[w & LIT_MASK], used = e & 31;
+        b->bit += used;
+        if (b->bit > b->end || (e & E_BAD)) return -1;
+        if (e & E_END) return 1;
+        if (e & E_LIT) continue;
+        const uint32_t d = fixed_dec.dist[w >> used & DIST_MASK];
+        if (d & D_SPEC) return -1;
+        b->bit += d & 31;
+    }
+    return 0;
+}
+
+// The bytes of a stored block whose length stands here, or -1.
+static int stored_size(Bytes src, size_t byte, size_t end)
+{
+    if (byte + 4 > end >> 3) return -1;
+    const Byte *p = src.data + byte;
+    const unsigned n = p[0] | (unsigned)p[1] << 8;
+    return (n ^ (p[2] | (unsigned)p[3] << 8)) == 65535 && byte + 4 + n <= end >> 3 ? (int)n : -1;
+}
+
+// Do blocks follow each other from here on? The length of a stored block and its complement can be an
+// accident, more so among bytes near 0 and 255, and any three bits may announce the fixed
+// codes. So it takes several of them, or a dynamic one, or the end of the stream.
+static bool plausible_row(Bytes src, size_t bit, size_t end, size_t *left)
+{
+    enum { ENOUGH = 32, TRAILER = 8 * 64 };  // that many bits of the last kind may stand behind the end
+    for (int proof = 0; proof < ENOUGH && bit != end;) {
+        Bits b = {src.data, bit, end};
+        const uint64_t word = look(&b);
+        const unsigned kind = word >> 1 & 3;
+        if (kind == 2) return plausible(src, bit, end);
+        if (kind == 0) {
+            const size_t byte = (bit + 10) >> 3;
+            const int n = stored_size(src, byte, end);
+            if (n < 0) return false;
+            bit = 8 * (byte + 4 + (size_t)n);
+            proof += 4;
+        } else {
+            b.bit += 3;
+            const int k = kind == 1 ? try_fixed(&b, left) : -1;
+            if (k <= 0) return !k;
+            bit = b.bit;
+            proof += 3;
+        }
+        if (word & 1) return end - bit < TRAILER;
+    }
+    return true;
+}
+
+// The first place between start and stop where a dynamic block may begin that is not the last one, or 0.
+static size_t find_dynamic(Bytes src, size_t start, size_t stop, size_t end)
+{
     size_t bit = start;
     const size_t fast_end = src.len > 16 ? (src.len - 16) * 8 : 0;
     // Places are tried 48 at a time.
     for (size_t byte = start >> 3; byte * 8 < stop && byte * 8 < fast_end; byte += 6) {
         const uint64_t w = load64_le(src.data + byte);
-        for (uint64_t c = ~w & ~(w >> 1) & (w >> 2) & (((uint64_t)1 << 48) - 1); c; c &= c - 1) {
+        // The kind, and at most 29 for each of the two numbers of codes.
+        uint64_t c = ~w & ~(w >> 1) & w >> 2 & ~(w >> 4 & w >> 5 & w >> 6 & w >> 7) &
+                     ~(w >> 9 & w >> 10 & w >> 11 & w >> 12) & (((uint64_t)1 << 48) - 1);
+        for (; c; c &= c - 1) {
             const unsigned k = (unsigned)__builtin_ctzll(c);
             bit = byte * 8 + k;
-            // Where the word holds the first 16 bits of the header, that is enough.
-            if (((w >> k >> 3) & 31) > 29 || bit < start) continue;
+            const size_t lens = bit + 17;
+            const uint64_t v = load64_le(src.data + (lens >> 3)) >> (lens & 7);
+            if (bit < start || !complete_lens(v, w >> k >> 13 & 15)) continue;
             if (bit >= stop) return 0;
-            if (plausible(src, bit, end, w >> k)) return bit;
+            Bits b = {src.data, bit + 3, end};
+            if (valid_dynamic(&b)) return bit;
         }
         bit = byte * 8 + 48;
     }
-    for (; bit < stop; ++bit) {
-        Bits b = {src.data, bit, end};
-        if (plausible(src, bit, end, look(&b))) return bit;
+    for (; bit < stop; ++bit)
+        if (!(src.data[bit >> 3] >> (bit & 7) & 1) && plausible(src, bit, end)) return bit;
+    return 0;
+}
+
+// The same for a stored block. Between its header, which is three zero bits, and its length
+// more of them fill the byte. How many is not known here: the last three will do.
+static size_t find_stored(Bytes src, size_t start, size_t stop, size_t end, size_t *left)
+{
+    typedef Byte U8 __attribute__((vector_size(16)));
+    typedef uint64_t U64 __attribute__((vector_size(16)));
+    size_t byte = (start + 10) >> 3;
+    while (8 * byte < stop + 3 && byte + 4 <= end >> 3) {
+        if (byte + 19 <= src.len) {
+            U8 a, b, c, d;
+            memcpy(&a, src.data + byte, 16);
+            memcpy(&b, src.data + byte + 1, 16);
+            memcpy(&c, src.data + byte + 2, 16);
+            memcpy(&d, src.data + byte + 3, 16);
+            const U64 same = (U64)(((a ^ c) == 255) & ((b ^ d) == 255));
+            if (!(same[0] | same[1])) {
+                byte += 16;
+                continue;
+            }
+        }
+        for (int i = 0; i < 16 && 8 * byte < stop + 3; ++i, ++byte)
+            if (src.data[byte - 1] < 32 && stored_size(src, byte, end) >= 0 &&
+                plausible_row(src, 8 * byte - 3, end, left))
+                return 8 * byte - 3;
     }
     return 0;
 }
 
-static bool locate(void *context, int index, int slot)
+// The first place where a block may begin, or 0. Looks up from time to time whether another
+// thread has found an answer.
+static size_t find_block(Bytes src, size_t start, size_t stop, size_t end, const _Atomic size_t *answer)
 {
-    (void)slot;
-    Split *s = context;
-    size_t end = (s->src.len - 4) * 8;
-    size_t start = (end / s->count) * (index + 1);
-    size_t range = end / s->count / 2;
-    if (range > (1u << 20)) range = 1u << 20;
-    size_t stop = start + range;
-    if (stop > end) stop = end;
-    return (s->parts[index + 1].bit = find_block(s->src, start, stop, end)) != 0;
+    enum { STRETCH = 1 << 15 };
+    size_t left = 1 << 20;  // codes that may be read to prove stored blocks: many can lead to the same ones
+    pthread_once(&space4_once, init_space4);
+    for (size_t to; start < stop && !(answer && atomic_load_explicit(answer, memory_order_relaxed)); start = to) {
+        to = stop - start < STRETCH ? stop : start + STRETCH;
+        const size_t stored = find_stored(src, start, to, end, &left);
+        const size_t dynamic = find_dynamic(src, start, stored ? stored : to, end);
+        if (stored || dynamic) return dynamic ? dynamic : stored;
+    }
+    return 0;
+}
+
+// Where the reader behind a cut begins. If the one before it gets there first, that one says
+// where, see arrived().
+static size_t start_behind(Split *s, int k)
+{
+    _Atomic size_t *start = s->start + k;
+    size_t at = atomic_load(start), unknown = 0;
+    if (at) return at;
+    at = find_block(s->src, cut_at(s, k), k + 1 < s->cuts ? cut_at(s, k + 1) : s->end, s->end, start);
+    if (!at) at = NOWHERE;
+    return atomic_compare_exchange_strong(start, &unknown, at) ? at : unknown;
+}
+
+// A name for a place between two blocks. That before a stored block has several, see find_stored().
+static size_t place_of(const Split *s, size_t bit)
+{
+    const Bits b = {s->src.data, bit, s->end};
+    return look(&b) & 7 ? bit : ((bit + 10) & ~(size_t)7) - 3;
 }
 
 enum { SLACK = HISTORY + HISTORY / 2 + 16 };
 static bool move_out(Part *q);
-static bool make_room(Part *p, size_t need, size_t limit)
+static bool make_room(Part *p, size_t need, size_t most)
 {
-    if (need > limit) return false;
-    if (p->lodger || p->host) {
-        if (!move_out(p->host ? p : p->lodger)) return false;
-        if (need <= p->cap) return true;
-    }
     size_t n = p->cap ? p->cap + (p->cap >> 1) : need;
     if (n < need) n = need;
-    if (n > limit) n = limit;
+    if (n > most) n = most;
     uint16_t *data = mem_resize(p->raw, n + SLACK, sizeof *data);
     if (!data) return false;
     p->raw = data;
@@ -1948,7 +2101,7 @@ static bool narrow_window(Part *p, size_t n, unsigned used)
     return true;
 }
 
-static inline Byte *narrow_bytes(Part *p) { return (Byte *)(p->raw + HISTORY + p->cut) + HISTORY; }
+static inline Byte *narrow_bytes(const Part *p) { return (Byte *)(p->raw + HISTORY + p->cut) + HISTORY; }
 
 // Once most dictionary references have died out, the rest may fit
 // one SIMD lookup. Recode the last live window and all future copies.
@@ -1994,13 +2147,29 @@ static inline void repeat_u16(uint16_t *dst, size_t distance, unsigned n)
         }
     }
 }
+static inline __attribute__((always_inline)) void copy_match16(const uint16_t *out0, uint16_t *at, size_t dist,
+                                                               uint32_t len, size_t *last_unk)
+{
+    const size_t n = (size_t)(at - out0);
+    if (n + HISTORY - dist < *last_unk) *last_unk = n + HISTORY + len;
+    if (__builtin_expect(dist < 8, 0)) {
+        repeat_u16(at, dist, len);
+        return;
+    }
+    const uint16_t *src = at - dist;
+    uint16_t *const stop = at + len;
+    do {
+        memcpy(at, src, 16);
+        at += 8;
+        src += 8;
+    } while (at < stop);
+}
 
 // 16-bit symbolic-history block decoder for the unknown-window prefix.
 // Tracks the shifted position last_unk of the latest possible unknown symbol;
 // returns 2 as soon as the trailing 32 KiB window is guaranteed clean (pos >= last_unk),
 // 1 on EOB, 0 when output capacity is reached, -1 on error.
-static int inflate_block16(Bits *bs, const Decoder *dec, uint16_t *out0, size_t low, size_t *pos, size_t cap,
-                           size_t *last_unk_io, bool check_clean, bool growable)
+static int inflate_block16(Bits *bs, const Decoder *dec, uint16_t *out0, size_t *pos, size_t cap, size_t *last_unk_io)
 {
     const uint32_t *const lit = dec->lit, *const dtab = dec->dist;
     const size_t end_byte = bs->end >> 3;
@@ -2025,7 +2194,6 @@ static int inflate_block16(Bits *bs, const Decoder *dec, uint16_t *out0, size_t 
         nb -= skip;
     }
     uint16_t *out = out0 + *pos;
-    uint16_t *const out_end = out0 + cap;
     uint16_t *const lim = out0 + (cap > OUT_MARGIN ? cap - OUT_MARGIN : 0);
     size_t last_unk = *last_unk_io;
     int r = -1;
@@ -2050,9 +2218,9 @@ static int inflate_block16(Bits *bs, const Decoder *dec, uint16_t *out0, size_t 
             l.lim = (Byte *)(lim - out > 6144 ? out + 6144 : lim);
             r = dec->width == BINARY ? run_lane16(&l) : run_text16(&l);
             out = (uint16_t *)(void *)l.out;
-            if (check_clean) last_unk = still_unknown(out0, from, (size_t)(out - out0), last_unk);
+            last_unk = still_unknown(out0, from, (size_t)(out - out0), last_unk);
             if (r) break;
-            if (check_clean && (size_t)(out - out0) >= last_unk) {
+            if ((size_t)(out - out0) >= last_unk) {
                 r = 2;
                 break;
             }
@@ -2065,7 +2233,7 @@ static int inflate_block16(Bits *bs, const Decoder *dec, uint16_t *out0, size_t 
     } else
 #endif
         while (in < in_fast && out < lim) {
-            if (check_clean && (size_t)(out - out0) >= last_unk) {
+            if ((size_t)(out - out0) >= last_unk) {
                 r = 2;
                 goto done;
             }
@@ -2077,28 +2245,13 @@ static int inflate_block16(Bits *bs, const Decoder *dec, uint16_t *out0, size_t 
                 uint32_t used = (Byte)v;
                 uint32_t len = (Byte)(v >> 8);
                 size_t dist = (uint16_t)(v >> 16) + ((b >> (Byte)(v >> 32)) & (v >> 48));
-                size_t p_at = (size_t)(out - out0);
-                if (__builtin_expect(dist <= p_at + low, 1)) {
-                    b >>= used;
-                    nb -= used;
-                    if (p_at + HISTORY - dist < last_unk) last_unk = p_at + HISTORY + len;
-                    const uint16_t *src = out - dist;
-                    if (__builtin_expect(dist >= 8, 1)) {
-                        memcpy(out, src, 16);
-                        if (__builtin_expect(len > 8, 0)) {
-                            uint16_t *q = out + 8, *stop = out + len;
-                            const uint16_t *sp = src + 8;
-                            do {
-                                memcpy(q, sp, 16);
-                                q += 8;
-                                sp += 8;
-                            } while (q < stop);
-                        }
-                    } else repeat_u16(out, dist, len);
-                    out += len;
-                    continue;
-                }
-            } else if (__builtin_expect(v != F_SLOW, 1)) {
+                b >>= used;
+                nb -= used;
+                copy_match16(out0, out, dist, len, &last_unk);
+                out += len;
+                continue;
+            }
+            if (__builtin_expect(v != F_SLOW, 1)) {
                 uint32_t len = (Byte)(v >> 8);
                 if (!len) {
                     uint32_t used = (Byte)v;
@@ -2114,32 +2267,15 @@ static int inflate_block16(Bits *bs, const Decoder *dec, uint16_t *out0, size_t 
                 uint32_t d = dtab[c & DIST_MASK];
                 if (__builtin_expect(!(d & D_SPEC), 1)) {
                     size_t dist = ((d >> 16) & 0x7FFF) + (size_t)((c & ((1ull << (d & 31)) - 1)) >> ((d >> 8) & 15));
-                    uint32_t nl = (uint32_t)((v >> 16) & 3);
-                    uint16_t *at = out + nl;
-                    size_t p_at = (size_t)(at - out0);
-                    if (__builtin_expect(dist <= p_at + low, 1)) {
-                        uint32_t used = d & 31;
-                        b = c >> used;
-                        nb -= (Byte)v + used;
-                        out[0] = (uint16_t)((v >> 32) & 255);
-                        out[1] = (uint16_t)((v >> 40) & 255);
-                        if (p_at + HISTORY - dist < last_unk) last_unk = p_at + HISTORY + len;
-                        const uint16_t *src = at - dist;
-                        if (__builtin_expect(dist >= 8, 1)) {
-                            memcpy(at, src, 16);
-                            if (__builtin_expect(len > 8, 0)) {
-                                uint16_t *q = at + 8, *stop = at + len;
-                                const uint16_t *sp = src + 8;
-                                do {
-                                    memcpy(q, sp, 16);
-                                    q += 8;
-                                    sp += 8;
-                                } while (q < stop);
-                            }
-                        } else repeat_u16(at, dist, len);
-                        out = at + len;
-                        continue;
-                    }
+                    uint32_t used = d & 31;
+                    b = c >> used;
+                    nb -= (Byte)v + used;
+                    out[0] = (uint16_t)((v >> 32) & 255);
+                    out[1] = (uint16_t)((v >> 40) & 255);
+                    out += (v >> 16) & 3;
+                    copy_match16(out0, out, dist, len, &last_unk);
+                    out += len;
+                    continue;
                 }
             }
             uint32_t e = lit[b & LIT_MASK];
@@ -2178,27 +2314,17 @@ static int inflate_block16(Bits *bs, const Decoder *dec, uint16_t *out0, size_t 
             size_t dist = ((d >> 16) & 0x7FFF) + (size_t)((b & ((1ull << (d & 31)) - 1)) >> ((d >> 8) & 15));
             b >>= (d & 31);
             nb -= (d & 31);
-            size_t p_out = (size_t)(out - out0);
-            if (dist > p_out + low) {
-                r = -1;
-                goto done;
-            }
-            if (p_out + HISTORY - dist < last_unk) last_unk = p_out + HISTORY + len;
-            repeat_u16(out, dist, len);
+            copy_match16(out0, out, dist, len, &last_unk);
             out += len;
         }
-    if (growable && out >= lim) {
-        r = 0;
-        goto done;
-    }
 #endif
 
     for (;;) {
-        if (check_clean && (size_t)(out - out0) >= last_unk) {
+        if ((size_t)(out - out0) >= last_unk) {
             r = 2;
             goto done;
         }
-        if (growable && out >= lim) {
+        if (out >= lim) {
             r = 0;
             goto done;
         }
@@ -2219,10 +2345,6 @@ static int inflate_block16(Bits *bs, const Decoder *dec, uint16_t *out0, size_t 
         uint32_t e = lit[b & LIT_MASK];
         if (e & E_SUB) e = lit[LIT_SIZE + ((e >> 16) & 0xFFF) + ((b >> LIT_BITS) & ((1u << ((e >> 8) & 15)) - 1))];
         if (e & E_LIT) {
-            if (out >= out_end) {
-                r = -1;
-                goto done;
-            }
             b >>= (e & 31);
             nb -= (e & 31);
             if (over * 8 > nb) {
@@ -2260,13 +2382,11 @@ static int inflate_block16(Bits *bs, const Decoder *dec, uint16_t *out0, size_t 
         size_t dist = ((d >> 16) & 0x7FFF) + (size_t)((b & ((1ull << (d & 31)) - 1)) >> ((d >> 8) & 15));
         b >>= (d & 31);
         nb -= (d & 31);
-        size_t p_out = (size_t)(out - out0);
-        if (over * 8 > nb || dist > p_out + low || len > (size_t)(out_end - out)) {
+        if (over * 8 > nb) {
             r = -1;
             goto done;
         }
-        if (p_out + HISTORY - dist < last_unk) last_unk = p_out + HISTORY + len;
-        repeat_u16(out, dist, len);
+        copy_match16(out0, out, dist, len, &last_unk);
         out += len;
     }
 
@@ -2280,33 +2400,6 @@ done:
         if (bs->bit > bs->end) return -1;
     }
     return r;
-}
-
-static bool part_block8(Bits *b, Part *p, const Decoder *dec, size_t *count, size_t limit, bool inherited, bool full)
-{
-    size_t n = *count, cut = p->cut;
-    for (;;) {
-        size_t cap = 2 * p->cap - cut;
-        if (cap > limit) cap = limit;
-        size_t pos = n - cut;
-        size_t local_cap = cap - cut;
-        bool growable = cap < limit;
-        int r = inherited ? inflate_block8_hist(b, dec, narrow_bytes(p), &pos, local_cap, full, growable)
-                          : inflate_block8_nohist(b, dec, narrow_bytes(p), &pos, local_cap, full, growable);
-        n = cut + pos;
-        if (r == 1) {
-            *count = n;
-            return true;
-        }
-        if (r < 0) return false;
-        if (shares(p)) {  // there may be room enough without the other half
-            if (!move_out(p->host ? p : p->lodger)) return false;
-            continue;
-        }
-        size_t need = (n + OUT_MARGIN + cut + 1) / 2;
-        if (need <= p->cap) need = p->cap + 1;
-        if (!make_room(p, need, limit)) return false;
-    }
 }
 
 // A spare block begins with its capacity.
@@ -2332,293 +2425,229 @@ static bool reuse(Spares *s, Part *p)
     return false;
 }
 
-// Reads the blocks of a part. It can pause before a block of clean bytes for
-// the wide table, which then may be read elsewhere up to its end.
+// Reads the blocks of a part. It stops where it arrives at the beginning of another
+// one, or when the part has all the room that it may have. It can pause before a block
+// of clean bytes for the wide table, which then may be read elsewhere up to its end.
 typedef enum { BETWEEN, INSIDE, AFTER } Place;
-typedef enum { PART_FAILS = -1, PART_ENDS, PART_PAUSES, PART_MEETS } Progress;
+typedef enum { FAILS = -1, DONE, PAUSES, MEETS, FULL } Progress;
 typedef struct {
+    const Split *s;
     Part *p;
     Bits b;
-    size_t limit, n, next, last_unk;
-    size_t trailer;  // the last place for the checksum, in bytes
-    size_t meet;     // where another reader began, or 0
-    bool first, last, narrow, final;
-    bool symbols;  // paused in the part of 16-bit symbols
+    size_t n, next, last_unk;
+    size_t meet;  // where the second half of the part began, or 0
+    int ahead;    // the next cut that it may come to
+    bool first, narrow, final;
+    bool fixed;    // the block has the fixed codes
+    bool symbols;  // and is read as symbols of 16 bits
     Place place;
     Decoder dec;
 } Reader;
 
-// The extra alphabet above 255 represents bytes inherited from the
-// unknown 32 KiB dictionary. Matches copy references just like literals,
-// even when they overlap or the dependency spans many later blocks.
-static bool open_part(Reader *r, const Split *s, Part *p, size_t end, bool first, bool last, bool narrow,
-                      Spares *spares)
+static const Decoder *codes(const Reader *r) { return r->fixed ? &fixed_dec : &r->dec; }
+
+// Symbols above 255 stand for the bytes of the unknown 32 KiB in front of the part.
+// Matches copy them just like literals, even when they overlap or reach over many blocks.
+// If the history is known, or there is none, all bytes are clean from the beginning.
+static bool open_part(Reader *r, Part *p, bool known)
 {
+    const Split *s = r->s;
     r->p = p;
-    r->b = (Bits){s->src.data, p->bit, end};
-    r->limit = s->limit;
-    r->trailer = s->src.len - 4;
-    r->first = first;
-    r->last = last;
-    r->narrow = narrow;
-    r->n = r->meet = 0;
-    r->symbols = false;
-    r->place = BETWEEN;
-    if (r->b.bit >= end) return false;
-    if (!p->raw && !reuse(spares, p)) {
-        // Reserve headroom for compressible text, reducing costly moves
-        // during parallel expansion. Keep speculative space bounded on
-        // large members and for samples, whose window is short.
-        bool dense = narrow && s->src.len <= (256u << 20);
-        // Two halves in one block leave a gap, which costs addresses but no memory.
-        size_t bits = end - r->b.bit, initial = bits / 16 * (narrow ? 4 : 5);
-        if (dense && initial < s->share) initial = bits < s->share ? bits : s->share;
-        if (initial < HISTORY) initial = HISTORY;
-        if (!make_room(p, initial < s->limit ? initial : s->limit, s->limit)) return false;
-        if (dense) mem_dense(p->raw);
-    }
-    p->compact = p->cut = SIZE_MAX;
-    p->clean = false;
-    p->has_clean_adler = false;
+    r->n = 0;
     r->last_unk = HISTORY;
-    if (first) {
-        p->cut = 0;
-        p->clean = true;
-        r->next = SIZE_MAX;
-    } else {
-        for (unsigned i = 0; i < HISTORY; ++i) p->raw[i] = (uint16_t)(i + 256);
-        r->next = narrow ? (512u << 10) : HISTORY;
+    r->first = p->from == cut_at(s, 0);
+    p->compact = SIZE_MAX;
+    p->has_clean_adler = false;
+    p->clean = known || r->first;
+    p->cut = p->clean ? 0 : SIZE_MAX;
+    r->next = p->clean ? SIZE_MAX : r->narrow ? (512u << 10) : HISTORY;
+    if (!p->raw && !reuse(s->spares, p)) {
+        if (!make_room(p, s->room, s->most)) return false;
+        if (s->dense) mem_dense(p->raw);
     }
+    if (!p->clean)
+        for (unsigned i = 0; i < HISTORY; ++i) p->raw[i] = (uint16_t)(i + 256);
     return true;
+}
+
+// The part begins with a block, and may end behind the cut ahead.
+static bool begin_part(Reader *r, const Split *s, Part *p, int ahead, bool narrow)
+{
+    r->s = s;
+    r->b = (Bits){s->src.data, p->from, s->end};
+    r->ahead = ahead;
+    r->narrow = narrow;
+    r->meet = 0;
+    r->final = r->symbols = r->fixed = false;
+    r->place = BETWEEN;
+    return open_part(r, p, false);
+}
+
+// More room for a part, if it may have more.
+static Progress grow(Reader *r, size_t need)
+{
+    Part *p = r->p;
+    // There may be enough without the other half.
+    if (shares(p)) return move_out(p->host ? p : p->lodger) ? DONE : FAILS;
+    if (p->cap >= r->s->most) return FULL;
+    return make_room(p, need > p->cap ? need : p->cap + 1, r->s->most) ? DONE : FAILS;
+}
+
+// The rest of a block, in bytes.
+static Progress byte_block(Reader *r)
+{
+    Part *p = r->p;
+    const size_t cut = p->cut;
+    for (;;) {
+        size_t pos = r->n - cut;
+        const size_t cap = 2 * (p->cap - cut);
+        const int k = r->first ? inflate_block8_nohist(&r->b, codes(r), narrow_bytes(p), &pos, cap, p->clean, true)
+                               : inflate_block8_hist(&r->b, codes(r), narrow_bytes(p), &pos, cap, p->clean, true);
+        r->n = cut + pos;
+        if (k) return k == 1 ? DONE : FAILS;
+        const Progress more = grow(r, (r->n + OUT_MARGIN + cut + 1) / 2);
+        if (more != DONE) return more;
+    }
 }
 
 // The rest of a block, in symbols of 16 bits as long as unknown ones are around.
-static bool symbol_block(Reader *r, bool *pause)
+static Progress symbol_block(Reader *r, bool pause)
 {
     Part *p = r->p;
-    Decoder *dec = &r->dec;
-    const size_t limit = r->limit;
-    const bool stop = *pause;
-    *pause = false;
     for (;;) {
-        size_t cap = p->cap < limit ? p->cap : limit;
-        int k = inflate_block16(&r->b, dec, p->raw + HISTORY, r->first ? 0 : HISTORY, &r->n, cap, &r->last_unk,
-                                !r->first, cap < limit);
-        if (k == 1) return true;
+        const int k = inflate_block16(&r->b, codes(r), p->raw + HISTORY, &r->n, p->cap, &r->last_unk);
         if (k == 2) {
-            if (!clean_window(p, r->n)) return false;
+            if (!clean_window(p, r->n)) return FAILS;
             r->next = SIZE_MAX;
+            r->symbols = false;
 #ifdef WIDE
-            if (stop && dec->width == BINARY) return *pause = true;
+            if (pause && codes(r)->width == BINARY) return PAUSES;
 #endif
-            (void)stop;
-            return part_block8(&r->b, p, dec, &r->n, limit, true, true);
+            (void)pause;
+            return byte_block(r);
         }
-        if (k < 0) return false;
-        if (shares(p)) {
-            if (!move_out(p->host ? p : p->lodger)) return false;
-            continue;
-        }
-        size_t need = r->n + OUT_MARGIN;
-        if (need <= p->cap) need = p->cap + 1;
-        if (!make_room(p, need, limit)) return false;
+        if (k) return k == 1 ? DONE : FAILS;
+        const Progress more = grow(r, r->n + OUT_MARGIN);
+        if (more != DONE) return more;
     }
 }
 
-// A block with codes, whose header has been read. False on error. Sets *pause
-// instead of reading it if it suits a lane and the caller asks for that.
-static bool coded_block(Reader *r, unsigned kind, bool *pause)
+// Look at the history from time to time: are the unknown bytes gone, or so few that bytes can
+// stand for them?
+static void look_back(Reader *r)
+{
+    Part *p = r->p;
+    const size_t n = r->n;
+    if (p->cut == SIZE_MAX) {
+        if (clean_window(p, n)) r->next = SIZE_MAX;
+        else if (!r->narrow) r->next = n + HISTORY;
+        else r->next = n + (narrow_window(p, n, codes(r)->low) ? 1u << 20 : 512u << 10);
+    } else r->next = compact_window(p, n) ? SIZE_MAX : n + (2u << 20);
+}
+
+// A block with codes. It pauses instead of reading it if it suits a lane and the caller asks for that.
+static Progress coded_block(Reader *r, unsigned kind, bool pause)
 {
     Part *p = r->p;
     Decoder *dec = &r->dec;
-    const size_t n = r->n, limit = r->limit;
-    if (!read_tables(&r->b, kind, dec)) return false;
-    if (n >= r->next) {
-        if (p->cut == SIZE_MAX) {
-            if (clean_window(p, n)) r->next = SIZE_MAX;
-            else if (r->narrow) {
-                if (narrow_window(p, n, dec->low)) r->next = n + (1u << 20);
-                else r->next = n + (512u << 10);
-            } else r->next = n + HISTORY;
-        } else if (!p->clean) {
-            if (compact_window(p, n)) r->next = SIZE_MAX;
-            else r->next = n + (2u << 20);
-        } else r->next = SIZE_MAX;
-    }
-    if (p->clean) {
-        prepare(dec, true, !r->first || n >= HISTORY);
-#ifdef WIDE
-        if (*pause && dec->width == BINARY) return true;
-#endif
-        *pause = false;
-        return part_block8(&r->b, p, dec, &r->n, limit, !r->first, true);
-    }
-    if (p->cut != SIZE_MAX) {
-        *pause = false;
-        if (p->compact == SIZE_MAX && (dec->low & p->reserved)) return false;
+    r->fixed = kind == 1 && (p->clean || !r->narrow);
+    if (r->fixed) pthread_once(&fixed_dec_once, init_fixed_dec);
+    else if (!read_tables(&r->b, kind, dec)) return FAILS;
+    if (r->n >= r->next) look_back(r);
+    r->symbols = p->cut == SIZE_MAX;
+    if (!p->clean && !r->symbols) {
+        if (p->compact == SIZE_MAX && (dec->low & p->reserved)) return FAILS;
         prepare(dec, false, true);
-        return part_block8(&r->b, p, dec, &r->n, limit, true, false);
-    }
-    prepare(dec, true, !r->first);
+    } else if (!r->fixed) prepare(dec, true, !r->first || r->n >= HISTORY);
 #ifdef WIDE
-    if (*pause && dec->width == BINARY) return r->symbols = true;
+    if (pause && codes(r)->width == BINARY) return PAUSES;
 #endif
-    return symbol_block(r, pause);
+    return r->symbols ? symbol_block(r, pause) : byte_block(r);
 }
 
-static bool stored_block(Reader *r)
+static Progress stored_block(Reader *r)
 {
     Part *p = r->p;
-    Bits *b = &r->b;
-    const size_t n = r->n, limit = r->limit;
-    b->bit = (b->bit + 7) & ~(size_t)7;
-    unsigned k = pull(b, 16);
-    if ((k ^ pull(b, 16)) != 65535 || b->bit + 8 * k > b->end) return false;
-    const Byte *src = b->data + (b->bit >> 3);
-    if (p->clean) {
-        size_t cap = 2 * p->cap - p->cut;
-        if (cap > limit) cap = limit;
-        if (n + k > cap && (n + k > limit || !make_room(p, (n + k + p->cut + 1) / 2, limit))) return false;
-        if (k) memcpy(narrow_bytes(p) + (n - p->cut), src, k);
-    } else {
-        if (p->cut != SIZE_MAX) return false;
-        if (n + k > p->cap && !make_room(p, n + k, limit)) return false;
-        for (unsigned i = 0; i < k; ++i) p->raw[HISTORY + n + i] = src[i];
+    const size_t at = (r->b.bit + 7) >> 3;
+    const int k = stored_size(r->s->src, at, r->b.end);
+    if (k < 0) return FAILS;
+    const size_t n = r->n + (size_t)k;
+    const Byte *src = r->b.data + at + 4;
+    const bool symbols = p->cut == SIZE_MAX;
+    while (n > (symbols ? p->cap : 2 * p->cap - p->cut)) {
+        const Progress more = grow(r, symbols ? n : (n + p->cut + 1) / 2);
+        if (more != DONE) return more;
     }
-    r->n += k;
-    b->bit += 8 * k;
-    return true;
+    if (symbols)
+        for (int i = 0; i < k; ++i) p->raw[HISTORY + r->n + (size_t)i] = src[i];
+    else {
+        // Bytes that stand for others must not occur.
+        const uint32_t reserved = p->compact == SIZE_MAX ? p->reserved : 0;
+        for (int i = 0; !p->clean && i < k; ++i)
+            if (src[i] > 127 || (src[i] < 32 && (reserved >> src[i] & 1))) return FAILS;
+        memcpy(narrow_bytes(p) + (r->n - p->cut), src, (size_t)k);
+    }
+    r->n = n;
+    r->b.bit = 8 * (at + 4 + (size_t)k);
+    if (symbols && n >= r->last_unk && clean_window(p, n)) r->next = SIZE_MAX;
+    return DONE;
+}
+
+// Between two blocks: is this where another reader began? Those behind a cut which has been
+// reached and who have not begun yet are told to begin here. If one began elsewhere before this
+// place, that was wrong, and it does not count any more.
+static bool arrived(Reader *r)
+{
+    const Split *s = r->s;
+    if (r->first && r->n < HISTORY) return false;  // the next one must have a whole history
+    const size_t at = place_of(s, r->b.bit);
+    for (; r->ahead < s->cuts && at >= cut_at(s, r->ahead); ++r->ahead) {
+        const bool here = r->ahead + 1 == s->cuts || at < cut_at(s, r->ahead + 1);
+        size_t begun = 0;
+        if (atomic_compare_exchange_strong(s->start + r->ahead, &begun, here ? r->b.bit : NOWHERE)) {
+            if (here) return true;
+        } else if (begun != NOWHERE && place_of(s, begun) >= at) return place_of(s, begun) == at;
+    }
+    return false;
 }
 
 static Progress read_part(Reader *r, bool pause)
 {
-    Part *p = r->p;
+    const Split *s = r->s;
     Bits *b = &r->b;
     for (;;) {
+        Progress k = DONE;
         if (r->place == BETWEEN) {
-            if (r->meet && b->bit >= r->meet) return PART_MEETS;
-            if (b->bit >= b->end) {
-                p->len = r->n;
-                return !r->last && b->bit == b->end ? PART_ENDS : PART_FAILS;
-            }
+            if (r->meet && place_of(s, b->bit) >= r->meet) return MEETS;
+            if (arrived(r)) return DONE;
+            if (b->bit >= b->end) return s->flushed && b->bit == b->end ? DONE : FAILS;
+            if (atomic_load_explicit(&s->over, memory_order_relaxed)) return FAILS;
+            const size_t start = b->bit;
             r->final = pull(b, 1);
-            unsigned kind = pull(b, 2);
-            if (kind == 3 || (r->final && !r->last) || b->bit > b->end) return PART_FAILS;
-            if (!kind) {
-                if (!stored_block(r)) return PART_FAILS;
-            } else {
-                bool stop = pause;
-                if (!coded_block(r, kind, &stop)) return PART_FAILS;
-                if (stop) {
-                    r->place = INSIDE;
-                    return PART_PAUSES;
-                }
+            const unsigned kind = pull(b, 2);
+            if (kind == 3 || b->bit > b->end) return FAILS;
+            if (kind) k = coded_block(r, kind, pause);
+            else if ((k = stored_block(r)) == FULL) {
+                b->bit = start;
+                r->final = false;
+                return FULL;
             }
-        } else if (r->place == INSIDE) {
-            bool stop = pause && r->symbols;
-            if (!(r->symbols ? symbol_block(r, &stop) : part_block8(b, p, &r->dec, &r->n, r->limit, !r->first, true)))
-                return PART_FAILS;
-            r->symbols = false;
-            if (stop) return PART_PAUSES;
-        }
-        r->place = BETWEEN;
-        if (b->bit > b->end) return PART_FAILS;
-        if (r->final) {
-            // BFINAL determines the end of the zlib member. PDF Length
-            // sometimes includes white space before endstream. The four
-            // checksum bytes are adjacent to the final block in either
-            // case, just as in the serial decoder.
-            p->checksum_at = (b->bit + 7) / 8;
-            p->len = r->n;
-            return p->checksum_at <= r->trailer ? PART_ENDS : PART_FAILS;
-        }
+        } else if (r->place == INSIDE) k = r->symbols ? symbol_block(r, pause) : byte_block(r);
+        r->place = k == DONE ? BETWEEN : INSIDE;
+        if (k != DONE || b->bit > b->end) return k == DONE ? FAILS : k;
+        if (r->final) return DONE;
     }
 }
 
-static bool unpack_part(Split *s, int index, bool narrow)
-{
-    Reader r;
-    Part *p = s->parts + index;
-    bool last = index + 1 == s->count;
-    return open_part(&r, s, p, last ? (s->src.len - 4) * 8 : p[1].bit, !index, last, narrow, s->spares) &&
-           read_part(&r, false) == PART_ENDS;
-}
-
-#ifdef WIDE
-// From a reader that paused inside a block to a lane and back. Symbols go a
-// few KB at a time, then a look at them tells how many are still unknown.
-static bool enter(Lane *l, const Reader *r)
-{
-    const Part *p = r->p;
-    const size_t byte = r->b.bit >> 3, skip = r->b.bit & 7, end = r->b.end >> 3;
-    if (byte + 16 >= end) return false;
-    *l = (Lane){.b = load64_le(r->b.data + byte) >> skip,
-                .nb = 56 - skip,
-                .in = r->b.data + byte + 7,
-                .wide = r->dec.wide,
-                .lit = r->dec.lit,
-                .dist = r->dec.dist,
-                .in_fast = r->b.data + (end - 16),
-                .lit_lim = 256};
-    size_t cap;
-    if (r->symbols) {
-        cap = p->cap < r->limit ? p->cap : r->limit;
-        cap = cap > OUT_MARGIN ? cap - OUT_MARGIN : 0;
-        if (cap > r->n + 6144) cap = r->n + 6144;
-        l->out = (Byte *)(p->raw + HISTORY + r->n);
-        l->lim = (Byte *)(p->raw + HISTORY + cap);
-    } else {
-        cap = 2 * p->cap - p->cut;
-        if (cap > r->limit) cap = r->limit;
-        cap -= p->cut;
-        Byte *out = narrow_bytes(r->p);
-        l->out = out + (r->n - p->cut);
-        l->lim = out + (cap > OUT_MARGIN ? cap - OUT_MARGIN : 0);
-    }
-    return true;
-}
-
-// Returns whether the lane has to be looked after: it did not get on, or its block ended.
-static bool leave(const Lane *l, Reader *r, bool ended)
+// What a reader leaves. The document leaves memory behind it.
+static void close_part(const Reader *r, Progress k)
 {
     Part *p = r->p;
-    const size_t from = r->n;
-    r->b.bit = (size_t)(l->in - r->b.data) * 8 - l->nb;
-    r->place = ended ? AFTER : INSIDE;
-    if (!r->symbols) {
-        r->n = p->cut + (size_t)(l->out - narrow_bytes(p));
-        return true;
-    }
-    const uint16_t *out = p->raw + HISTORY;
-    r->n = (size_t)((const uint16_t *)(const void *)l->out - out);
-    r->last_unk = still_unknown(out, from, r->n, r->last_unk);
-    if (!ended && r->n >= r->last_unk && clean_window(p, r->n)) {
-        r->next = SIZE_MAX;
-        r->symbols = false;
-    }
-    if (ended) r->symbols = false;
-    return ended || r->n == from;
-}
-
-#endif
-
-// The document leaves memory behind the parts that are decoded.
-static bool decoded(const Split *s, int index)
-{
-    size_t from = s->parts[index].bit / 8;
-    size_t to = index + 1 == s->count ? s->src.len : s->parts[index + 1].bit / 8;
-    if (to > from) mem_past(s->src.data + from, to - from);
-    return true;
-}
-
-static bool unpack(void *context, int index, int slot)
-{
-    (void)slot;
-    Split *s = context;
-    const Part *p = s->parts + index;
-    if (s->spares) atomic_fetch_sub(&s->spares->waiting, 1);
-    if (!unpack_part(s, index, true) && (p->cut == SIZE_MAX || p->clean || !unpack_part(s, index, false))) return false;
-    return decoded(s, index);
+    p->to = r->b.bit;
+    p->len = r->n;
+    p->right = k == DONE || k == FULL;
+    p->final = k == DONE && r->final;
+    if (p->right) mem_past(r->b.data + p->from / 8, p->to / 8 - p->from / 8);
 }
 
 // Eight 16-way shuffles resolve the high half of the alphabet on AVX2.
@@ -2693,13 +2722,261 @@ static void resolve_wide(Byte *out, const uint16_t *in, size_t count, const Byte
     for (; j < count; ++j) out[j] = table[in[j]];
 }
 
+static void init_table(Byte *table)
+{
+    for (unsigned i = 0; i < 256; ++i) table[i] = (Byte)i;
+}
+
+#ifdef WIDE
+// From a reader that paused inside a block to a lane and back. Symbols go a
+// few KB at a time, then a look at them tells how many are still unknown.
+static bool enter(Lane *l, const Reader *r)
+{
+    const Part *p = r->p;
+    const size_t byte = r->b.bit >> 3, skip = r->b.bit & 7, end = r->b.end >> 3;
+    if (byte + 16 >= end) return false;
+    *l = (Lane){.b = load64_le(r->b.data + byte) >> skip,
+                .nb = 56 - skip,
+                .in = r->b.data + byte + 7,
+                .wide = r->dec.wide,
+                .lit = r->dec.lit,
+                .dist = r->dec.dist,
+                .in_fast = r->b.data + (end - 16),
+                .lit_lim = 256};
+    if (r->symbols) {
+        size_t cap = p->cap > OUT_MARGIN ? p->cap - OUT_MARGIN : 0;
+        if (cap > r->n + 6144) cap = r->n + 6144;
+        l->out = (Byte *)(p->raw + HISTORY + r->n);
+        l->lim = (Byte *)(p->raw + HISTORY + cap);
+    } else {
+        const size_t cap = 2 * (p->cap - p->cut);
+        Byte *out = narrow_bytes(p);
+        l->out = out + (r->n - p->cut);
+        l->lim = out + (cap > OUT_MARGIN ? cap - OUT_MARGIN : 0);
+    }
+    return true;
+}
+
+// Returns whether the lane has to be looked after: it did not get on, or its block ended.
+static bool leave(const Lane *l, Reader *r, bool ended)
+{
+    Part *p = r->p;
+    const size_t from = r->n;
+    r->b.bit = (size_t)(l->in - r->b.data) * 8 - l->nb;
+    r->place = ended ? AFTER : INSIDE;
+    if (!r->symbols) {
+        r->n = p->cut + (size_t)(l->out - narrow_bytes(p));
+        return true;
+    }
+    const uint16_t *out = p->raw + HISTORY;
+    r->n = (size_t)((const uint16_t *)(const void *)l->out - out);
+    r->last_unk = still_unknown(out, from, r->n, r->last_unk);
+    if (!ended && r->n >= r->last_unk && clean_window(p, r->n)) {
+        r->next = SIZE_MAX;
+        r->symbols = false;
+    }
+    if (ended) r->symbols = false;
+    return ended || r->n == from;
+}
+
+// Append what b has read to a. The history b did not know are a's last bytes.
+// A lodger's bytes move towards them, never beyond the place they are read from.
+static bool join(Reader *a, Reader *b)
+{
+    Part *p = a->p, *q = b->p;
+    const size_t total = a->n + b->n, wide = q->cut == SIZE_MAX ? b->n : q->cut;
+    const size_t need = (total + p->cut + 1) / 2;
+    if (need > a->s->most || (q->host && need > p->whole && !move_out(q))) return false;
+    if (q->host) p->cap = p->whole;
+    if (need > p->cap && !make_room(p, need, a->s->most)) return false;
+    Byte table[256 + HISTORY], *out = narrow_bytes(p) + (a->n - p->cut);
+    init_table(table);
+    memcpy(table + 256, out - HISTORY, HISTORY);
+    uint32_t adler = checksum(1, narrow_bytes(p), a->n - p->cut);
+    for (size_t i = 0; i < wide; i += 65536) {
+        const size_t count = wide - i < 65536 ? wide - i : 65536;
+        resolve_wide(out + i, q->raw + HISTORY + i, count, table);
+        adler = checksum(adler, out + i, count);
+    }
+    if (wide < b->n)
+        adler = sum_bytes(adler, (const Byte *)(q->raw + HISTORY + wide) + HISTORY, b->n - wide, out + wide, NULL);
+    p->clean_adler = adler;
+    p->has_clean_adler = true;
+    a->n = total;
+    a->b.bit = b->b.bit;
+    a->final = b->final;
+    return true;
+}
+
+// Puts the second half behind the first in the same memory and divides what is
+// free between them by the length of their input, with some more for the
+// 16-bit symbols of the second. If that was wrong, grow() moves it out.
+static void lodge(const Reader *a, Part *q, size_t stop)
+{
+    enum { MORE = 1 << 17 };
+    Part *p = a->p;
+    // Places in symbols of 16 bits.
+    size_t at = p->cut == SIZE_MAX ? HISTORY + HISTORY / 2 + a->n + MORE
+                                   : p->cut + HISTORY + HISTORY / 2 + (a->n - p->cut) / 2 + 1;
+    if (at + 3 * SLACK + MORE > p->cap) return;
+    const double share = (double)(q->from - a->b.bit) / (double)(stop - a->b.bit);
+    at = (at + SLACK + (size_t)(share * (double)(p->cap - at - 2 * SLACK - MORE))) & ~(size_t)31;
+    q->raw = p->raw + at;
+    q->cap = p->cap - at;
+    q->host = p;
+    p->lodger = q;
+    p->whole = p->cap;
+    p->cap = at - SLACK;
+}
+
+static void drop_half(Part *q)
+{
+    if (q->host) leave_host(q);
+    mem_free(q->raw);
+    q->raw = NULL;
+}
+
+// The rest of a part in two halves at the same time, by one thread. The second
+// one begins where a block seems to begin. That is certain when the first
+// arrives there between two blocks. Otherwise the first reads on alone.
+static Progress read_halves(Reader *a)
+{
+    const Split *s = a->s;
+    const size_t stop = a->ahead < s->cuts ? cut_at(s, a->ahead) : s->end, bit = a->b.bit;
+    Progress k = PAUSES, m = FAILS;
+    Part q = {0};
+    Reader b;
+    if (stop > bit && stop - bit >= (size_t)4 << 20) {
+        const size_t middle = bit + (stop - bit) / 2;
+        q.from = find_block(s->src, middle, middle + ((size_t)1 << 20), s->end, NULL);
+        if (q.from) lodge(a, &q, stop);
+        if (q.from && begin_part(&b, s, &q, a->ahead, false)) {
+            a->meet = place_of(s, q.from);
+            m = read_part(&b, true);
+        }
+    }
+    while (k == PAUSES && m == PAUSES) {
+        Lane la, lb, *stopped;
+        if (!enter(&la, a)) k = read_part(a, true);
+        else if (!enter(&lb, &b)) m = read_part(&b, true);
+        else {
+            int r;
+            if (a->symbols) r = b.symbols ? run_lanes_16(&la, &lb, &stopped) : run_lanes_8_16(&lb, &la, &stopped);
+            else r = b.symbols ? run_lanes_8_16(&la, &lb, &stopped) : run_lanes(&la, &lb, &stopped);
+            const bool first = stopped == &la;
+            const bool see_a = leave(&la, a, r == 1 && first), see_b = leave(&lb, &b, r == 1 && !first);
+            if (first && r < 0) k = FAILS;
+            else if (r < 0) m = FAILS;
+            else if (first && see_a) k = read_part(a, true);
+            else if (!first && see_b) m = read_part(&b, true);
+        }
+    }
+    if (k == PAUSES && m == DONE) k = read_part(a, false);
+    if (k == MEETS && place_of(s, a->b.bit) == a->meet && a->p->clean) {
+        // The history of the second is known now.
+        if (m == PAUSES) m = read_part(&b, false);
+        if (m == DONE && join(a, &b)) k = DONE;
+    }
+    drop_half(&q);
+    a->meet = 0;
+    return k == PAUSES || k == MEETS ? read_part(a, false) : k;
+}
+#endif
+
+// What the owner of the threads keeps about a part.
+typedef struct Piece Piece;
+typedef struct {
+    Byte reader[sizeof(Reader)];
+    bool known;
+    Byte history[HISTORY];
+} Rest;
+struct Piece {
+    Part part;
+    Split *split;
+    int cut;     // it is read behind this one
+    Rest *rest;  // or goes on behind another part, which had become too long
+    Ticket read, resolve;
+    bool sent, taken, resolved;
+    Piece *next;
+    Byte table[256 + HISTORY];  // what the symbols stand for: themselves, and the history
+};
+
+// Text is read with a small alphabet at first, see narrow_window().
+static bool read_text(void *context, int index, int slot)
+{
+    (void)slot;
+    Piece *q = (Piece *)context + index;
+    Part *p = &q->part;
+    if (q->split->spares) atomic_fetch_sub(&q->split->spares->waiting, 1);
+    p->from = start_behind(q->split, q->cut);
+    if (p->from == NOWHERE) return true;
+    Reader r;
+    Progress k = FAILS;
+    for (int narrow = 1; narrow >= 0 && begin_part(&r, q->split, p, q->cut + 1, narrow); --narrow) {
+        k = read_part(&r, false);
+        if (k == DONE || p->cut == SIZE_MAX || p->clean) break;
+    }
+    close_part(&r, k == DONE ? DONE : FAILS);
+    return true;
+}
+
+// A part that has become too long is closed. The reader is put aside until another one goes on.
+static bool put_aside(Piece *q, const Reader *r)
+{
+    Rest *rest = q->rest = mem_new(1, sizeof *rest);
+    if (!rest) return false;
+    memcpy(rest->reader, r, sizeof *r);
+    rest->known = r->p->clean;
+    if (rest->known) memcpy(rest->history, narrow_bytes(r->p) + (r->n - r->p->cut) - HISTORY, HISTORY);
+    return true;
+}
+
+static bool go_on(Piece *q, Reader *r)
+{
+    Rest *rest = q->rest;
+    Part *p = &q->part;
+    memcpy(r, rest->reader, sizeof *r);
+    p->from = r->b.bit;
+    const bool ok = open_part(r, p, rest->known);
+    if (ok && rest->known) memcpy(narrow_bytes(p) - HISTORY, rest->history, HISTORY);
+    mem_free(rest);
+    q->rest = NULL;
+    return ok;
+}
+
+static bool read_binary(void *context, int index, int slot)
+{
+    (void)slot;
+    Piece *q = (Piece *)context + index;
+    Part *p = &q->part;
+    Reader r;
+    if (!q->rest) {
+        atomic_fetch_sub(&q->split->spares->waiting, 1);
+        p->from = start_behind(q->split, q->cut);
+        if (p->from == NOWHERE || !begin_part(&r, q->split, p, q->cut + 1, false)) return true;
+    } else if (!go_on(q, &r)) return true;
+    Progress k = read_part(&r, true);
+#ifdef WIDE
+    if (k == PAUSES) k = read_halves(&r);
+#endif
+    if (k == FULL && !put_aside(q, &r)) k = FAILS;
+    close_part(&r, k);
+    if (p->right && p->clean && !p->has_clean_adler && p->len > p->cut) {
+        // Checksum the clean tail while it is still hot in L2/L3.
+        p->clean_adler = checksum(1, narrow_bytes(p), p->len - p->cut);
+        p->has_clean_adler = true;
+    }
+    return true;
+}
+
 static bool resolve_part(void *context, int index, int slot)
 {
     (void)slot;
-    Split *s = context;
-    Part *p = s->parts + index;
+    Piece *q = (Piece *)context + index;
+    Part *p = &q->part;
+    if (!q->taken) return true;
     const uint16_t *in = p->raw + HISTORY;
-    const Byte *table = p->translate;
+    const Byte *table = q->table;
     uint32_t adler = 1;
     size_t wide = p->cut == SIZE_MAX ? p->len : p->cut;
     // Whoever only looks at the bytes gets a clean part where it was decoded:
@@ -2765,33 +3042,72 @@ static bool resolve_part(void *context, int index, int slot)
     return true;
 }
 
+// How far a stream has been put together: where the last part ended, and what it ended with.
 typedef struct {
-    Split *source;
-    Ticket search, read, resolve;
-    bool resolved;
-} Pending;
-struct FlateFlow {
-    Pool *pool;
-    Part *parts;
-    Split members[MAX_PARTS];
-    Pending *jobs;
-    Byte *tables;
-    size_t total, limit;
-    int streams, count, queued, searched, prepared, consumed;
-    bool sliding;
-    Job read;
-    Spares spares;
-};
+    size_t at;
+    Byte history[HISTORY];
+} Chain;
 
-static bool can_split(Bytes src, size_t limit, Pool *pool)
+static void next_history(const Part *p, const Byte *table, Byte *history)
+{
+    if (p->cut == SIZE_MAX) {
+        const uint16_t *tail = p->raw + p->len;
+        for (unsigned j = 0; j < HISTORY; ++j) history[j] = table[tail[j]];
+        return;
+    }
+    const Byte *tail = narrow_bytes(p) + (p->len - p->cut) - HISTORY;
+    if (p->clean) memcpy(history, tail, HISTORY);
+    else if (p->compact == SIZE_MAX)
+        for (unsigned j = 0; j < HISTORY; ++j) history[j] = table[p->expand[tail[j]]];
+    else
+        for (unsigned j = 0; j < HISTORY; ++j) history[j] = tail[j] < 128 ? tail[j] : table[p->refs[tail[j] - 128]];
+}
+
+static bool is_last(const Piece *q) { return q->part.final || (q->split->flushed && q->part.to == q->split->end); }
+
+// The next part is the one that begins where the last one ended.
+static bool take_over(Chain *c, Piece *q)
+{
+    const Part *p = &q->part;
+    if (p->from == NOWHERE || place_of(q->split, p->from) != place_of(q->split, c->at)) return false;
+    memcpy(q->table + 256, c->history, HISTORY);
+    if (p->right && !is_last(q)) next_history(p, q->table, c->history);
+    c->at = p->to;
+    return q->taken = true;
+}
+
+// The Adler sum of a stream, from that of what comes before a part and that of the part.
+static uint32_t add_sum(uint32_t adler, const Part *p)
+{
+    const uint32_t sum = adler & 65535, a = p->adler & 65535;
+    const uint64_t weighted = (adler >> 16) + (p->adler >> 16) + (p->len % 65521) * (uint64_t)(sum + 65520);
+    return (uint32_t)(weighted % 65521) << 16 | (sum + a + 65520) % 65521;
+}
+
+static bool verified(uint32_t adler, const Piece *last)
+{
+    if (!last->part.final) return true;
+    const Bytes src = last->split->src;
+    const size_t at = (last->part.to + 7) / 8;
+    if (at > src.len - 4) return false;
+    const Byte *z = src.data + at;
+    return adler == ((uint32_t)z[0] << 24 | (uint32_t)z[1] << 16 | (uint32_t)z[2] << 8 | z[3]);
+}
+
+// Whether other threads can decode a stream while this one goes on.
+static bool can_send(Bytes src, size_t limit, Pool *pool)
 {
 #ifdef EMIPDF_NO_PARALLEL_FLATE
     return false;
 #endif
-    return src.len >= (512u << 10) && src.len < SIZE_MAX / 8 && limit >= 65536 && pool_threads(pool) >= 2 &&
+    return src.len >= 8 && src.len < SIZE_MAX / 8 && limit >= 65536 && pool_threads(pool) >= 2 &&
            (src.data[0] & 15) == 8 && src.data[0] <= 0x78 && !(src.data[1] & 32) &&
            (src.data[0] * 256 + src.data[1]) % 31 == 0;
 }
+
+enum { DIVISIBLE = 512 << 10 };
+static bool can_split(Bytes src, size_t limit, Pool *pool)
+{ return src.len >= DIVISIBLE && can_send(src, limit, pool); }
 
 static int splits(Bytes src, size_t limit, Pool *pool)
 {
@@ -2802,285 +3118,288 @@ static int splits(Bytes src, size_t limit, Pool *pool)
     return n;
 }
 
-static bool verify_parts(const Split *s)
+static void cut_up(Split *s, Bytes src, int cuts, _Atomic size_t *start, Spares *spares)
 {
-    uint32_t sum = 1, weighted = 0;
-    for (int i = 0; i < s->count; ++i) {
-        const Part *p = s->parts + i;
-        uint32_t a = p->adler & 65535, b = p->adler >> 16;
-        weighted = (uint32_t)((weighted + b + (p->len % 65521) * (sum + 65520)) % 65521);
-        sum = (sum + a + 65520) % 65521;
-    }
-    size_t at = s->parts[s->count - 1].checksum_at;
-    if (at < 2 || at > s->src.len - 4) return false;
-    const Byte *z = s->src.data + at;
-    return ((weighted << 16) | sum) == ((uint32_t)z[0] << 24 | (uint32_t)z[1] << 16 | (uint32_t)z[2] << 8 | z[3]);
+    s->src = src;
+    s->flushed = ends_flushed(src);
+    s->end = 8 * (s->flushed ? src.len : src.len - 4);
+    s->cuts = cuts;
+    s->step = (s->end - 16) / (size_t)cuts;
+    s->start = start;
+    s->spares = spares;
+    atomic_init(&s->over, false);
+    atomic_init(start, cut_at(s, 0));
+    for (int k = 1; k < cuts; ++k) atomic_init(start + k, 0);
 }
 
-static void bind_window(Part *p, Byte *history)
+// Reserve headroom for compressible text, reducing costly moves during parallel expansion.
+// What is reserved for guesses is bounded on large members.
+static void text_room(Split *s, size_t limit, size_t share)
 {
-    if (p->cut == SIZE_MAX) {
-        const uint16_t *tail = p->raw + p->len;
-        for (unsigned j = 0; j < HISTORY; ++j) history[j] = p->translate[tail[j]];
-    } else if (p->clean) {
-        const Byte *tail = narrow_bytes(p) + (p->len - p->cut) - HISTORY;
-        memcpy(history, tail, HISTORY);
-    } else {
-        const Byte *tail = narrow_bytes(p) + (p->len - p->cut) - HISTORY;
-        if (p->compact == SIZE_MAX) {
-            for (unsigned j = 0; j < HISTORY; ++j) history[j] = p->translate[p->expand[tail[j]]];
-        } else {
-            for (unsigned j = 0; j < HISTORY; ++j)
-                history[j] = tail[j] < 128 ? tail[j] : p->translate[p->refs[tail[j] - 128]];
-        }
-    }
+    s->dense = s->src.len <= (256u << 20);
+    s->most = limit + OUT_MARGIN;
+    s->room = s->step / 4;
+    if (s->dense && s->room < share) s->room = s->step < share ? s->step : share;
+    if (s->room < HISTORY) s->room = HISTORY;
+    if (s->room > s->most) s->room = s->most;
 }
 
-#ifdef WIDE
-// Append what b has read to a. The history b did not know are a's last bytes.
-// A lodger's bytes move towards them, never beyond the place they are read from.
-static bool join(Reader *a, Part *q)
+// The pieces stand in the order of the stream. Those before open are taken over: they have their
+// history and are being resolved. The others are being read, but the first of them
+// may wait to be sent, if it goes on behind one that became too long.
+struct FlateFlow {
+    Pool *pool;
+    Split *member;
+    _Atomic size_t *starts;
+    int streams, taking, giving, coming, cut;  // members, and the next cut of the coming one
+    Chain chain;
+    Piece *first, **open, **last, *spare;
+    int held, window;  // sent and not given yet
+    size_t total, limit;
+    uint32_t adler;
+    bool sliding, fresh, wrong, failed;
+    Spares spares;
+};
+
+static Piece *add_piece(FlateFlow *f, Split *s, Piece **link)
 {
-    Part *p = a->p;
-    const size_t total = a->n + q->len, wide = q->cut == SIZE_MAX ? q->len : q->cut;
-    const size_t need = (total + p->cut + 1) / 2;
-    if (q->host && need > p->whole && !move_out(q)) return false;
-    if (q->host) p->cap = p->whole;
-    if (total > a->limit || (need > p->cap && !make_room(p, need, a->limit))) return false;
-    Byte table[256 + HISTORY], *out = narrow_bytes(p) + (a->n - p->cut);
-    for (unsigned j = 0; j < 256; ++j) table[j] = (Byte)j;
-    memcpy(table + 256, out - HISTORY, HISTORY);
-    uint32_t adler = checksum(1, narrow_bytes(p), a->n - p->cut);
-    for (size_t i = 0; i < wide; i += 65536) {
-        const size_t count = wide - i < 65536 ? wide - i : 65536;
-        resolve_wide(out + i, q->raw + HISTORY + i, count, table);
-        adler = checksum(adler, out + i, count);
+    Piece *q = f->spare;
+    if (q) f->spare = q->next;
+    else if (!(q = mem_new(1, sizeof *q))) return NULL;
+    memset(q, 0, offsetof(Piece, table));
+    init_table(q->table);
+    q->split = s;
+    q->next = *link;
+    *link = q;
+    if (f->last == link) f->last = &q->next;
+    return q;
+}
+
+static void drop_piece(FlateFlow *f, Piece **link)
+{
+    Piece *q = *link;
+    *link = q->next;
+    if (f->last == &q->next) f->last = link;
+    if (f->open == &q->next) f->open = link;
+    f->held -= q->sent;
+    mem_free(q->part.raw);
+    mem_free(q->rest);
+    q->next = f->spare;
+    f->spare = q;
+}
+
+static void send(FlateFlow *f, Piece *q)
+{
+    q->sent = true;
+    ++f->held;
+    submit(f->pool, &q->read, f->sliding ? read_binary : read_text, q, 0, q->rest != NULL);
+}
+
+// A piece for the next cut, or NULL if there is none, or it is far ahead.
+static Piece *next_piece(FlateFlow *f)
+{
+    enum { FAR = 32 };
+    for (; f->coming < f->streams; ++f->coming, f->cut = 0) {
+        Split *s = f->member + f->coming;
+        if (atomic_load(&s->over)) continue;
+        while (f->cut < s->cuts && atomic_load(s->start + f->cut) == NOWHERE) ++f->cut;
+        if (f->cut == s->cuts) continue;
+        if (f->sliding && (size_t)f->cut > f->chain.at / s->step + FAR) return NULL;
+        Piece *q = add_piece(f, s, f->last);
+        if (q) q->cut = f->cut++;
+        return q;
     }
-    if (wide < q->len)
-        adler = sum_bytes(adler, (const Byte *)(q->raw + HISTORY + wide) + HISTORY, q->len - wide, out + wide, NULL);
-    p->clean_adler = adler;
-    p->has_clean_adler = true;
-    p->checksum_at = q->checksum_at;
-    p->len = total;
+    return NULL;
+}
+
+static void feed(FlateFlow *f)
+{
+    // Nobody waits for a reader that found no beginning.
+    for (Piece **link = f->open; *link;) {
+        Piece *q = *link;
+        if (q->sent && ready(f->pool, &q->read) && q->part.from == NOWHERE) drop_piece(f, link);
+        else link = &q->next;
+    }
+    Piece *q = *f->open;
+    if (q && !q->sent && f->held <= f->window) send(f, q);
+    while (f->held < f->window && (q = next_piece(f))) send(f, q);
+}
+
+// Takes over the next piece. False if that is not possible.
+static bool take_next(FlateFlow *f, Piece *q)
+{
+    Split *s = q->split;
+    if (!q->part.right) return false;
+    if (is_last(q)) {
+        atomic_store(&s->over, true);
+        f->chain.at = cut_at(s, 0);
+        ++f->taking;
+    } else if (q->rest) {
+        Piece *more = add_piece(f, s, &q->next);
+        if (!more) return false;
+        more->rest = q->rest;
+        q->rest = NULL;
+    }
+    f->open = &q->next;
+    if (!f->sliding) q->part.dest = (Byte *)q->part.raw;
+    // The part needed now is finished here: waiting for it, this thread
+    // could pick up the long decoding of a later one.
+    if (q == f->first) q->resolved = resolve_part(q, 0, 0);
+    else submit(f->pool, &q->resolve, resolve_part, q, 0, true);
     return true;
 }
 
-// Puts the second half behind the first in the same memory and divides what is
-// free between them by the length of their input, with some more for the
-// 16-bit symbols of the second. If that was wrong, make_room() moves it out.
-static void lodge(const Reader *a, Part *q)
+// Goes through what has been read. It waits only for the piece needed now.
+static void follow(FlateFlow *f)
 {
-    enum { MORE = 1 << 17 };
-    Part *p = a->p;
-    // Places in symbols of 16 bits.
-    size_t at = p->cut == SIZE_MAX ? HISTORY + HISTORY / 2 + a->n + MORE
-                                   : p->cut + HISTORY + HISTORY / 2 + (a->n - p->cut) / 2 + 1;
-    if (at + 3 * SLACK + MORE > p->cap) return;
-    const double share = (double)(q->bit - a->b.bit) / (double)(a->b.end - a->b.bit);
-    at = (at + SLACK + (size_t)(share * (double)(p->cap - at - 2 * SLACK - MORE))) & ~(size_t)31;
-    q->raw = p->raw + at;
-    q->cap = p->cap - at;
-    q->host = p;
-    p->lodger = q;
-    p->whole = p->cap;
-    p->cap = at - SLACK;
+    for (Piece *q; !f->failed && (q = *f->open) && q->sent;) {
+        if (q != f->first && !ready(f->pool, &q->read)) break;
+        (void)receive_ticket(f->pool, &q->read);
+        const bool over = atomic_load(&q->split->over);
+        if (!over && q->split != f->member + f->taking) f->failed = true;
+        else if (over || !take_over(&f->chain, q)) drop_piece(f, f->open);
+        else f->failed = !take_next(f, q);
+    }
 }
 
-static void drop_half(Part *q)
+// The next part that is not empty, or one without memory at the end. False on failure.
+static bool advance(FlateFlow *f, Part *p, bool *first)
 {
-    if (q->host) leave_host(q);
-    mem_free(q->raw);
-    q->raw = NULL;
-}
-
-// The rest of a part in two halves at the same time, by one thread. The second
-// one begins where a block seems to begin. That is certain when the first
-// arrives there between two blocks. Otherwise the first reads on alone.
-static Progress read_halves(const Split *s, Reader *a)
-{
-    const size_t left = a->b.end - a->b.bit;
-    Progress k = PART_PAUSES, m = PART_FAILS;
-    Part q = {0};
-    Reader b;
-    if (left >= (size_t)4 << 20) {
-        const size_t start = a->b.bit + left / 2;
-        q.bit = find_block(s->src, start, start + ((size_t)1 << 20), a->b.end);
-        if (q.bit) lodge(a, &q);
-        if (q.bit && open_part(&b, s, &q, a->b.end, false, a->last, false, NULL)) {
-            a->meet = q.bit;
-            m = read_part(&b, true);
+    *p = (Part){0};
+    while (!f->failed && f->giving < f->streams) {
+        feed(f);
+        f->failed = !f->first;
+        follow(f);
+        Piece *q = f->first;
+        if (!q || !q->taken || f->failed) continue;
+        if (!q->resolved) (void)receive_ticket(f->pool, &q->resolve);
+        *p = q->part;
+        q->part.raw = NULL;
+        *first = f->fresh;
+        if (p->len) f->fresh = false;
+        f->failed = p->len > f->limit - f->total;
+        f->total += p->len;
+        f->adler = add_sum(f->adler, p);
+        if (is_last(q)) {
+            if (!verified(f->adler, q)) f->wrong = true;
+            f->adler = 1;
+            f->fresh = true;
+            ++f->giving;
         }
+        drop_piece(f, &f->first);
+        feed(f);
+        if (p->len && !f->failed) return true;
+        mem_free(p->raw);
+        *p = (Part){0};
     }
-    while (k == PART_PAUSES && m == PART_PAUSES) {
-        Lane la, lb, *stopped;
-        if (!enter(&la, a)) k = read_part(a, true);
-        else if (!enter(&lb, &b)) m = read_part(&b, true);
-        else {
-            int r;
-            if (a->symbols) r = b.symbols ? run_lanes_16(&la, &lb, &stopped) : run_lanes_8_16(&lb, &la, &stopped);
-            else r = b.symbols ? run_lanes_8_16(&la, &lb, &stopped) : run_lanes(&la, &lb, &stopped);
-            const bool first = stopped == &la;
-            const bool see_a = leave(&la, a, r == 1 && first), see_b = leave(&lb, &b, r == 1 && !first);
-            if (first && r < 0) k = PART_FAILS;
-            else if (r < 0) m = PART_FAILS;
-            else if (first && see_a) k = read_part(a, true);
-            else if (!first && see_b) m = read_part(&b, true);
-        }
-    }
-    if (m == PART_FAILS) {
-        a->meet = 0;
-        drop_half(&q);
-    }
-    if (k == PART_PAUSES) k = read_part(a, false);
-    if (k == PART_MEETS) {
-        // The history of the second must be known now.
-        const bool right = a->b.bit == a->meet && a->p->clean;
-        if (right && m == PART_PAUSES) m = read_part(&b, false);
-        if (right && m == PART_ENDS) k = join(a, &q) ? PART_ENDS : PART_FAILS;
-        else {
-            a->meet = 0;
-            drop_half(&q);
-            k = read_part(a, false);
-        }
-    }
-    drop_half(&q);
-    return k;
-}
-#endif
-
-static bool binary_chunk(void *context, int index, int slot)
-{
-    (void)slot;
-    Split *s = context;
-    atomic_fetch_sub(&s->spares->waiting, 1);
-    Reader r;
-    Part *p = s->parts + index;
-    const bool last = index + 1 == s->count;
-    if (!open_part(&r, s, p, last ? (s->src.len - 4) * 8 : p[1].bit, !index, last, false, s->spares)) return false;
-    Progress k = read_part(&r, true);
-#ifdef WIDE
-    if (k == PART_PAUSES) k = read_halves(s, &r);
-#endif
-    if (k != PART_ENDS) return false;
-    if (p->clean && !p->has_clean_adler && p->len > p->cut) {
-        // Checksum the resolved clean tail on the worker while it is still hot in L2/L3.
-        p->clean_adler = checksum(1, narrow_bytes(p), p->len - p->cut);
-        p->has_clean_adler = true;
-    }
-    return decoded(s, index);
-}
-
-// Look for boundaries a few parts ahead of the window, which else waits for them.
-static void search(FlateFlow *f)
-{
-    for (; f->searched < f->count && f->searched < f->queued + 4; ++f->searched) {
-        Pending *job = f->jobs + f->searched;
-        Split *s = job->source;
-        int index = (int)(f->parts + f->searched - s->parts);
-        if (index + 1 < s->count) submit(f->pool, &job->search, locate, s, index, true);
-        else job->search = (Ticket){.done = true, .valid = true};
-    }
+    return !f->failed;
 }
 
 typedef enum { TEXT_PARTS, FINE_PARTS, LENT_PARTS, BINARY_PARTS } Delivery;
 
+// Into how many parts each stream is cut. Returns their sum, or 0 if that is not possible.
+static int text_parts(const Bytes *input, int streams, size_t limit, Pool *pool, bool fine, int *sizes)
+{
+    int n = 0;
+    for (int k = 0; k < streams; ++k) {
+        sizes[k] = splits(input[k], limit, pool);
+        if (sizes[k] && fine) {
+            // Smaller parts of a huge stream bound the text held at a time.
+            size_t all = 0;
+            for (int j = 0; j < streams; ++j) all += input[j].len;
+            int small = (int)(input[k].len >> 20);
+            int fair = 1 + (int)((double)(MAX_PARTS - streams) * (double)input[k].len / (double)all);
+            if (sizes[k] < small) sizes[k] = small;
+            if (sizes[k] > fair) sizes[k] = fair;
+        }
+        if (streams > 1) {
+            // Independent streams already supply parallel work. Avoid
+            // repeating dictionary setup for short pieces in each one.
+            int wanted = 1 + (int)(input[k].len >> 20);
+            if (sizes[k] > wanted) sizes[k] = wanted;
+            if (input[k].len < DIVISIBLE) sizes[k] = can_send(input[k], limit, pool);
+        }
+        if (!sizes[k] || sizes[k] > MAX_PARTS - n) return 0;
+        n += sizes[k];
+    }
+    return n;
+}
+
+// Parts of a binary stream give a few MB each. How much that is of the input is not known for sure.
+static int binary_parts(Bytes in, size_t limit)
+{
+    enum { OUTPUT = 6 << 20, SHORT = 128 << 10, LONG = 2 << 20 };
+    const double step = (double)OUTPUT * (double)in.len / (double)limit;
+    const size_t bytes = step < SHORT ? SHORT : step > LONG ? LONG : (size_t)step;
+    return in.len / bytes < 1u << 30 ? 1 + (int)(in.len / bytes) : 0;
+}
+
+static void binary_room(Split *s, size_t limit)
+{
+    size_t output = limit / (size_t)s->cuts;
+    if (output > (16u << 20)) output = 16u << 20;
+    s->room = s->step / 16 * 5;
+    if (s->room < output / 5 * 4) s->room = output / 5 * 4;
+    s->most = 3 * s->room;
+}
+
 static FlateFlow *launch(const Bytes *input, int streams, size_t limit, Pool *pool, int *count, Delivery mode)
 {
-    bool sliding = mode == BINARY_PARTS;
-    bool fine = mode == FINE_PARTS || mode == LENT_PARTS;
-    if (streams < 1 || streams > MAX_PARTS) return NULL;
+    const bool sliding = mode == BINARY_PARTS;
     int n = 0, sizes[MAX_PARTS];
-    if (sliding) {
-        if (streams != 1 || input->len > (size_t)8 << 30 || !can_split(*input, limit, pool)) return NULL;
-        n = (int)(input->len >> 21);
-        if (n < 2) n = 2;
-        sizes[0] = n;
-    } else
-        for (int k = 0; k < streams; ++k) {
-            sizes[k] = splits(input[k], limit, pool);
-            if (sizes[k] && fine) {
-                // Smaller parts of a huge stream bound the text held at a time.
-                size_t all = 0;
-                for (int j = 0; j < streams; ++j) all += input[j].len;
-                int small = (int)(input[k].len >> 20);
-                int fair = 1 + (int)((double)(MAX_PARTS - streams) * (double)input[k].len / (double)all);
-                if (sizes[k] < small) sizes[k] = small;
-                if (sizes[k] > fair) sizes[k] = fair;
-            }
-            if (streams > 1) {
-                // Independent streams already supply parallel work. Avoid
-                // repeating dictionary setup for short pieces in each one.
-                int wanted = 1 + (int)(input[k].len >> 20);
-                if (sizes[k] > wanted) sizes[k] = wanted;
-            }
-            if (!sizes[k] || sizes[k] > MAX_PARTS - n) return NULL;
-            n += sizes[k];
-        }
-    FlateFlow *f = mem_zero(1, sizeof *f);
-    if (!f) return NULL;
+    if (streams < 1 || streams > MAX_PARTS) return NULL;
+    if (!sliding) n = text_parts(input, streams, limit, pool, mode != TEXT_PARTS, sizes);
+    else if (can_split(*input, limit, pool)) n = sizes[0] = binary_parts(*input, limit);
+    if (!n) return NULL;
     // A caller borrowing fragments for its own parallel jobs keeps
     // fewer decoders in flight. A reader consuming a stream of marks
     // needs all the workers preparing the next fragments.
-    bool small = sliding || mode == LENT_PARTS;
+    const bool small = sliding || mode == LENT_PARTS;
 #ifdef WIDE
     enum { FEW = 7 };  // parts of a binary stream; each takes half as long as elsewhere
 #else
     enum { FEW = 8 };
 #endif
-    int first = pool_threads(pool), window = small ? (first < FEW ? first : FEW) : first + first / 2;
-    bool bounded = n > (small ? window : 4 * first);
-    int ahead = !bounded && n > 2 * first ? (first + 3) / 4 : 0;
+    const int threads = pool_threads(pool), window = !small ? threads + threads / 2 : threads < FEW ? threads : FEW;
+    FlateFlow *f = mem_zero(1, sizeof *f);
+    if (!f) return NULL;
     f->pool = pool;
     f->limit = limit;
     f->streams = streams;
-    f->count = n;
-    f->queued = bounded ? window : n;
     f->sliding = sliding;
-    f->read = sliding ? binary_chunk : unpack;
+    f->window = n > (small ? window : 4 * threads) ? window : n;
+    f->adler = 1;
+    f->fresh = true;
+    f->chain.at = 16;
+    f->open = f->last = &f->first;
+    f->member = mem_zero((size_t)streams, sizeof *f->member);
+    f->starts = mem_zero((size_t)n, sizeof *f->starts);
     atomic_init(&f->spares.waiting, n);
-    // A table is free again as soon as its part is consumed.
-    int slots = bounded ? window + 1 : n;
-    f->parts = mem_zero(n, sizeof(Part));
-    f->jobs = mem_zero(n, sizeof(Pending));
-    f->tables = mem_new(slots, 256 + HISTORY);
-    if (!f->parts || !f->jobs || !f->tables) goto fail;
-    for (int i = 0; i < n; ++i) {
-        Byte *table = f->parts[i].translate = f->tables + (size_t)(i % slots) * (256 + HISTORY);
-        if (i < slots)
-            for (int j = 0; j < 256; ++j) table[j] = (Byte)j;
+    if (!f->member || !f->starts || !begin_stream(pool)) {
+        mem_free(f->starts);
+        mem_free(f->member);
+        mem_free(f);
+        return NULL;
     }
     // Each member has its own dictionary, final bit and checksum. Only
     // scheduling, the total expansion bound and output order are shared.
-    int offset = 0;
-    for (int k = 0; k < streams; ++k) {
-        Split *s = f->members + k;
-        *s = (Split){input[k], limit, f->parts + offset, sizes[k], &f->spares, RESERVED / n};
-        if (sliding && s->limit > (96u << 20)) s->limit = 96u << 20;
-        s->parts[0].bit = 16;
-        int ends = f->queued - offset;
-        if (ends > s->count - 1) ends = s->count - 1;
-        if (ends > 0 && !parallel(pool, ends, locate, s)) goto fail;
-        for (int i = 0; i < sizes[k]; ++i) f->jobs[offset++].source = s;
+    for (int k = 0, at = 0; k < streams; at += sizes[k++]) {
+        Split *s = f->member + k;
+        cut_up(s, input[k], sizes[k], f->starts + at, &f->spares);
+        if (sliding) binary_room(s, limit);
+        else text_room(s, limit, RESERVED / (size_t)n);
     }
-    f->searched = f->queued;
-    if (!begin_stream(pool)) goto fail;
     // Keep the first wave in order to feed the interpreter. Start a few
     // tail blocks next. A slow expansion there would otherwise leave
     // little other work available while the interpreter waits for it.
-    for (int k = 0; k < f->queued; ++k) {
-        int i = k < first ? k : k < first + ahead ? n - 1 - (k - first) : k - ahead;
-        Split *s = f->jobs[i].source;
-        submit(pool, &f->jobs[i].read, f->read, s, (int)(f->parts + i - s->parts), false);
-    }
-    search(f);
+    Piece *wave[MAX_PARTS];
+    int size = 0;
+    while (size < f->window && (wave[size] = next_piece(f))) ++size;
+    const int ahead = size == n && n > 2 * threads ? (threads + 3) / 4 : 0;
+    for (int i = 0; i < size; ++i)
+        send(f, wave[i < threads ? i : i < threads + ahead ? n - 1 - (i - threads) : i - ahead]);
     *count = n;
     return f;
-fail:
-    mem_free(f->tables);
-    mem_free(f->jobs);
-    mem_free(f->parts);
-    mem_free(f);
-    return NULL;
 }
 
 FlateFlow *flate_start(const Bytes *input, int streams, size_t limit, Pool *pool, int *count)
@@ -3092,66 +3411,32 @@ FlateFlow *flate_fine(const Bytes *input, int streams, size_t limit, Pool *pool,
 FlateFlow *flate_lend(Bytes in, size_t limit, Pool *pool, int *count)
 { return launch(&in, 1, limit, pool, count, LENT_PARTS); }
 
-FlateFlow *flate_window(Bytes in, size_t limit, Pool *pool, int *count)
-{ return launch(&in, 1, limit, pool, count, BINARY_PARTS); }
-
-// Finish the next part and let the window move on by one.
-static Part *advance(FlateFlow *f)
+FlateFlow *flate_window(Bytes in, size_t limit, Pool *pool)
 {
-    if (f->consumed >= f->count) return NULL;
-    while (f->prepared < f->queued) {
-        int i = f->prepared;
-        if (i > f->consumed && !ready(f->pool, &f->jobs[i].read)) break;
-        if (!receive_ticket(f->pool, &f->jobs[i].read)) return NULL;
-        Part *p = f->parts + i;
-        Split *s = f->jobs[i].source;
-        int index = (int)(p - s->parts);
-        if (p->len < HISTORY || p->len > f->limit - f->total) return NULL;
-        f->total += p->len;
-        // Transfer the tail before admitting any in-place writes. The
-        // next worker may still be unpacking but never uses this table.
-        if (index + 1 < s->count) bind_window(p, p[1].translate + 256);
-        if (!f->sliding) p->dest = (Byte *)p->raw;
-        // The part needed now is finished here: waiting for it, this thread
-        // could pick up the long decoding of a later one.
-        if (i == f->consumed) {
-            if (!resolve_part(s, index, 0)) return NULL;
-            f->jobs[i].resolved = true;
-        } else submit(f->pool, &f->jobs[i].resolve, resolve_part, s, index, true);
-        ++f->prepared;
-    }
-    int i = f->consumed;
-    if (!f->jobs[i].resolved && !receive_ticket(f->pool, &f->jobs[i].resolve)) return NULL;
-    if (f->queued < f->count) {
-        Pending *job = f->jobs + f->queued;
-        if (!receive_ticket(f->pool, &job->search)) return NULL;
-        submit(f->pool, &job->read, f->read, job->source, (int)(f->parts + f->queued - job->source->parts), false);
-        ++f->queued;
-        search(f);
-    }
-    ++f->consumed;
-    return f->parts + i;
+    int count;
+    return launch(&in, 1, limit, pool, &count, BINARY_PARTS);
 }
+
+static Buffer memory_of(const Part *p)
+{ return p->raw ? (Buffer){(Byte *)p->raw, p->len, 2 * (p->cap + SLACK)} : (Buffer){0}; }
 
 bool flate_next(FlateFlow *f, Buffer *dst, bool *first)
 {
-    if (dst->data || f->sliding) return false;
-    Part *p = advance(f);
-    if (!p) return false;
-    if (first) *first = p == f->jobs[p - f->parts].source->parts;
-    *dst = (Buffer){(Byte *)p->raw, p->len, 2 * (p->cap + SLACK)};
-    p->raw = NULL;
+    Part p;
+    bool leads = false;
+    if (dst->data || f->sliding || !advance(f, &p, &leads)) return false;
+    if (first) *first = leads;
+    *dst = memory_of(&p);
     return true;
 }
 
 bool flate_borrow(FlateFlow *f, Bytes *part, Buffer *memory)
 {
-    if (memory->data || !f->sliding) return false;
-    Part *p = advance(f);
-    if (!p) return false;
-    *part = (Bytes){p->dest, p->len};
-    *memory = (Buffer){(Byte *)p->raw, p->len, 2 * (p->cap + SLACK)};
-    p->raw = NULL;
+    Part p;
+    bool leads;
+    if (memory->data || !f->sliding || !advance(f, &p, &leads)) return false;
+    *part = (Bytes){p.dest, p.len};
+    *memory = memory_of(&p);
     return true;
 }
 
@@ -3170,63 +3455,62 @@ void flate_recycle(FlateFlow *f, Buffer *b)
 bool flate_end(FlateFlow *f)
 {
     if (!f) return false;
-    bool ok = finish_stream(f->pool) && f->consumed == f->count;
-    for (int k = 0; k < f->streams && ok; ++k) ok = verify_parts(f->members + k);
-    for (int i = f->consumed; i < f->count; ++i) mem_free(f->parts[i].raw);
+    for (int k = 0; k < f->streams; ++k) atomic_store(&f->member[k].over, true);
+    const bool ok = finish_stream(f->pool) && !f->failed && !f->wrong && f->giving == f->streams;
+    while (f->first) drop_piece(f, &f->first);
+    for (Piece *q; (q = f->spare);) {
+        f->spare = q->next;
+        mem_free(q);
+    }
     for (int i = 0; i < 32; ++i) mem_free(f->spares.block[i]);
-    mem_free(f->tables);
-    mem_free(f->jobs);
-    mem_free(f->parts);
+    mem_free(f->starts);
+    mem_free(f->member);
     mem_free(f);
     return ok;
 }
 
 static bool parallel_decode(Bytes src, Buffer *out, size_t limit, Pool *pool)
 {
-    int n = splits(src, limit, pool);
-    if (!n) return false;
-    size_t before = out->len;
-    if (before >= limit) return false;
-    Split split = {
-        .src = src, .limit = limit - before, .count = n, .parts = mem_zero(n, sizeof(Part)), .share = RESERVED / n};
-    Part *part = split.parts;
-    Byte *tables = mem_zero((size_t)n * (256 + HISTORY), 1);
-    if (!part || !tables) {
-        mem_free(tables);
-        mem_free(part);
-        return false;
-    }
+    const int n = splits(src, limit, pool);
+    const size_t before = out->len;
+    if (!n || before >= limit) return false;
+    Piece *piece = mem_zero((size_t)n, sizeof *piece);
+    if (!piece) return false;
+    _Atomic size_t start[MAX_PARTS];
+    Split s;
+    cut_up(&s, src, n, start, NULL);
+    text_room(&s, limit - before, RESERVED / (size_t)n);
     for (int i = 0; i < n; ++i) {
-        part[i].translate = tables + (size_t)i * (256 + HISTORY);
-        for (unsigned j = 0; j < 256; ++j) part[i].translate[j] = (Byte)j;
+        piece[i].split = &s;
+        piece[i].cut = i;
+        init_table(piece[i].table);
     }
-    part->bit = 16;
-    bool ok = parallel(pool, n - 1, locate, &split);
-    if (ok) ok = parallel(pool, n, unpack, &split);
+    bool ok = parallel(pool, n, read_text, piece), ended = false;
+    Chain chain = {.at = cut_at(&s, 0)};
     size_t total = 0;
-    for (int i = 0; i < n && ok; ++i) {
-        Part *p = part + i;
-        if (p->len > limit - before - total || p->len < HISTORY) {
-            ok = false;
-            break;
-        }
-        total += p->len;
-        if (i) bind_window(p - 1, p->translate + 256);
+    for (Piece *q = piece; q < piece + n && ok && !ended; ++q) {
+        if (!take_over(&chain, q)) continue;
+        ok = q->part.right && q->part.len <= limit - before - total;
+        total += q->part.len;
+        ended = is_last(q);
     }
-    if (ok) ok = reserve(out, before + total, limit);
-    if (ok) {
-        size_t offset = before;
-        for (int i = 0; i < n; ++i) {
-            part[i].dest = out->data + offset;
-            offset += part[i].len;
+    ok = ok && ended && reserve(out, before + total, limit);
+    Byte *dest = ok ? out->data + before : NULL;
+    for (Piece *q = piece; q < piece + n && ok; ++q)
+        if (q->taken) {
+            q->part.dest = dest;
+            dest += q->part.len;
         }
-        ok = parallel(pool, n, resolve_part, &split);
-        if (ok) ok = verify_parts(&split);
-        if (ok) out->len = before + total;
-    }
-    for (int i = 0; i < n; ++i) mem_free(part[i].raw);
-    mem_free(tables);
-    mem_free(part);
+    ok = ok && parallel(pool, n, resolve_part, piece);
+    uint32_t adler = 1;
+    for (Piece *q = piece; q < piece + n && ok; ++q)
+        if (q->taken) {
+            adler = add_sum(adler, &q->part);
+            if (is_last(q)) ok = verified(adler, q);
+        }
+    if (ok) out->len = before + total;
+    for (int i = 0; i < n; ++i) mem_free(piece[i].part.raw);
+    mem_free(piece);
     return ok;
 }
 
@@ -3240,14 +3524,14 @@ bool flate(Bytes in, Buffer *out, size_t limit, Pool *pool)
 
 bool flate_append(Bytes in, Buffer *out, size_t limit, Pool *pool)
 {
-    if (out->len > limit) return false;
-    if (!out->len) return flate(in, out, limit, pool);
+    const size_t before = out->len;
+    if (before > limit) return false;
+    if (!before) return flate(in, out, limit, pool);
     if (parallel_decode(in, out, limit, pool)) return true;
-    Buffer b = {0};
-    Output o = {.buf = &b, .limit = limit - out->len, .adler = 1};
-    bool ok = decode(in, &o) && append(out, b.data, b.len, limit);
-    discard(&b);
-    return ok;
+    Output o = {.buf = out, .limit = limit, .from = before, .adler = 1};
+    if (decode(in, &o)) return true;
+    out->len = before;
+    return false;
 }
 
 size_t flate_peek(Bytes in, Byte *scratch, size_t cap)

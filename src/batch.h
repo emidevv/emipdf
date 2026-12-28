@@ -25,19 +25,19 @@ typedef struct Batch {
     bool open;
     Bytes code;
     Color final_color;
-    Obj font;
+    Obj resources, font;  // of the text around it, and the name of its font or picture
     Face *face;
     Matrix text;
     double final_size;
     double char_space, word_space, hscale, rise;
 } Batch;
-bool batch_probe(Batch *batch, Lexer *s, Matrix m, Pen pen, bool rgb, bool final, bool continuing, bool exhaustive,
-                 bool first);
+bool batch_probe(Batch *batch, Lexer *s, Matrix m, Pen pen, bool rgb, bool final, bool continuing, bool exhaustive);
 // Resolve and stage each piece while later input is being decoded. All
 // jobs must finish before compositing or dropping the scene. When a
 // synchronous stage shortens code, continue at the unconsumed operator
 // using its corrected final_size or final_color.
 bool batch_stage(Scene *s, Batch *batch, Matrix m, Pen pen, Chunk *chunk);
+bool batch_busy(const Scene *s);  // other threads may still read the text of a batch
 void batch_drop(Scene *s);
 bool batch_paint(Pool *pool, Frame *im, const Placed *op);
 // Adopt a completed opaque page on success, valid at this placement only.
@@ -52,6 +52,7 @@ typedef struct Dust Dust;
 Dust *dust_new(int w, int h);
 void dust_drop(Dust *d);
 bool dust_tiny(Path path, Matrix m);
+bool dust_dense(Path path, Matrix m);  // marks of a path that are too small and too close to each other for this
 // Paint one path. 0 if its marks are not tiny, or if one may undo another,
 // and -1 after a failure. The parts of a long path share way, first 0.
 int dust_fill(Dust *d, Path path, Matrix m, Box clip, Color color, double opacity, bool even, int *way);
@@ -62,4 +63,6 @@ bool dust_rect(Dust *d, const double v[4], Matrix m, Box clip, int way);
 // tells how many marks it is, 0 if it is something else.
 int dust_ribbon(Path path, Matrix m, const Pen *pen);
 int dust_stroke(Dust *d, Path path, Matrix m, Box clip, const Pen *pen, Color color);
+// Whether the lines of a path are finer than THINNEST, but not as close as APART if they come row by row.
+bool fine_lines(Path path, double width, double scale);
 bool dust_settle(Dust *d, Pool *pool, Frame *im);

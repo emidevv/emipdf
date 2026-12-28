@@ -111,7 +111,7 @@ static bool inline_predictor(Obj parms, Buffer *out)
 
 static bool inline_rle(Bytes src, Buffer *out, size_t limit)
 {
-    if (filter_decode(RUN_FILTER, src, out, limit, false)) return true;
+    if (filter_decode(RUN_FILTER, src, out, limit, false, NULL)) return true;
     out->len = 0;
     for (size_t i = 0; i < src.len;) {
         unsigned c = src.data[i++];
@@ -146,11 +146,11 @@ static bool inline_run_lossless(const Obj *flist, const Obj *plist, int count, B
         } else if (name(fl, "LZWDecode") || name(fl, "LZW")) {
             size_t early;
             ok = inline_param(dp, "EarlyChange", 1, 1, &early) &&
-                 filter_decode(LZW_FILTER, in, dst, limit, early != 0) && inline_predictor(dp, dst);
+                 filter_decode(LZW_FILTER, in, dst, limit, early != 0, NULL) && inline_predictor(dp, dst);
         } else if (name(fl, "ASCIIHexDecode") || name(fl, "AHx")) {
-            ok = !dp.kind && filter_decode(HEX_FILTER, in, dst, limit, false);
+            ok = !dp.kind && filter_decode(HEX_FILTER, in, dst, limit, false, NULL);
         } else if (name(fl, "ASCII85Decode") || name(fl, "A85")) {
-            ok = !dp.kind && filter_decode(A85_FILTER, in, dst, limit, false);
+            ok = !dp.kind && filter_decode(A85_FILTER, in, dst, limit, false, NULL);
         } else if (name(fl, "RunLengthDecode") || name(fl, "RL")) {
             ok = !dp.kind && inline_rle(in, dst, limit);
         } else {

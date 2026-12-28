@@ -45,6 +45,7 @@ struct Fallback {
     void (*fill_image)(fz_context *, fz_device *, fz_image *, fz_matrix, float, fz_color_params);
     void (*clip_image_mask)(fz_context *, fz_device *, fz_image *, fz_matrix, fz_rect);
     ImageCache image, mask;
+    Bytes file;
 };
 
 // For non-embedded CID fonts the generic substitute in MuPDF chooses
@@ -76,10 +77,37 @@ static fz_font *substitute(fz_context *ctx, const char *name, int bold, int ital
     return face;
 }
 
+// The library's own stream over memory counts a jump in 32 bits: one of more than 2 GB ends in front of the file.
+// This one lends the mapping window by window.
+static int next_window(fz_context *ctx, fz_stream *s, size_t want)
+{
+    const Bytes *file = s->state;
+    (void)ctx;
+    (void)want;
+    const size_t left = file->len - (size_t)s->pos;
+    if (!left) return EOF;
+    s->rp = (Byte *)(uintptr_t)file->data + s->pos;
+    s->wp = s->rp + (left < 1u << 30 ? left : 1u << 30);
+    s->pos += s->wp - s->rp;
+    return *s->rp++;
+}
+
+static void seek_window(fz_context *ctx, fz_stream *s, int64_t to, int whence)
+{
+    const Bytes *file = s->state;
+    (void)ctx;
+    const int64_t len = (int64_t)file->len;
+    if (whence == SEEK_END) to += len;
+    else if (whence == SEEK_CUR) to += s->pos - (s->wp - s->rp);
+    s->pos = to < 0 ? 0 : to > len ? len : to;
+    s->rp = s->wp = NULL;
+}
+
 Fallback *fallback_open(Bytes file, int *pages)
 {
     Fallback *f = calloc(1, sizeof *f);
     if (!f) return NULL;
+    f->file = file;
     // It takes from the same budget as we do.
     fz_context *ctx = f->ctx = fitz_store(&f->allocator, 256u << 20);
     if (!ctx) {
@@ -92,7 +120,8 @@ Fallback *fallback_open(Bytes file, int *pages)
     fz_var(f);
     fz_try(ctx)
     {
-        s = fz_open_memory(ctx, file.data, file.len);
+        s = fz_new_stream(ctx, &f->file, next_window, NULL);
+        s->seek = seek_window;
         f->doc = pdf_open_document_with_stream(ctx, s);
         if (pdf_needs_password(ctx, f->doc) && !pdf_authenticate_password(ctx, f->doc, "")) {
             // A protected attachment need not protect the page. Only proceed

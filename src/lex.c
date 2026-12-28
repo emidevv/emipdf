@@ -224,6 +224,16 @@ Lexer elements(Obj v)
     return (Lexer){v.raw.data + k, v.raw.data + v.raw.len - k};
 }
 
+Obj next_key(Lexer *s)
+{
+    // A blank that a name should have written as #20 leaves a word behind the value,
+    // as in /BaseFont /Arial,Unicode MS. Such words mean nothing.
+    Obj k;
+    do k = token(s);
+    while (k.kind == KEYWORD || k.kind == NUMBER);
+    return k;
+}
+
 static int read_name(Lexer *s)
 {
     if (s->p == s->end) return -1;
@@ -364,7 +374,7 @@ static Obj find_key(Obj dict, const char *key, Obj other)
         return found;
     Lexer s = elements(dict);
     while (s.p < s.end) {
-        Obj k = token(&s);
+        Obj k = next_key(&s);
         if (k.kind == END) break;
         if (k.kind != NAME) return (Obj){.kind = INVALID};
         Obj v = object(&s);

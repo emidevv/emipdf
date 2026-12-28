@@ -17,6 +17,8 @@
 
 #define MAX_PROGRAM (1536u << 20)   // in one piece
 #define MAX_READ ((size_t)8 << 30)  // piece by piece
+#define MAX_KEPT (16u << 20)        // text of a form of which the marks are kept
+#define MIN_LONG (512u << 10)       // text that is called long
 #define MAX_DRAWS (1u << 23)
 #define MAX_SAVES 128       // in a sheet
 #define MAX_NESTED 1024     // marked content in marked content
@@ -46,6 +48,20 @@ typedef struct Memo {
     Program program;
 } Memo;
 
+// A form whose text was read as a part of the page, and how long it was.
+typedef struct Opened {
+    struct Opened *next;
+    int id, before;  // how many others there were
+    size_t text;
+} Opened;
+
+// A pattern as it is seen in a form that is drawn at a certain place.
+typedef struct {
+    const Program *of;
+    Matrix place;
+    Program *is;
+} Moved;
+
 enum { ODD_GRAY = 1, ODD_RGB = 2, ODD_CMYK = 4 };
 // The slanted boxes and other convex polygons in a chain of clips, by their
 // sides, and the chain without them. Inside, a*x+b*y+c is positive.
@@ -55,9 +71,15 @@ typedef struct {
     int n;
     double side[32][3];
 } Fence;
-typedef struct {
+typedef struct Parser {
     Scene *scene;
-    Program *program;
+    Program *program;      // that gets the marks
+    struct Parser *outer;  // who reads the text around a form that is read in its place
+    Obj resources;
+    Matrix base;           // of that form: its patterns lie in the same space
+    bool isolated, knockout;  // it is such a group,
+    const Draw *below;        // drawn on this mark and those before it, as far as they are not painted yet,
+    Box seen;                 // and seen here at most
     State g, *stack;
     int depth, room, pending_clip;  // of the saved states, and how many the stack can hold
     bool text, hidden, hidden_stack[MAX_NESTED];
@@ -79,6 +101,7 @@ typedef struct {
     bool boxed;
     bool layered;  // clips in clips with marks in between, since the last mark without one
     unsigned patterned;
+    Moved moved[2];  // for fills and for lines
     InkPalette *palette;
     Builder joined;  // glyphs that show one pattern together
     bool reversed;   // they wind the other way round
@@ -99,6 +122,8 @@ typedef struct {
     unsigned vain, pause;  // places without a run of like marks, and how many to pass over
     Bytes rest;            // the program behind the operation at hand
     size_t unseen;         // and how much of its end text_ahead has not seen
+    bool ending;           // nothing comes behind that
+    Byte *names;           // what stands there, once or more often
     const Draw *loose;     // the last of such a run that became paths, and how many marks
     int loosened;
 } Parser;
@@ -139,8 +164,38 @@ static int paired(Program *p, const State *g)
     return own || g->fill.alpha != 1 || g->lent > 1 ? -1 : 1;
 }
 
+static Parser *parser(Scene *s, Program *program, Obj resources, State initial)
+{
+    Parser *p = mem_zero(1, sizeof *p);
+    if (!p) return NULL;
+    p->scene = s;
+    p->program = program;
+    p->resources = resources;
+    s->open[s->depth] = &p->resources;
+    p->g = initial;
+    p->text_m = p->line_m = p->base = IDENTITY;
+    return p;
+}
+
+static void parser_drop(Parser *p)
+{
+    discard(&p->string);
+    clear_path(&p->path);
+    clear_path(&p->glyphs);
+    clear_path(&p->joined);
+    mem_free(p->stack);
+    mem_free(p->names);
+    mem_free(p);
+}
+
+// Whether this is the text of the page itself, or of a form that is read as a part of it.
+static inline bool page_text(const Parser *p) { return p->program == &p->scene->page; }
+
 static bool parse(Scene *s, Program *p, State initial, Obj streams);
+static bool read_text(Parser *p, Obj streams);
 static bool optional(Scene *s, Obj d, bool *visible);
+static bool promised(File *f, Obj resources, bool paper, int depth, int *left);
+static bool settle(Parser *p);
 
 struct FormCache {
     State initial;
@@ -219,13 +274,19 @@ static bool shown(Scene *s, Obj d, bool *visible)
 // another scale, and how deep in other forms such lines are looked after.
 enum { RESCALED = 1 << 14, FINE_DEPTH = 3 };
 
+// The innermost program that is still being read, and others around it.
+static Memo *unfinished(Scene *s)
+{
+    while (s->running && s->running->program.complete) s->running = s->running->outer;
+    return s->running;
+}
+
 // Find the program of an object that was run with the same resources from the
 // same state, or make room for a new one. A program that is still being read is
 // in the middle of itself. A page can draw one form in very many states.
 static Program *recall(Scene *s, Obj dict, Obj res, State *initial, bool pattern, bool *cycle)
 {
-    while (s->running && s->running->program.complete) s->running = s->running->outer;
-    for (const Memo *m = s->running; m; m = m->outer)
+    for (const Memo *m = unfinished(s); m; m = m->outer)
         if (m->program.object.id == dict.id) {
             *cycle = true;
             return NULL;
@@ -269,6 +330,7 @@ static Program *recall(Scene *s, Obj dict, Obj res, State *initial, bool pattern
             if (m->hash != hash || m->program.object.id != dict.id || m->program.pattern != pattern ||
                 m->program.resources.raw.data != res.raw.data)
                 continue;
+            if (s->depth + m->program.nested >= MAX_CALLS) continue;  // here not all that is in it can be there
             if (alike(&m->program, &m->initial, initial)) return &m->program;
             other = &m->program;
         }
@@ -289,12 +351,30 @@ static Program *recall(Scene *s, Obj dict, Obj res, State *initial, bool pattern
     return &m->program;
 }
 
-// The thinnest line of a program that is drawn in another one, with this matrix.
-static void thin_lines(Program *outer, const Program *inner, Matrix m)
+// What is seen of a program that is switched off, that lies in itself or too deep in
+// others: every viewer stops somewhere.
+static Program *nothing(Scene *s, bool pattern)
 {
-    if (!inner || !inner->thinnest) return;
-    double width = inner->thinnest * longest(m);
-    if (!outer->thinnest || width < outer->thinnest) outer->thinnest = fmax(width, 1e-300);
+    Program **p = s->empty + pattern;
+    if (!*p && (*p = take(&s->arena, 1, sizeof **p)))
+        **p = (Program){.box = {0, 0, 1, 1},
+                        .matrix = IDENTITY,
+                        .complete = true,
+                        .pattern = pattern,
+                        .group = !pattern,
+                        .dx = 1,
+                        .dy = 1};
+    return *p;
+}
+
+// A program is used in another one, with this matrix.
+static Program *nest(Program *outer, Program *p, Matrix m)
+{
+    if (!p || !p->first) return p;
+    if (outer->nested <= p->nested) outer->nested = p->nested + 1;
+    double width = p->thinnest * longest(m);
+    if (p->thinnest && (!outer->thinnest || width < outer->thinnest)) outer->thinnest = fmax(width, 1e-300);
+    return p;
 }
 
 // A Type 3 glyph that is more than one filled outline is a small program. It
@@ -305,8 +385,9 @@ static Program *glyph_program(Parser *parent, Obj dict, Matrix placed)
     Scene *s = parent->scene;
     const State *g = &parent->g;
     Obj res = font_resources(g->font);
-    if (missing(res)) res = parent->program->resources;
-    if (s->depth >= MAX_CALLS || (res.kind && res.kind != DICT) || g->fill.pattern || g->stroke.pattern) return NULL;
+    if (missing(res)) res = parent->resources;
+    if ((res.kind && res.kind != DICT) || g->fill.pattern || g->stroke.pattern) return NULL;
+    if (s->depth + 1 >= MAX_CALLS) return nothing(s, false);
     State initial = defaults();
     initial.fill.color = g->fill.color;
     initial.stroke.color = g->stroke.color;
@@ -319,10 +400,7 @@ static Program *glyph_program(Parser *parent, Obj dict, Matrix placed)
     initial.unit = s->depth < FINE_DEPTH ? g->unit * longest(placed) : 0;
     bool cycle = false;
     Program *p = recall(s, dict, res, &initial, false, &cycle);
-    if (!p || p->complete) {
-        thin_lines(parent->program, p, placed);
-        return p;
-    }
+    if (!p || p->complete) return nest(parent->program, p, placed);
     // The box in the font and in d1 does not clip. A hundred em is plenty.
     Matrix m = p->matrix = font_space(g->font);
     double far = 100 / fmax(fmax(fabs(m.a), fabs(m.b)), fmax(fabs(m.c), fabs(m.d)));
@@ -332,8 +410,7 @@ static Program *glyph_program(Parser *parent, Obj dict, Matrix placed)
     ++s->depth;
     bool valid = matrix_ok(m) && parse(s, p, initial, dict);
     --s->depth;
-    if (valid) thin_lines(parent->program, p, placed);
-    return valid ? p : NULL;
+    return valid ? nest(parent->program, p, placed) : NULL;
 }
 
 // How far a pen reaches from the line, in half widths: beyond one at square
@@ -375,29 +452,66 @@ static double pen_reach(Path path, Pen pen)
     return reach;
 }
 
+// The box of a mark in the space of its program, everything if it ends nowhere by itself.
+static Box mark_box(const Draw *d)
+{
+    if (d->kind == FORM && d->child) return mapped_box(concat(d->ctm, d->child->matrix), d->child->box);
+    if (d->kind == IMAGE) return mapped_box(d->ctm, (Box){0, 0, 1, 1});
+    if (d->kind != FILL && (d->kind != STROKE || !(d->pen.width > 0)))
+        return (Box){-INFINITY, -INFINITY, INFINITY, INFINITY};
+    Box b = {INFINITY, INFINITY, -INFINITY, -INFINITY};
+    for (int i = 0; i < d->path.n; ++i) {
+        Point q = map(d->ctm, d->path.v[i].p.x, d->path.v[i].p.y);
+        b = (Box){fmin(b.x0, q.x), fmin(b.y0, q.y), fmax(b.x1, q.x), fmax(b.y1, q.y)};
+    }
+    if (d->kind == STROKE && d->path.n) {
+        double r = .5 * (1 + 1e-9) * d->pen.width * pen_reach(d->path, d->pen);
+        double x = r * hypot(d->ctm.a, d->ctm.c), y = r * hypot(d->ctm.b, d->ctm.d);
+        b = (Box){b.x0 - x, b.y0 - y, b.x1 + x, b.y1 + y};
+    }
+    return b;
+}
+
 // Do all marks of a program lie within its box? Then the box clips nothing.
-// A shading ends nowhere by itself.
 static bool inside_box(const Program *p)
 {
-    for (const Draw *d = p->first; d; d = d->next) {
-        Box b = {INFINITY, INFINITY, -INFINITY, -INFINITY};
-        if (d->kind == FORM && d->child) b = mapped_box(concat(d->ctm, d->child->matrix), d->child->box);
-        else if (d->kind == IMAGE) b = mapped_box(d->ctm, (Box){0, 0, 1, 1});
-        else if (d->kind == FILL || (d->kind == STROKE && d->pen.width > 0)) {
-            for (int i = 0; i < d->path.n; ++i) {
-                Point q = map(d->ctm, d->path.v[i].p.x, d->path.v[i].p.y);
-                b = (Box){fmin(b.x0, q.x), fmin(b.y0, q.y), fmax(b.x1, q.x), fmax(b.y1, q.y)};
-            }
-            if (d->kind == STROKE && d->path.n) {
-                double r = .5 * (1 + 1e-9) * d->pen.width * pen_reach(d->path, d->pen);
-                double x = r * hypot(d->ctm.a, d->ctm.c), y = r * hypot(d->ctm.b, d->ctm.d);
-                b = (Box){b.x0 - x, b.y0 - y, b.x1 + x, b.y1 + y};
-            }
-            if (!d->path.n) continue;
-        } else return false;
-        if (!contains(p->box, b)) return false;
-    }
+    for (const Draw *d = p->first; d; d = d->next)
+        if (!contains(p->box, mark_box(d))) return false;
     return true;
+}
+
+// The part of the box of a program that its marks can reach.
+static Box extent(const Program *p, int *left)
+{
+    enum { CLIPS = 16 };
+    Box all = {INFINITY, INFINITY, -INFINITY, -INFINITY};
+    for (const Draw *d = p->first; d; d = d->next) {
+        if (--*left < 0) return p->box;
+        Box b = d->kind == FORM && d->child ? mapped_box(concat(d->ctm, d->child->matrix), extent(d->child, left))
+                                            : mark_box(d);
+        b = intersect(b, p->box);
+        const Clip *c = d->clip;
+        for (int n = 0; c && n < CLIPS; ++n, c = c->parent) {
+            Box cut = {INFINITY, INFINITY, -INFINITY, -INFINITY};
+            for (int i = 0; i < c->path.n; ++i) {
+                Point q = map(c->ctm, c->path.v[i].p.x, c->path.v[i].p.y);
+                cut = hull(cut, (Box){q.x, q.y, q.x, q.y});
+            }
+            b = intersect(b, cut);
+        }
+        if (nonempty(b)) all = hull(all, b);
+    }
+    return all;
+}
+
+// The box of a cell can be many steps wide although there is little in it. All
+// copies that reach a place are painted there, so it is made as small as possible.
+static void tighten(Program *p)
+{
+    int left = 65536;
+    if (p->box.x1 - p->box.x0 <= p->dx * (1 + 1e-6) && p->box.y1 - p->box.y0 <= p->dy * (1 + 1e-6)) return;
+    Box b = extent(p, &left);
+    if (nonempty(b)) p->box = b;
 }
 
 // Whether the copies of a cell, each cut to its box, leave no place of the plane in
@@ -462,11 +576,39 @@ static bool figures(File *f, Obj v, double *out, int n)
     return true;
 }
 
-static Program *nothing(Scene *s, Obj dict)
+// The matrix and the box of a form or pattern. False if it has no box.
+static bool frame(File *file, Obj dict, Matrix *m, Box *box)
 {
-    Program *p = take(&s->arena, 1, sizeof *p);
-    if (p) *p = (Program){.object = dict, .complete = true};
-    return p;
+    enum { WIDE = 1000000 };
+    double v[6];
+    *m = figures(file, get(file, dict, "Matrix"), v, 6) ? (Matrix){v[0], v[1], v[2], v[3], v[4], v[5]} : IDENTITY;
+    bool given = figures(file, get(file, dict, "BBox"), v, 4);
+    *box = given ? (Box){fmin(v[0], v[2]), fmin(v[1], v[3]), fmax(v[0], v[2]), fmax(v[1], v[3])}
+                 : (Box){-WIDE, -WIDE, WIDE, WIDE};
+    return given;
+}
+
+// A pattern lies in the space of the text that chose it (ISO 32000-1, 8.7.3.1), also where a form paints with it.
+static bool stay(Parser *p, Ink *ink, Moved *last, Matrix place)
+{
+    const Matrix none = IDENTITY;
+    Matrix back;
+    if (!ink->pattern) return true;
+    if (p->scene->depth + 1 + ink->pattern->nested >= MAX_CALLS) {
+        ink->pattern = nothing(p->scene, true);
+        return ink->pattern != NULL;
+    }
+    if (!memcmp(&place, &none, sizeof none) || !invert(place, &back)) return true;
+    if (last->of != ink->pattern || memcmp(&last->place, &place, sizeof place)) {
+        Program *own = take(&p->scene->arena, 1, sizeof *own);
+        if (!own) return false;
+        *own = *ink->pattern;
+        own->matrix = concat(back, own->matrix);
+        own->thinnest *= longest(back);
+        *last = (Moved){ink->pattern, place, own};
+    }
+    ink->pattern = last->is;
+    return true;
 }
 
 static Program *read_subprogram(Parser *parent, Obj dict, const Ink *color, bool mask);
@@ -475,8 +617,7 @@ static Program *read_subprogram(Parser *parent, Obj dict, const Ink *color, bool
 static Program *subprogram(Parser *parent, Obj dict, const Ink *color, bool mask)
 {
     Program *p = read_subprogram(parent, dict, color, mask);
-    thin_lines(parent->program, p, color ? IDENTITY : parent->g.ctm);
-    return p;
+    return nest(parent->program, p, color ? IDENTITY : parent->g.ctm);
 }
 
 static Program *read_subprogram(Parser *parent, Obj dict, const Ink *color, bool mask)
@@ -484,8 +625,9 @@ static Program *read_subprogram(Parser *parent, Obj dict, const Ink *color, bool
     bool pattern = color != NULL, visible = false;
     Scene *s = parent->scene;
     File *file = s->file;
-    if (dict.kind != DICT || !dict.id || s->depth >= MAX_CALLS || !shown(s, dict, &visible)) return NULL;
-    if (!visible) return pattern || mask ? NULL : nothing(s, dict);
+    if (dict.kind != DICT || !dict.id || !shown(s, dict, &visible)) return NULL;
+    if (s->depth + 1 >= MAX_CALLS) return nothing(s, pattern);
+    if (!visible) return pattern || mask ? NULL : nothing(s, false);
     Obj group = get(file, dict, "Group");
     if (!name(get(file, group, "S"), "Transparency")) group = (Obj){0};
     State initial = (pattern || mask) ? defaults() : parent->g;
@@ -498,7 +640,15 @@ static Program *read_subprogram(Parser *parent, Obj dict, const Ink *color, bool
         initial.fill.color = initial.stroke.color = color->color;
         initial.fill_space = initial.stroke_space = RGB;
     }
-    initial.ctm = IDENTITY;
+    if (initial.fill.pattern || initial.stroke.pattern) {
+        Matrix m;
+        Box box;
+        frame(file, dict, &m, &box);
+        m = concat(initial.ctm, m);
+        if (!stay(parent, &initial.fill, parent->moved, m) || !stay(parent, &initial.stroke, parent->moved + 1, m))
+            return NULL;
+    }
+    initial.ctm = pattern ? parent->base : IDENTITY;
     initial.clip = NULL;
     initial.lent = pattern || mask || !missing(group) ? 0 : lend(parent, false);
     // What a group is drawn with applies to it as a whole.
@@ -512,7 +662,7 @@ static Program *read_subprogram(Parser *parent, Obj dict, const Ink *color, bool
     if (s->depth >= FINE_DEPTH) initial.unit = 0;
     else initial.unit = pattern ? parent->g.unit : parent->g.unit * longest(parent->g.ctm);
     Obj res = get(file, dict, "Resources");
-    if (res.kind != DICT) res = parent->program->resources;
+    if (res.kind != DICT) res = parent->resources;
     FormCache *entry = s->forms ? *s->forms : NULL;
     if (entry && !s->depth && !mask && !pattern && entry->program.object.id == dict.id &&
         entry->program.resources.raw.data == res.raw.data && alike(&entry->program, &entry->initial, &initial)) {
@@ -521,16 +671,11 @@ static Program *read_subprogram(Parser *parent, Obj dict, const Ink *color, bool
     bool cycle = false;
     Program *p = recall(s, dict, res, &initial, pattern, &cycle);
     // A form that draws itself stops there. The others do the same.
-    if (!p && cycle && !pattern && !mask) return nothing(s, dict);
+    if (!p && cycle && !pattern && !mask) return nothing(s, false);
     if (!p || p->complete) return p;
-    enum { WIDE = 1000000 };
-    double v[6];
-    p->matrix = figures(file, get(file, dict, "Matrix"), v, 6) ? (Matrix){v[0], v[1], v[2], v[3], v[4], v[5]}
-                                                               : IDENTITY;
-    if (figures(file, get(file, dict, "BBox"), v, 4))
-        p->box = (Box){fmin(v[0], v[2]), fmin(v[1], v[3]), fmax(v[0], v[2]), fmax(v[1], v[3])};
-    else if (pattern) return NULL;
-    else p->box = (Box){-WIDE, -WIDE, WIDE, WIDE};
+    if (!frame(file, dict, &p->matrix, &p->box) && pattern) return NULL;
+    if (pattern) p->matrix = concat(parent->base, p->matrix);
+    initial.ctm = IDENTITY;
     if (!nonempty(p->box) || !matrix_ok(p->matrix)) {
         // An empty box clips everything. Nothing of such a form is seen, and
         // whatever it leaves unfinished ends with it.
@@ -566,14 +711,14 @@ static Program *read_subprogram(Parser *parent, Obj dict, const Ink *color, bool
     if (!valid) return NULL;
     p->knockout = p->knockout && !hiding(file, p, 0, &left);
     p->inside = !pattern && !mask && inside_box(p);
+    if (pattern) tighten(p);
     p->solid = pattern && solid_cell(p);
     return mask ? p : remember_form(s, initial, p);
 }
 
 // The marks of the page can be painted before the end is read. Those of a form or
 // of a pattern stay, since it can be used again.
-static inline Arena *marks(const Parser *p)
-{ return p->program == &p->scene->page ? &p->scene->marks : &p->scene->arena; }
+static inline Arena *marks(const Parser *p) { return page_text(p) ? &p->scene->marks : &p->scene->arena; }
 
 static bool boxed(Parser *p, const Clip *clip)
 {
@@ -621,6 +766,260 @@ static bool fence_polygon(Fence *f, const Clip *c)
     return n > 2;
 }
 
+// Where something can be seen at all: in the pixels of a page, or within the box of
+// another program, whose place is not known yet.
+static bool on_page(const Parser *p) { return p->program == &p->scene->page || p->program == &p->scene->notes; }
+
+static Box visible(const Parser *p, const Clip *clip)
+{
+    if (clip) return clip->seen;
+    return on_page(p) ? (Box){0, 0, p->scene->width, p->scene->height} : p->program->box;
+}
+
+// The box around a clip and what is seen through it, which are whole pixels if it is upright.
+static bool clip_boxes(const Parser *p, Path path, Matrix ctm, Box *tight, Box *seen)
+{
+    const Matrix m = on_page(p) ? concat(p->scene->page.matrix, ctm) : ctm;
+    Box b;
+    const bool upright = matrix_ok(m) && axial(m) && path_box(path, &b);
+    *tight = upright ? mapped_box(m, b) : outline_box(path, m);
+    *seen = upright && on_page(p) ? touched(*tight) : *tight;
+    return upright;
+}
+
+static Clip *new_clip(Parser *p, const Clip *around, Path path, Matrix ctm, bool even, bool shown)
+{
+    Clip *clip = take(marks(p), 1, sizeof *clip);
+    if (!clip) return NULL;
+    Box tight, seen;
+    (void)clip_boxes(p, path, ctm, &tight, &seen);
+    *clip = clip_within(around, path, ctm, even);
+    clip->shown = shown;
+    clip->seen = intersect(visible(p, around), seen);
+    clip->tight = intersect(around ? around->tight : visible(p, NULL), tight);
+    return clip;
+}
+
+// A side so close to the border of a pixel does not change its colour.
+static Box shrunk(const Parser *p, Box b)
+{
+    const double w = b.x1 - b.x0, h = b.y1 - b.y0;
+    const double x = on_page(p) ? fmin(1e-4, .1 * w) : 1e-12 * w, y = on_page(p) ? fmin(1e-4, .1 * h) : 1e-12 * h;
+    return (Box){b.x0 + x, b.y0 + y, b.x1 - x, b.y1 - y};
+}
+
+// Whether a clip takes nothing from what can be seen. Where the pixels lie in a form is not known
+// yet: there a slanted side could shade one that the box of the form shows whole, so that only an
+// upright clip counts. A long stack has upright clips cut as exactly as others.
+static bool cuts_nothing(const Parser *p, Path path, Matrix ctm, bool even)
+{
+    const Clip *c = p->g.clip;
+    const Box all = visible(p, c), exact = c ? c->tight : all, inside = shrunk(p, all);
+    Box tight, seen;
+    const bool upright = clip_boxes(p, path, ctm, &tight, &seen);
+    if (!nonempty(all) || !contains(seen, inside)) return false;
+    if (upright) return contains(tight, shrunk(p, exact));
+    return on_page(p) && surrounds(path, concat(p->scene->page.matrix, ctm), even, inside);
+}
+
+// Cut what follows. A clip that takes nothing is left out: without it more marks can be painted
+// together. All points of an outline are looked at only here, once for each that is read.
+static bool add_clip(Parser *p, Path path, Matrix ctm, bool even, bool shown)
+{
+    path = without_points(path);
+    if (cuts_nothing(p, path, ctm, even)) return true;
+    Clip *clip = new_clip(p, p->g.clip, path, ctm, even, shown || (p->g.clip && p->g.clip->shown));
+    if (clip) p->g.clip = clip;
+    return clip != NULL;
+}
+
+static bool outline(Arena *a, Box b, Path *path)
+{
+    Vertex *v = take(a, 5, sizeof *v);
+    if (!v) return false;
+    v[0] = (Vertex){{b.x0, b.y0}, MOVE};
+    v[1] = (Vertex){{b.x1, b.y0}, LINE};
+    v[2] = (Vertex){{b.x1, b.y1}, LINE};
+    v[3] = (Vertex){{b.x0, b.y1}, LINE};
+    v[4] = (Vertex){{b.x0, b.y0}, CLOSE};
+    *path = (Path){v, 5};
+    return true;
+}
+
+// Whether the text of a form is long, or that of one among its resources. One that every page of a
+// document shows is short, see remember_form().
+static bool extensive(File *file, Obj form, Obj around, int depth)
+{
+    enum { DEEP = 8, MANY = 256 };
+    static char yes, no;
+    if (get(file, form, "Length").num >= MIN_LONG) return true;
+    const char *before = file_note(file, form, NULL);
+    if (before || depth == DEEP) return before == &yes;
+    file_note(file, form, &no);  // for one that contains itself
+    Obj res = get(file, form, "Resources");
+    if (res.kind != DICT) res = around;
+    Lexer list = elements(get(file, res, "XObject"));
+    for (int i = 0; i < MANY && token(&list).kind == NAME; ++i) {
+        Obj v = resolve(file, object(&list));
+        if (!name(get(file, v, "Subtype"), "Form") || !extensive(file, v, res, depth + 1)) continue;
+        file_note(file, form, &yes);
+        return true;
+    }
+    return false;
+}
+
+// Whether the text can name this object more than once: names that share a place in the table are
+// taken for one. If the end is not at hand yet, or is far away, the answer is yes, too.
+static bool comes_again(Parser *p, Obj key)
+{
+    enum { PLACES = 1 << 12, MOST = 4 << 20 };
+    const size_t place = name_hash(key, 0) % PLACES;
+    if (!p->names) {
+        if (!p->ending || p->rest.len > MOST || !(p->names = mem_zero(PLACES, 1))) return true;
+        p->names[place] = 1;
+        Lexer s = lexer(p->rest);
+        while (s.p < s.end && (s.p = memchr(s.p, '/', (size_t)(s.end - s.p)))) {
+            const Byte *from = s.p++;
+            while (s.p < s.end && !delim(*s.p)) ++s.p;
+            const Obj next = {.raw = {from, (size_t)(s.p - from)}, .kind = NAME};
+            Byte *times = p->names + name_hash(next, 0) % PLACES;
+            if (*times < 2) ++*times;
+        }
+    }
+    return p->names[place] > 1;
+}
+
+// Whether the marks of a group look the same without it. Those of a knockout group do if each hides
+// what lies below it. Those of an isolated one if none is blended with that, or if an opaque rectangle
+// covers all that is seen of it.
+static bool changes_nothing(const Parser *p)
+{
+    const Matrix page = p->scene->page.matrix;
+    const Clip *around = p->outer->g.clip;
+    const Program own = {.first = p->below ? p->below->next : p->program->first};
+    int left = INT_MAX;
+    if (p->knockout && !hiding(p->scene->file, &own, 0, &left)) return false;
+    for (const Draw *d = own.first; d && p->isolated; d = d->next) {
+        const Program *child = d->child, *pattern = d->ink.pattern;
+        if (d->ink.mode != NORMAL || (pattern && pattern->mingles) || (child && child->mingles && !child->isolated))
+            return false;
+        Box b;
+        bool whole = d->kind == FILL && plain(d->ink) && axial(concat(page, d->ctm)) && path_box(d->path, &b) &&
+                     contains(clip_area(concat(page, d->ctm), b), p->seen);
+        const Clip *c = d->clip;
+        for (; whole && c && c != around; c = c->parent)
+            whole = axial(concat(page, c->ctm)) && path_box(c->path, &b) &&
+                    contains(clip_area(concat(page, c->ctm), b), p->seen);
+        if (whole && c == around) break;
+    }
+    return true;
+}
+
+// Reads the text of a form as a part of the one around it: 1 if that is done, -1 if it cannot be read,
+// and 0 if it is a group for which it is not the same. Then its marks are gone again.
+static int read_within(Parser *p, Obj form, bool lengthy)
+{
+    Scene *s = p->scene;
+    Parser *outer = p->outer;
+    const Painter painter = s->painter;
+    const Program before = s->page;
+    const int parts = s->parts;
+    const bool special = p->isolated || p->knockout;
+    int left = 256;
+    if (special && !promised(s->file, p->resources, false, 0, &left)) s->painter.paint = NULL;
+    Memo memo = {.outer = unfinished(s), .program = {.object = form}};
+    s->running = &memo;
+    p->palette = outer->palette;
+    p->layered = outer->layered;
+    p->letter_batches = outer->letter_batches;
+    // The threads that prepare what comes next around it are needed here.
+    bool reading = lengthy && pause_brief(file_pool(s->file));
+    bool ok = read_text(p, form);
+    if (reading) begin_brief(file_pool(s->file));
+    outer->palette = p->palette;
+    outer->layered = p->layered;
+    outer->letter_batches = p->letter_batches;
+    s->running = memo.outer;
+    if (special) s->painter = painter;
+    if (!ok || !special || changes_nothing(p)) return ok ? 1 : -1;
+    if (s->parts != parts) {
+        s->misled = true;
+        return -1;
+    }
+    s->page = before;
+    if (before.last) before.last->next = NULL;
+    return 0;
+}
+
+// Reads a form as if its text stood here: 1 if that is done, 0 if the form has to be a mark of its
+// own, -1 if it cannot be read. The marks of a plain form are marks like any other. Those of a group
+// are painted one after the other as well (ISO 32000-1, 11.4), if it is drawn as it is, or on nothing,
+// and changes_nothing(). So the page is painted like one without the form: with the others under the same
+// clip, and if the text is long several marks at a time, and while the next ones are read. A form that
+// is drawn many times is read once. An annotation has no name for its form.
+static int read_here(Parser *outer, Obj form, const Obj *key)
+{
+    enum { MOST = 1024 };
+    Scene *s = outer->scene;
+    File *file = s->file;
+    const State *g = &outer->g;
+    if (s->closed || !page_text(outer) || !form.id || s->depth + 1 >= MAX_CALLS) return 0;
+    if (s->opened && s->opened->before >= MOST && get(file, form, "Length").num < MIN_LONG) return 0;
+    const bool lengthy = extensive(file, form, outer->resources, 0);
+    if (!lengthy && key && comes_again(outer, *key)) return 0;
+    const Obj own = get(file, form, "Group"), res = get(file, form, "Resources");
+    const bool group = name(get(file, own, "S"), "Transparency"), isolated = group && word(get(file, own, "I"), "true"),
+               knockout = group && word(get(file, own, "K"), "true"), first = !s->page.first && !s->parts && !s->dusty;
+    if (g->fill.mask || (group && (g->fill.alpha != 1 || (g->fill.mode != NORMAL && !first)))) return 0;
+    Matrix m;
+    Box box;
+    frame(file, form, &m, &box);
+    State inner = *g;
+    inner.ctm = concat(g->ctm, m);
+    if (!nonempty(box) || !matrix_ok(m) || !matrix_ok(inner.ctm)) return 0;
+    Path edge;
+    if (!outline(marks(outer), box, &edge)) return -1;
+    Box tight, seen;
+    (void)clip_boxes(outer, edge, inner.ctm, &tight, &seen);
+    seen = intersect(visible(outer, g->clip), seen);
+    if (!nonempty(seen)) return 1;
+    for (const Memo *memo = unfinished(s); memo; memo = memo->outer)
+        if (memo->program.object.id == form.id) return 1;  // it stops there
+    Opened *opened = s->opened;
+    while (opened && opened->id != form.id) opened = opened->next;
+    // One that is used again is kept, unless it is too long for that.
+    if (opened && opened->text < MAX_KEPT) return 0;
+    if (!opened) {
+        if (!(opened = take(&s->arena, 1, sizeof *opened))) return -1;
+        *opened = (Opened){s->opened, form.id, s->opened ? s->opened->before + 1 : 0, 0};
+        s->opened = opened;
+    }
+    if (group) {
+        inner.fill.alpha = inner.stroke.alpha = 1;
+        inner.fill.mode = inner.stroke.mode = NORMAL;
+    }
+    // What an annotation blends is blended with the paper, too.
+    const bool special = isolated || knockout || !key;
+    if (special && s->dusty && !settle(outer)) return -1;
+    const size_t decoded = s->decoded;
+    ++s->depth;
+    Parser *p = parser(s, outer->program, res.kind == DICT ? res : outer->resources, inner);
+    int done = -1;
+    if (p) {
+        p->outer = outer;
+        p->isolated = isolated || !key;
+        p->knockout = knockout;
+        p->below = s->page.last;
+        p->seen = seen;
+        p->base = inner.ctm;
+        if (add_clip(p, edge, inner.ctm, false, false)) done = read_within(p, form, lengthy);
+        parser_drop(p);
+    }
+    --s->depth;
+    opened->text = s->decoded - decoded;
+    return done;
+}
+
 // Programs often frame a mark, like a turned line of text, with a slanted box
 // that it does not touch. Without this clip it can be painted with its
 // neighbours. A mark reaches beyond its outline by `reach` in its own space.
@@ -652,13 +1051,10 @@ static Clip *needed(Parser *p, Path path, Matrix m, double reach)
         f->rest = ok ? (Clip *)(uintptr_t)chain[last]->parent : NULL;
         for (int i = last; ok && i--;)
             if (!slanted[i]) {
-                Clip *c = take(marks(p), 1, sizeof *c);
-                if (!c) ok = false;
-                else {
-                    *c = *chain[i];
-                    c->parent = f->rest;
-                    f->rest = c;
-                }
+                const Clip *c = chain[i];
+                Clip *own = new_clip(p, f->rest, c->path, c->ctm, c->even, c->shown);
+                ok = own != NULL;
+                if (ok) f->rest = own;
             }
         if (!ok) f->n = 0;
     }
@@ -704,7 +1100,7 @@ static Draw *emit_into(Parser *p, Program *program, DrawKind kind)
     // Text that is painted and is a clip then has the same edges twice, and its
     // colour shines through what lies in the clip. fallback.c draws that finer.
     if (++s->nodes > MAX_DRAWS || (p->g.clip && p->g.clip->shown)) return NULL;
-    if (s->dusty && !s->depth && !settle(p)) return NULL;
+    if (s->dusty && page_text(p) && !settle(p)) return NULL;
     Draw *op = take(marks(p), 1, sizeof *op);
     if (!op) return NULL;
     if (!p->g.clip) p->layered = false;
@@ -715,16 +1111,16 @@ static Draw *emit_into(Parser *p, Program *program, DrawKind kind)
                  .ink = kind == STROKE ? p->g.stroke : p->g.fill,
                  .pen = p->g.pen};
     if (kind == STROKE && op->pen.width > 0 && p->g.unit > 0) {
-        double scale = longest(op->ctm), width = op->pen.width * scale;
+        double width = op->pen.width * longest(op->ctm);
         Program *own = p->program;
         if (!own->thinnest || width < own->thinnest) own->thinnest = fmax(width, 1e-300);
-        op->pen.width = visible_width(op->pen.width, scale * p->g.unit);
     }
     if (kind == FORM || kind == SHADING) op->ink.pattern = NULL;
-    const Program *pattern = op->ink.pattern;
+    const Program *pattern = nest(program, op->ink.pattern, IDENTITY);  // it may come from outside
     if (kind == SHADING || kind == IMAGE || op->ink.mask || (pattern && (pattern->shading.kind || pattern->rich)))
         program->rich = true;
     if (op->ink.mode != NORMAL) program->blends = p->program->blends = true;
+    if (op->ink.mode != NORMAL || (pattern && pattern->mingles)) program->mingles = p->program->mingles = true;
     if (program->last) program->last->next = op;
     else program->first = op;
     program->last = op;
@@ -732,6 +1128,42 @@ static Draw *emit_into(Parser *p, Program *program, DrawKind kind)
 }
 
 static Draw *emit(Parser *p, DrawKind kind) { return emit_into(p, p->program, kind); }
+
+// Give a fine stroke a pen that leaves a trace. How wide that is depends on the
+// length of each part of the path. Unlike ones go into strokes of their own.
+static bool show_line(Parser *p, Program *target, Draw *op)
+{
+    enum { STEPS = 16 };
+    const double scale = longest(op->ctm) * p->g.unit, width = op->pen.width;
+    if (!fine_lines(op->path, width, scale)) return true;
+    for (Path all = op->path;;) {
+        Vertex *some = NULL;
+        int like = 0, step = 0;
+        for (bool sort = false;; sort = true) {
+            int rest = like, n = 0;
+            for (int i = 0, next; i < all.n; i = next) {
+                for (next = i + 1; next < all.n && all.v[next].verb != MOVE; ++next) {}
+                const double length = scale * path_extent((Path){all.v + i, next - i});
+                const int here = (int)(fmin(1, length / THINNEST) * STEPS);
+                if (!i) step = here;
+                if (sort) memcpy(some + (here == step ? n : rest), all.v + i, (size_t)(next - i) * sizeof *some);
+                *(here == step ? &n : &rest) += next - i;
+            }
+            like = n;
+            if (sort || like == all.n) break;
+            if (!(some = take(marks(p), all.n, sizeof *some))) return false;
+        }
+        op->pen.width = visible_width(width, scale, step * THINNEST / STEPS);
+        if (!some) return true;
+        op->path = (Path){some, like};
+        Draw *more = emit_into(p, target, STROKE);
+        if (!more) return false;
+        *more = *op;
+        more->next = NULL;
+        all = more->path = (Path){some + like, all.n - like};
+        op = more;
+    }
+}
 
 static bool emit_points(Parser *p, PointRun *run, bool stroke)
 {
@@ -741,7 +1173,7 @@ static bool emit_points(Parser *p, PointRun *run, bool stroke)
     if (last != p->loose) p->loosened = 0;
     const int n = points_joined(run, p->g.pen.width) ? 0 : points_count(run, FEW - p->loosened);
     const bool fits = points_fit(run, concat(p->program->matrix, p->g.ctm), p->g.pen);
-    if (!n && !fits && !s->depth && !p->partial && !p->chunk) {
+    if (!n && !fits && page_text(p) && !p->partial && !p->chunk) {
         s->oversized = true;
         return false;
     }
@@ -755,8 +1187,10 @@ static bool emit_points(Parser *p, PointRun *run, bool stroke)
     }
     while (run) {
         Draw *d = emit(p, stroke ? STROKE : FILL);
-        if (!d || !points_next(marks(p), &run, &d->path, &d->pen, &d->ink.color)) return false;
-        p->loose = d;
+        if (!d || !points_next(marks(p), &run, &d->path, &d->pen, &d->ink.color) ||
+            (stroke && !show_line(p, p->program, d)))
+            return false;
+        p->loose = p->program->last;
     }
     p->loosened += n;
     return true;
@@ -767,6 +1201,17 @@ static void as_it_is(Draw *form)
 {
     form->ink.mode = NORMAL;
     form->ink.alpha = form->stroke_alpha = 1;
+}
+
+// What matters of the marks in a form for the program that draws it.
+static void take_in(Program *p, const Draw *form)
+{
+    const Program *child = form->child;
+    if (child->rich || form->ink.alpha != 1 || form->stroke_alpha != 1) p->rich = true;
+    // What an isolated group blends stays within it.
+    if (child->blends && !child->isolated) p->blends = true;
+    if (child->mingles && !child->isolated) p->mingles = true;
+    if (child->lending && !child->group) p->lending = true;
 }
 
 // A page asks for the same few resources again and again, and each time their
@@ -807,7 +1252,7 @@ static bool absent(Parser *p, const char *kind, Obj key)
     if (key.kind != NAME) return false;
     s->forms = NULL;  // another page can have the name
     for (int i = 0; i <= s->depth; ++i) {
-        Obj v = named(s, s->open[i]->resources, kind, key);
+        Obj v = named(s, *s->open[i], kind, key);
         if (missing(v)) continue;
         if (strcmp(kind, "XObject") || name(field(v, "Subtype"), "Image")) return false;
         Program *form = subprogram(p, v, NULL, false);
@@ -869,6 +1314,7 @@ static Program *paired_group(Parser *p)
                        .group = true,
                        .knockout = true,
                        .isolated = isolate};
+    if (!p->program->nested) p->program->nested = 1;
     *call = (Draw){.kind = FORM, .ctm = IDENTITY, .child = group, .ink = {.alpha = 1}, .stroke_alpha = 1};
     return group;
 }
@@ -895,6 +1341,9 @@ static bool long_curve_miter(Path path, Pen pen)
 
 static int paint_now(Parser *p);
 
+// Whether marks can be painted before all of the page is read.
+static bool in_parts(const Scene *s) { return s->painter.paint && (!s->waits || s->decoded > LONG_TEXT); }
+
 static bool in_window(Parser *p)
 {
     const Scene *s = p->scene;
@@ -908,20 +1357,25 @@ static bool in_window(Parser *p)
 }
 
 // A page with very many tiny marks in a row has the next ones painted while it
-// is read. They leave nothing behind, neither here nor in a list. First the
-// question whether these marks may go that way: 1 if so, -1 after an error.
+// is read. They leave nothing behind, neither here nor in a list. Since this way
+// knows no less than an eighth of a pixel, there have to be far more in a form,
+// which is mostly a figure with fine lines. First the question whether these marks
+// may go that way: 1 if so, -1 after an error.
 static int tiny_run(Parser *p, const Ink *ink, int count)
 {
-    enum { ENOUGH = 512 };
+    enum { ENOUGH = 512, VERY_MANY = 1 << 17 };
     Scene *s = p->scene;
     if (ink->mode != NORMAL || ink->mask || ink->pattern || !(ink->alpha > 0)) return 0;
+    for (const Parser *q = p; q && ink->alpha != 1; q = q->outer)
+        if (q->knockout) return 0;
     if (!in_window(p)) return 0;
     if (s->dusty) return 1;
     if (!count) {
         p->tiny = 0;
         return 0;
     }
-    if ((p->tiny += count) < ENOUGH) return 0;
+    s->tiny += count;
+    if ((p->tiny += count) < ENOUGH || (p->outer && s->tiny < VERY_MANY)) return 0;
     if (!s->dust && !(s->dust = dust_new(s->width, s->height))) {
         s->painter.paint = NULL;
         return 0;
@@ -932,7 +1386,7 @@ static int tiny_run(Parser *p, const Ink *ink, int count)
 static bool tiny_page(const Parser *p, Path path)
 {
     const Scene *s = p->scene;
-    return s->painter.paint && !s->depth && !s->fragments && p->program == &s->page && !p->hidden && path.n;
+    return in_parts(s) && page_text(p) && !s->flowing && !p->hidden && path.n;
 }
 
 // A compound of small overlapping boxes can contain slivers or
@@ -973,7 +1427,7 @@ static int tiny(Parser *p, Path path, bool even, int *way)
             }
         if (n < path.n) count = count < 2 ? 0 : (int)((double)count / n * path.n);
     }
-    if (!way && count && path.n >= 8 && path.n <= FEW && axial(m) && crossed_boxes(path)) {
+    if (!way && count && (path.n > FEW ? dust_dense(path, m) : path.n >= 8 && axial(m) && crossed_boxes(path))) {
         p->tiny = 0;
         return 0;
     }
@@ -1025,12 +1479,18 @@ static int filled(Lexer s)
 // the rare other case the page is read again with all paths whole.
 static int spill(Parser *p, Lexer text)
 {
+    enum { SHORT = 1 << 25 };
     Scene *s = p->scene;
     Builder *b = &p->path;
-    if (p->parted == STAYS || s->painter.whole) return 0;
+    if (p->parted == STAYS || s->painter.whole || s->flowing) return 0;
     int n = b->v[b->n - 1].verb == CLOSE ? b->n : b->first;
-    int fill = p->pending_clip || p->text ? 0 : filled(text);
+    // Once its first marks are painted that is settled.
+    int fill = p->parted == PARTS ? 1 : p->pending_clip || p->text ? 0 : filled(text);
     if (fill < 0) fill = p->partial;
+    // What the other painters can hold and should have.
+    if (fill && !p->parted && !p->partial && text.end - text.p < SHORT &&
+        dust_dense((Path){b->v, n}, concat(p->program->matrix, p->g.ctm)))
+        fill = 0;
     if (!p->parted) p->way = 0;
     int done = fill && n ? tiny(p, (Path){b->v, n}, false, &p->way) : 0;
     if (done > 0) {
@@ -1083,7 +1543,7 @@ static bool finish_path(Parser *p, bool fill, bool even, bool stroke)
         bool dim = p->g.stroke.alpha != 1 || p->g.lent;
         // Pattern strokes use stroke_outline, which now preserves the
         // endpoint tangents of undashed cubics through flatten_pen.
-        if (stroke && !p->g.stroke.pattern && (dim || p->scene->depth) && long_curve_miter(path, p->g.pen)) {
+        if (stroke && !p->g.stroke.pattern && (dim || !page_text(p)) && long_curve_miter(path, p->g.pen)) {
             if (dim) return false;
             p->program->lending = true;
         }
@@ -1103,15 +1563,13 @@ static bool finish_path(Parser *p, bool fill, bool even, bool stroke)
             Draw *op = emit_into(p, target, STROKE);
             if (!op) return false;
             op->path = path;
+            if (!show_line(p, target, op)) return false;
         }
     }
     if (p->pending_clip) {
         const Draw *last = p->program->last;
         if (last && last->clip == p->g.clip && !boxed(p, p->g.clip)) p->layered = true;
-        Clip *clip = take(marks(p), 1, sizeof *clip);
-        if (!clip || !path.n) return false;
-        *clip = (Clip){p->g.clip, path, p->g.ctm, p->pending_clip == 2, p->g.clip && p->g.clip->shown};
-        p->g.clip = clip;
+        if (!path.n || !add_clip(p, path, p->g.ctm, p->pending_clip == 2, false)) return false;
         p->pending_clip = 0;
     }
     return true;
@@ -1150,7 +1608,7 @@ static bool stroke_glyph(Parser *p, Program *target, Path path, Matrix text)
     Draw *op = emit_into(p, target, STROKE);
     if (!op) return false;
     op->path = (Path){v, path.n};
-    return true;
+    return show_line(p, target, op);
 }
 
 // Glyphs in one pattern are a single shape. Where they overlap, the nonzero rule
@@ -1161,8 +1619,9 @@ static bool show_joined(Parser *p)
     bool stroke = (p->g.text_mode & 3) == 1;
     Draw *op = ++p->patterned <= MAX_PATTERNED ? emit(p, stroke ? STROKE : FILL) : NULL;
     if (!op || !freeze(&p->joined, marks(p), &op->path)) return false;
-    if (!stroke) op->ctm = IDENTITY;
     p->joined.n = 0;
+    if (stroke) return show_line(p, p->program, op);
+    op->ctm = IDENTITY;
     return true;
 }
 
@@ -1229,7 +1688,7 @@ static bool letter(Parser *p, Program *target, Path path, const Stamp *stamp, Ma
     Scene *s = p->scene;
     Matrix device = concat(target->matrix, m);
     Draw *prev = target->last;
-    bool small = simple && target == &s->page && plain(p->g.fill) && !s->plain_paths && !s->fragments &&
+    bool small = simple && target == &s->page && plain(p->g.fill) && !s->plain_paths && !s->flowing &&
                  fabs(device.a) + fabs(device.c) <= 1 && fabs(device.b) + fabs(device.d) <= 1;
     if (!small || !prev || prev != p->last_letter || prev->clip != p->g.clip) p->short_run = 0;
     if (small && p->short_run >= 64) {
@@ -1307,12 +1766,10 @@ static bool show(Parser *p, Obj str)
                 if (op) {
                     op->resource = glyph.procedure;
                     op->child = child;
-                    if (child->rich) p->program->rich = true;
-                    if (child->blends) p->program->blends = true;
-                    if (child->lending) p->program->lending = true;
                     op->ctm = m;
                     op->stroke_alpha = p->g.fill.alpha;
                     if (inherited(p)) as_it_is(op);
+                    take_in(p->program, op);
                 }
             }
             if (glyph.path.n && !p->g.text_mode && !p->g.clip && mark_pattern_glyph(p->scene, p->program, p->g.fill)) {
@@ -1462,7 +1919,7 @@ static bool set_space(Parser *p, Obj space, bool stroke)
     ColorModel *model = NULL;
     if (!name(space, "DeviceGray") && !name(space, "DeviceRGB") && !name(space, "DeviceCMYK") &&
         !name(space, "Pattern"))
-        space = named(p->scene, p->program->resources, "ColorSpace", space);
+        space = named(p->scene, p->resources, "ColorSpace", space);
     // An array with nothing but a name, or but another array, stands for it.
     for (int i = 0; i < 4 && space.kind == ARRAY && !item(space, 1).kind; ++i)
         space = resolve(p->scene->file, item(space, 0));
@@ -1538,7 +1995,7 @@ static bool set_color(Parser *p, Obj *a, int n, bool stroke)
     if (space >= PATTERN && space < MODEL) {
         if (n < 1 || a[n - 1].kind != NAME) return false;
         int components = n - 1;
-        Obj pat = named(p->scene, p->program->resources, "Pattern", a[components]);
+        Obj pat = named(p->scene, p->resources, "Pattern", a[components]);
         File *file = p->scene->file;
         bool colorless = get(file, pat, "PatternType").num == 1 && get(file, pat, "PaintType").num == 2;
         // The color in front of a pattern is for one that has none itself.
@@ -1564,6 +2021,7 @@ static bool set_color(Parser *p, Obj *a, int n, bool stroke)
             if (g->shading.kind != DICT || !read_matrix(get(file, pat, "Matrix"), &g->matrix) ||
                 replaced(p, get(file, g->shading, "ColorSpace")))
                 return false;
+            g->matrix = concat(p->base, g->matrix);
             ink->pattern = g;
             return true;
         }
@@ -1912,7 +2370,7 @@ static void text_ahead(Parser *p, Obj name, Obj font)
         const Obj key = {.raw = {q, (size_t)(to - q)}, .kind = NAME};
         int i = 0;
         while (i < n && (v[i].name.len != key.raw.len || memcmp(v[i].name.data, q, key.raw.len))) ++i;
-        if (i == n) v[n++] = (Selected){key.raw, named(p->scene, p->program->resources, "Font", key)};
+        if (i == n) v[n++] = (Selected){key.raw, named(p->scene, p->resources, "Font", key)};
     }
     fonts_ahead(p->scene->fonts, p->scene->file, v, n, (Bytes){from, (size_t)(end - from)});
 }
@@ -1921,7 +2379,7 @@ static bool operate(Parser *p, Obj *a, int count, unsigned op)
 {
     State *g = &p->g;
     File *file = p->scene->file;
-    Obj res = p->program->resources;
+    Obj res = p->resources;
     Builder *b = &p->path;
     if (p->uncolored) switch (op) {
         // The glyph has the color of the text, and an image in it is a stencil.
@@ -2080,6 +2538,8 @@ static bool operate(Parser *p, Obj *a, int count, unsigned op)
         if (((image && !stencil) || shade) && replaced(p, inks)) return false;
         // A form without data draws nothing.
         if (!shade && !image && file_packed(file, v)) return true;
+        const int here = shade || image ? 0 : read_here(p, v, a);
+        if (here) return here > 0;
         Program *child = shade || image ? NULL : subprogram(p, v, NULL, false);
         if (!shade && !image && !child) return false;
         if (child && !child->first) return true;
@@ -2104,10 +2564,7 @@ static bool operate(Parser *p, Obj *a, int count, unsigned op)
         // The soft mask of a picture replaces that of the state.
         if (image && masked(file, v)) d->ink.mask = NULL;
         if (child && !child->group && inherited(p)) as_it_is(d);
-        if (child && child->rich) p->program->rich = true;
-        // What an isolated group blends stays within it.
-        if (child && child->blends && !child->isolated) p->program->blends = true;
-        if (child && child->lending && !child->group) p->program->lending = true;
+        if (child) take_in(p->program, d);
         return true;
     }
     case OP2('B', 'T'):
@@ -2123,11 +2580,9 @@ static bool operate(Parser *p, Obj *a, int count, unsigned op)
         if (p->clipping_text) {
             // A text object contributes one compound clip at ET. Taking
             // the intersection after each glyph would erase adjacent text.
-            Clip *c = take(marks(p), 1, sizeof *c);
             Path path;
-            if (!c || !p->glyphs.n || !freeze(&p->glyphs, marks(p), &path)) return false;
-            *c = (Clip){g->clip, path, IDENTITY, false, p->shown || (g->clip && g->clip->shown)};
-            g->clip = c;
+            if (!p->glyphs.n || !freeze(&p->glyphs, marks(p), &path) || !add_clip(p, path, IDENTITY, false, p->shown))
+                return false;
             p->clipping_text = p->shown = false;
             p->glyphs.n = 0;
         }
@@ -2274,46 +2729,68 @@ static Obj misread(Lexer *s)
     return (Obj){.raw = {start, (size_t)(s->p - start)}, .kind = KEYWORD};
 }
 
-// Whether the resources promise that no mark depends on the page as a whole. If they
-// do not say so or are wrong, it is drawn once more from the start.
-static bool independent(Scene *s)
+// Whether the resources promise that marks depend on nothing below them but its colours. If they do
+// not say so or are wrong, the page is drawn once more from the start, unless an opaque mark covers
+// it. On paper to multiply is the same as to paint, and a mask lets no more through than an opacity.
+static bool promised(File *f, Obj resources, bool paper, int depth, int *left)
 {
-    File *f = s->file;
-    int left = 256;
     for (int i = 0; i < 2; ++i) {
-        Obj d = get(f, s->page.resources, i ? "XObject" : "ExtGState");
+        Obj d = get(f, resources, i ? "XObject" : "ExtGState");
         if (d.kind != DICT) continue;
         Lexer e = elements(d);
         while (token(&e).kind == NAME) {
             Obj v = resolve(f, object(&e)), group = get(f, v, "Group"), mode = get(f, v, "BM"),
                 mask = get(f, v, "SMask");
-            if (!left-- || (i && !missing(group) && !word(get(f, group, "I"), "true")) ||
-                (!i && !missing(mode) && !name(mode, "Normal") && !name(mode, "Compatible")) ||
-                (!i && !missing(mask) && !name(mask, "None")))
+            if (--*left < 0 || (!i && !missing(mode) && !name(mode, "Normal") && !name(mode, "Compatible") &&
+                                !(paper && name(mode, "Multiply"))) ||
+                (!i && !paper && !missing(mask) && !name(mask, "None")))
+                return false;
+            // The marks of an open group are blended with what lies below it.
+            if (i && !missing(group) && !word(get(f, group, "I"), "true") &&
+                (depth == 8 || !promised(f, get(f, v, "Resources"), paper, depth + 1, left)))
                 return false;
         }
     }
     return true;
 }
 
-// Move the clips that are still in force. An old one with -1 points has moved.
+static bool independent(const Parser *p)
+{
+    for (; p; p = p->outer) {
+        int left = 256;
+        if (!promised(p->scene->file, p->resources, true, 0, &left)) return false;
+    }
+    return true;
+}
+
+// Move the clips that are still in force, from the outside in. An old one with -1 points
+// has moved, and so have those around it.
 static bool keep_clips(Arena *to, Clip **place)
 {
-    while (*place) {
-        Clip *old = *place;
-        if (old->path.n < 0) {
-            *place = (Clip *)(uintptr_t)old->parent;
-            return true;
+    Clip *inner = NULL, *kept = NULL;
+    for (Clip *c = *place, *next; c; c = next) {
+        next = (Clip *)(uintptr_t)c->parent;
+        if (c->path.n < 0) {
+            kept = next;
+            break;
         }
-        Clip *c = take(to, 1, sizeof *c);
+        c->parent = inner;
+        inner = c;
+    }
+    while (inner) {
+        Clip *old = inner, *c = take(to, 1, sizeof *c);
         Vertex *v = take(to, old->path.n, sizeof *v);
         if (!c || !v) return false;
-        *c = *old;
-        c->path.v = memcpy(v, old->path.v, (size_t)old->path.n * sizeof *v);
+        inner = (Clip *)(uintptr_t)old->parent;
+        memcpy(v, old->path.v, (size_t)old->path.n * sizeof *v);
+        *c = clip_within(kept, (Path){v, old->path.n}, old->ctm, old->even);
+        c->shown = old->shown;
+        c->seen = old->seen;
+        c->tight = old->tight;
         *old = (Clip){.parent = c, .path = {NULL, -1}};
-        *place = c;
-        place = (Clip **)(uintptr_t)&c->parent;
+        kept = c;
     }
+    *place = kept;
     return true;
 }
 
@@ -2335,29 +2812,10 @@ static void allow(Scene *s, size_t more)
     s->most = s->marks.held + s->batched + 4 * more;
 }
 
-// Let the marks so far be painted, and forget them: 1 if that is done, 0 if the page
-// has to be known as a whole, -1 if it cannot be drawn.
-static int paint_now(Parser *p)
+// Take along what a parser still needs of the marks on the page, and forget the rest.
+static bool let_marks_go(Parser *p, Arena *kept)
 {
-    Scene *s = p->scene;
-    bool reading = pause_brief(file_pool(s->file));
-    int done = s->parts || independent(s) ? s->painter.paint(s->painter.page, s) : 0;
-    if (reading) begin_brief(file_pool(s->file));
-    if (done < 0) return -1;
-    if (!done) {
-        s->painter.paint = NULL;
-        return s->parts ? -1 : 0;
-    }
-    ++s->parts;
-    Arena kept = {0};
-    bool ok = keep_clips(&kept, &p->g.clip) && keep_clips(&kept, &p->held);
-    for (int i = p->depth; ok && i--;) ok = keep_clips(&kept, &p->stack[i].clip);
-    batch_drop(s);
-    reset(&s->marks);
-    s->marks = kept;
-    s->page.first = s->page.last = NULL;
-    s->page.apart = false;
-    p->line = p->first_letter = p->last_letter = NULL;
+    p->below = p->line = p->first_letter = p->last_letter = NULL;
     p->tail = NULL;
     p->hand = NULL;
     p->seen_clip = NULL;
@@ -2366,6 +2824,41 @@ static int paint_now(Parser *p)
     p->resume = NULL;
     p->short_run = p->letter_batches = 0;
     p->loose = NULL;
+    bool ok = keep_clips(kept, &p->g.clip) && keep_clips(kept, &p->held);
+    for (int i = p->depth; ok && i--;) ok = keep_clips(kept, &p->stack[i].clip);
+    return ok;
+}
+
+// Let the marks so far be painted, and forget them: 1 if that is done, 0 if the page
+// has to be known as a whole, -1 if it cannot be drawn.
+static int paint_now(Parser *p)
+{
+    Scene *s = p->scene;
+    for (const Parser *q = p; q; q = q->outer)
+        if ((q->isolated || q->knockout) && !changes_nothing(q)) {
+            s->painter.paint = NULL;
+            return 0;
+        }
+    bool reading = pause_brief(file_pool(s->file));
+    s->promised = s->parts || independent(p);
+    int done = s->painter.paint(s->painter.page, s);
+    if (reading) begin_brief(file_pool(s->file));
+    if (done < 0) return -1;
+    if (!done) {
+        s->painter.paint = NULL;
+        return s->parts ? -1 : 0;
+    }
+    s->waits = done == 2;
+    if (s->waits) return 0;
+    ++s->parts;
+    Arena kept = {0};
+    bool ok = true;
+    for (Parser *q = p; ok && q; q = q->outer) ok = let_marks_go(q, &kept);
+    batch_drop(s);
+    reset(&s->marks);
+    s->marks = kept;
+    s->page.first = s->page.last = NULL;
+    s->page.apart = false;
     allow(s, kept.held);
     return ok ? 1 : -1;
 }
@@ -2382,7 +2875,7 @@ static bool paint_marks(Parser *p)
     // Marks that share a surface or a clip with the next one are painted with it,
     // and stacks of clips with all others that can cover them.
     if (n < FEW || p->path.n || p->pending_clip || p->clipping_text || p->joined.n || (p->resume && p->resume->open) ||
-        (s->fragments && s->stages) || last->kind == SHADING || last->kind == POINTS || last->ink.pattern ||
+        (s->flowing && batch_busy(s)) || last->kind == SHADING || last->kind == POINTS || last->ink.pattern ||
         ((p->layered || last->clip == p->g.clip) && !boxed(p, last->clip)) || layer_goes_on(s))
         return true;
     return paint_now(p) >= 0;
@@ -2392,8 +2885,8 @@ static bool paint_marks(Parser *p)
 static bool room_used(const Parser *p)
 {
     const Scene *s = p->scene;
-    return s->painter.paint && p->program == &s->page &&
-           (s->marks.held > s->full || s->marks.held + s->batched > s->most);
+    return in_parts(s) && p->program == &s->page &&
+           (s->waits || s->marks.held > s->full || s->marks.held + s->batched > s->most);
 }
 
 // Most of a long drawing are numbers and operators of one or two letters. They
@@ -2501,12 +2994,62 @@ static bool worth_a_look(Parser *p)
     return true;
 }
 
+// Take the marks of a batch, which end at the lexer. 1 if they are painted, now or later, 0 if
+// they have to be read one by one, and -1 after a failure.
+static int batch_marks(Parser *p, Lexer *end, Batch batch, Matrix m, bool continuing)
+{
+    Scene *s = p->scene;
+    if (batch.kind == LABELS) {
+        batch.char_space = p->g.char_space;
+        batch.word_space = p->g.word_space;
+        batch.hscale = p->g.hscale;
+        batch.rise = p->g.rise;
+        batch.face = font_find(s->fonts, s->file, resource(s->file, p->resources, "Font", batch.font));
+        if (!batch.face || font_procedural(batch.face)) return 0;
+    }
+    batch.resources = p->resources;
+    Batch *part = take(marks(p), 1, sizeof *part), *before = p->resume;
+    if (!part) return -1;
+    *part = batch;
+    bool joined = continuing ||
+                  (before && before->kind == batch.kind && batch.kind != OUTLINES && before->face == batch.face);
+    if (joined) before->next = part;
+    if (!batch_stage(s, part, m, p->g.pen, p->chunk)) {
+        if (joined) before->next = NULL;
+        return continuing ? -1 : 0;
+    }
+    if (part->code.len != batch.code.len) {
+        if (!part->code.len || part->code.len > batch.code.len || continuing) return -1;
+        end->p = part->code.data + part->code.len;
+    }
+    if (batch.kind == LABELS) {
+        p->g.font = part->face;
+        p->g.font_size = part->final_size;
+    }
+    if (batch.kind == POLYGONS) {
+        p->g.fill.color = part->final_color;
+        p->g.fill_space = RGB;
+    }
+    if (!joined) {
+        Draw *d = emit(p, batch.kind == OUTLINES ? STROKE : FILL);
+        if (!d) return -1;
+        d->kind = BATCH;
+        d->batch = part;
+    }
+    p->resume = part;
+    p->vain = 0;
+    s->packed = true;
+    return 1;
+}
+
 static bool commands(Parser *p, Bytes data, bool final, bool pack)
 {
     p->unseen = data.len;
+    p->ending = final;
     Obj a[MAX_OPERANDS];
     Lexer s = lexer(data);
     int count = 0, ahead = LONG_PATH;
+    const Byte *refused = s.p;  // the end of the last run whose marks are read one by one
     for (;;) {
         if (!count && room_used(p) && !paint_marks(p)) return false;
         if (!count && !p->resume && (!pack || p->path.n || p->scene->dusty || (p->wait > 0 && !p->chunk)) &&
@@ -2523,7 +3066,10 @@ static bool commands(Parser *p, Bytes data, bool final, bool pack)
         if (pack && !count) {
             if (!spaces(&s) && !final) return false;
             if (s.p == s.end) {
-                if (!final) return !p->text && !p->path.n && !p->pending_clip;
+                // The marks of a very long path are painted as they are read, but not from such pieces.
+                if (!final)
+                    return !p->text && !p->pending_clip &&
+                           (p->path.n < LONG_PATH || filled(lexer(p->ahead[1].text)) <= 0);
                 if (p->resume && p->resume->open) return false;
             }
         }
@@ -2533,7 +3079,7 @@ static bool commands(Parser *p, Bytes data, bool final, bool pack)
             probe = false;
         }
         bool look = probe && !p->hidden && plain(p->g.stroke) && worth_a_look(p);
-        if (look && !p->scene->depth && plain(p->g.fill)) {
+        if (look && s.p >= refused && page_text(p) && plain(p->g.fill)) {
             Batch batch;
             Matrix m = concat(p->program->matrix, p->g.ctm);
             bool continuing = p->resume && p->resume->open;
@@ -2545,63 +3091,31 @@ static bool commands(Parser *p, Bytes data, bool final, bool pack)
             Lexer from = s;
             bool found = !skip_text && !clipped &&
                          batch_probe(&batch, &s, m, p->g.pen, p->g.fill_space == RGB, final, continuing,
-                                     p->scene->contiguous, !p->scene->nodes);
+                                     p->scene->contiguous);
             // Tiny shapes on a page of moderate length are better off as such:
             // where they touch, their cells tell that nothing shows through.
-            if (found && batch.kind == POLYGONS && !p->chunk && p->scene->painter.paint && in_window(p)) {
+            if (found && batch.kind == POLYGONS && !p->chunk && in_parts(p->scene) && in_window(p)) {
+                refused = s.p;
                 s = from;
                 found = false;
                 p->wait = 64;
             }
-            if (found) {
-                p->scene->packed = true;
-                p->vain = 0;
-                if (!batch.code.len && continuing) {
-                    p->resume->open = false;
-                    p->resume = NULL;
-                    continue;
-                }
-                Batch *part = take(marks(p), 1, sizeof batch);
-                if (!part) return false;
-                if (batch.kind == POLYGONS) {
-                    p->g.fill.color = batch.final_color;
-                    p->g.fill_space = RGB;
-                }
-                if (batch.kind == LABELS) {
-                    batch.char_space = p->g.char_space;
-                    batch.word_space = p->g.word_space;
-                    batch.hscale = p->g.hscale;
-                    batch.rise = p->g.rise;
-                    File *f = p->scene->file;
-                    Obj font = resource(f, p->program->resources, "Font", batch.font);
-                    p->g.font = batch.face = font_find(p->scene->fonts, f, font);
-                    if (!batch.face || font_procedural(batch.face)) return false;
-                    p->g.font_size = batch.final_size;
-                }
-                *part = batch;
-                if (continuing || (p->resume && p->resume->kind == batch.kind && batch.kind != OUTLINES &&
-                                   p->resume->face == batch.face)) {
-                    p->resume->next = part;
-                } else {
-                    Draw *d = emit(p, batch.kind == OUTLINES ? STROKE : FILL);
-                    if (!d) return false;
-                    d->kind = BATCH;
-                    d->batch = part;
-                }
-                if (!batch_stage(p->scene, part, m, p->g.pen, p->chunk)) return false;
-                if (part->code.len != batch.code.len) {
-                    if (!part->code.len || part->code.len > batch.code.len || continuing) return false;
-                    s.p = part->code.data + part->code.len;
-                    if (part->kind == LABELS) p->g.font_size = part->final_size;
-                    else p->g.fill.color = part->final_color;
-                }
-                p->resume = part;
+            if (found && !batch.code.len && continuing) {
+                p->resume->open = false;
+                p->resume = NULL;
                 continue;
             }
-            if (continuing) return false;
+            int done = found ? batch_marks(p, &s, batch, m, continuing) : 0;
+            if (done > 0) continue;
+            if (done < 0 || continuing) return false;
+            if (found) {
+                refused = s.p;
+                s = from;
+                p->wait = 64;
+            }
         }
         p->resume = NULL;
-        if (look && !p->scene->depth && p->g.pen.cap == 1 && !p->g.pen.dash) {
+        if (look && page_text(p) && p->g.pen.cap == 1 && !p->g.pen.dash) {
             int space;
             PointRun *dots = points_dots(marks(p), &s, &p->g.pen.width, &p->g.stroke.color, &space);
             if (dots) {
@@ -2660,7 +3174,7 @@ static bool commands(Parser *p, Bytes data, bool final, bool pack)
                 Samples *image = inline_samples(marks(p), &s);
                 if (!image) {
                     s = start;
-                    image = inline_picture(p->scene->file, marks(p), &s, p->program->resources);
+                    image = inline_picture(p->scene->file, marks(p), &s, p->resources);
                 }
                 if (!image && p->partial) p->scene->miscut = true;
                 if (!image || (!image->stencil && (p->uncolored || p->odd))) return false;
@@ -2691,6 +3205,7 @@ static bool commands(Parser *p, Bytes data, bool final, bool pack)
 }
 
 typedef struct Fragments {
+    struct Fragments *next;
     FlateFlow *flow;
     int count;
     Chunk part[FLATE_FRAGMENTS + 1];
@@ -3346,10 +3861,24 @@ static int sheet_page(Parser *p, Bytes code)
     return 0;
 }
 
-static bool execute(Parser *p, Buffer *data)
+static bool end_flow(Scene *s, Fragments *frags)
+{
+    bool ok = flate_end(frags->flow);
+    frags->flow = NULL;
+    s->flowing = false;
+    return ok;
+}
+
+static bool interrupted(const Fragments *frags, int count)
+{
+    for (int i = 0; i < count; ++i)
+        if (atomic_load_explicit(&frags->part[i].interrupted, memory_order_acquire)) return true;
+    return false;
+}
+
+static bool execute(Parser *p, Buffer *data, Fragments *frags)
 {
     Scene *s = p->scene;
-    Fragments *frags = s->depth ? NULL : s->fragments;
     if (!frags) {
         int ready = sheet_page(p, bytes(data));
         if (ready) return ready > 0;
@@ -3362,7 +3891,6 @@ static bool execute(Parser *p, Buffer *data)
     int got = 0;
     bool joined[FLATE_FRAGMENTS + 1] = {false}, marks = false;
     for (int i = 0; i <= frags->count; ++i) {
-        bool final = i == frags->count;
         Chunk *part = frags->part + i;
         Buffer *current = &part->bytes;
         size_t used = 0;
@@ -3372,6 +3900,10 @@ static bool execute(Parser *p, Buffer *data)
             Buffer *next = &frags->part[got + 1].bytes;
             bool first;
             if (!flate_next(frags->flow, next, &first)) return false;
+            if (!next->len) {
+                frags->count = got;
+                break;
+            }
             if (s->decoded > MAX_READ - next->len) return false;
             s->decoded += next->len;
             joined[got + 1] = !first;
@@ -3380,13 +3912,20 @@ static bool execute(Parser *p, Buffer *data)
             if (marks && from) submit(pool, frags->scan + got + 1, points_ahead, frags->ahead, got + 1, true);
             else frags->scan[got + 1] = (Ticket){.done = true, .valid = true};
         }
-        if (i && !receive_ticket(pool, frags->scan + i)) return false;
-        if (!final) {
+        const bool final = i == frags->count;
+        if ((i && !receive_ticket(pool, frags->scan + i)) || interrupted(frags, i)) return false;
+        if (!final && current->len) {
             Buffer *next = &part[1].bytes;
-            if (current->len) {
-                if (!joined[i + 1] && !append(current, "\n", 1, MAX_PROGRAM)) return false;
-                used = frags->ahead[i + 1].from;
-                if (!used || !append(current, next->data, used, MAX_PROGRAM)) return false;
+            if (!joined[i + 1] && !append(current, "\n", 1, MAX_PROGRAM)) return false;
+            used = frags->ahead[i + 1].from;
+            if (!append(current, next->data, used ? used : next->len, MAX_PROGRAM)) return false;
+            if (!used) {
+                // No mark ends where the next one begins. Read them as one.
+                const Buffer both = *current;
+                *current = *next;
+                *next = both;
+                current->len = 0;
+                used = skip;
             }
         }
         atomic_init(&part->readers, 1);
@@ -3404,11 +3943,7 @@ static bool execute(Parser *p, Buffer *data)
         marks = p->program->last && p->program->last != before && p->program->last->kind == POINTS;
         skip = used;
     }
-    bool ok = flate_end(frags->flow);
-    frags->flow = NULL;
-    for (int i = 0; i <= frags->count; ++i)
-        if (atomic_load_explicit(&frags->part[i].interrupted, memory_order_acquire)) return false;
-    return ok;
+    return end_flow(s, frags) && !interrupted(frags, frags->count + 1);
 }
 
 // A very compressible content stream can consist mostly of separators.
@@ -3477,6 +4012,89 @@ static size_t last_mark(Bytes text)
     return 0;
 }
 
+// The streams of a program are read as one text. Each is plain here or packed by Flate:
+// other filters in front of that are taken off.
+typedef struct {
+    Bytes data;
+    Buffer own;  // of the data, if they are not in the file
+    bool packed;
+} Piece;
+typedef struct {
+    Piece *v;
+    int n, room;
+    size_t size, own;  // of all data, and of those that are not in the file
+} Contents;
+
+static void contents_close(Contents *c)
+{
+    while (c->n) discard(&c->v[--c->n].own);
+    mem_free(c->v);
+    *c = (Contents){0};
+}
+
+static bool contents_put(Contents *c, Piece piece)
+{
+    if (c->n == c->room) {
+        const int room = c->room ? 2 * c->room : 4;
+        Piece *v = mem_resize(c->v, (size_t)room, sizeof *v);
+        if (!v) return false;
+        c->v = v;
+        c->room = room;
+    }
+    c->v[c->n++] = piece;
+    c->size += piece.data.len;
+    c->own += piece.own.cap;
+    return true;
+}
+
+static bool contents_add(Contents *c, File *file, Obj stream)
+{
+    Payload s;
+    if (!stream_open(file, stream, &s)) return false;
+    // Some producers leave null pieces in a split Contents array,
+    // including a Filter entry but no bytes to pass to the filter.
+    if (!s.data.len) return true;
+    bool ok = stream_front(file, &s);
+    if (ok && s.count && !stream_flate(&s)) ok = stream_strip(file, &s, 0, MAX_PROGRAM);
+    ok = ok && s.own.cap <= MAX_PROGRAM - c->own && contents_put(c, (Piece){s.data, s.own, s.count});
+    if (!ok) stream_close(&s);
+    return ok;
+}
+
+static bool contents_list(Contents *c, File *file, Obj streams)
+{
+    // A page can name the same stream many times.
+    enum { SEEN = 256 };
+    struct {
+        int id, generation, at;
+    } seen[SEEN] = {{0}}, *old;
+    Lexer s = elements(streams);
+    for (Obj v = object(&s); v.kind; v = object(&s)) {
+        if (v.kind != REF || c->n == MAX_DRAWS) return false;
+        old = seen + (unsigned)v.id % SEEN;
+        if (old->id && old->id == v.id && old->generation == v.generation) {
+            Piece again = c->v[old->at];
+            again.own = (Buffer){0};
+            if (!contents_put(c, again)) return false;
+            continue;
+        }
+        const int at = c->n;
+        if (!contents_add(c, file, v)) return false;
+        if (c->n == at) continue;
+        old->id = v.id;
+        old->generation = v.generation;
+        old->at = at;
+    }
+    return true;
+}
+
+static bool contents_open(Contents *c, File *file, Obj streams)
+{
+    *c = (Contents){0};
+    return streams.kind == ARRAY ? contents_list(c, file, streams)
+                                 : streams.kind == DICT && contents_add(c, file, streams);
+}
+
 // The pieces of one stream. If there is another thread, it decodes the next one meanwhile.
 enum { PIECE = 1 << 18 };
 typedef struct {
@@ -3528,7 +4146,7 @@ static bool feed_next(Feed *f, Buffer *text, size_t *used, size_t size, bool *mo
 
 // Streams which follow each other are one text. Read it as it is decoded, a piece at a
 // time, and forget what is read. Try to paint a sheet first.
-static bool read_pieces(Parser *p, const Bytes *input, int streams, bool try)
+static bool read_pieces(Parser *p, const Contents *c, bool try)
 {
     Scene *s = p->scene;
     Buffer text = {0};
@@ -3538,15 +4156,15 @@ static bool read_pieces(Parser *p, const Bytes *input, int streams, bool try)
     Pool *pool = file_pool(s->file);
     Feed feed = {.pool = begin_brief(pool) ? pool : NULL};
     bool ok = true, sheeted = false;
-    s->decoded = 0;
-    for (int i = 0; ok && i < streams; ++i) {
-        ok = (!i || append(&text, "\n", 1, MAX_PROGRAM)) && feed_begin(&feed, input[i]);
+    const size_t decoded = s->decoded;
+    for (int i = 0; ok && i < c->n; ++i) {
+        ok = (!i || append(&text, "\n", 1, MAX_PROGRAM)) && feed_begin(&feed, c->v[i].data);
         s->miscut |= !ok;
         for (bool more = true; ok && more;) {
             size_t before = text.len - used;
             ok = feed_next(&feed, &text, &used, size, &more) && (s->decoded += text.len - used - before) <= MAX_READ;
             s->miscut |= !ok;
-            p->partial = more || i + 1 < streams;
+            p->partial = more || i + 1 < c->n;
             Bytes part = {text.data + used, text.len - used};
             if (ok && p->partial) part.len = last_mark(part);
             if (!ok || (p->partial && !part.len)) {
@@ -3569,71 +4187,70 @@ static bool read_pieces(Parser *p, const Bytes *input, int streams, bool try)
     if (!sheeted) return ok;
     int done = ok ? sheet_end(p, &sheet, &course) : 0;
     if (!ok) sheet_drop(&sheet);
-    return done ? done > 0 : !s->miscut && read_pieces(p, input, streams, false);
+    if (done || s->miscut) return done > 0;
+    s->decoded = decoded;
+    return read_pieces(p, c, false);
 }
 
+enum { LARGE_TEXT = 32 << 20 };  // in the file
 // A long text of Flate streams, unless it is so long that several threads decode it
 // or its marks are so long that it cannot be divided.
-static int long_text(Scene *s, Obj streams, Bytes *input, int room)
+static bool long_text(const Parser *p, const Contents *c)
 {
-    enum { SAMPLE = 1 << 16 };
-    size_t size = 0;
-    int n = 0, most = 0;
-    bool single = streams.kind == DICT;
-    if (s->depth || s->contiguous || (!single && streams.kind != ARRAY)) return 0;
-    Lexer ls = single ? (Lexer){0} : elements(streams);
-    for (Obj v = single ? streams : object(&ls); v.kind != END; v = single ? (Obj){0} : object(&ls)) {
-        Obj params;
-        bool filtered;
-        if ((!single && v.kind != REF) || n == room || !stream_bytes(s->file, v, input + n, &filtered, &params) ||
-            !filtered || params.kind || (!n && padded(input[n])))
-            return 0;
-        size += input[n].len;
-        if (input[n].len > input[most].len) most = n;
-        n += input[n].len > 0;
+    enum { SAMPLE = 1 << 16, SHORT = 512 };
+    const Scene *s = p->scene;
+    const bool flows = c->n <= FLATE_FRAGMENTS && !s->flowing && pool_threads(file_pool(s->file)) > 1;
+    if (!page_text(p) || s->contiguous || c->size < (128u << 10) || c->size / (size_t)c->n < SHORT ||
+        (c->size >= LARGE_TEXT && flows) || (c->v[0].packed && padded(c->v[0].data)))
+        return false;
+    int most = 0;
+    for (int i = 0; i < c->n; ++i) {
+        if (!c->v[i].packed) return false;
+        if (c->v[i].data.len > c->v[most].data.len) most = i;
     }
-    if (size < (128u << 10) || size >= (32u << 20)) return 0;
     Byte *text = mem_new(SAMPLE, 1);
-    if (!text) return 0;
-    bool short_marks = last_mark((Bytes){text, flate_peek(input[most], text, SAMPLE)}) > 0;
+    if (!text) return false;
+    bool short_marks = last_mark((Bytes){text, flate_peek(c->v[most].data, text, SAMPLE)}) > 0;
     mem_free(text);
-    return short_marks ? n : 0;
+    return short_marks;
 }
 
-static bool split_large(Scene *s, const Bytes *input, int streams, size_t limit)
+static Fragments *split_large(Scene *s, const Bytes *input, int streams, size_t limit)
 {
+    size_t size = 0;
+    int most = 0;
+    for (int i = 0; i < streams; ++i) {
+        size += input[i].len;
+        if (input[i].len > input[most].len) most = i;
+    }
     // Streaming overlaps inflate with parsing. For small inputs the
     // extra copies at token boundaries cost more than a single buffer.
-    if (s->depth || s->contiguous || input[streams - 1].len < (32u << 20)) return false;
+    if (s->contiguous || s->flowing || size < LARGE_TEXT) return NULL;
     Fragments *frags = take(&s->arena, 1, sizeof *frags);
-    if (!frags) return false;
-    *frags = (Fragments){0};
+    if (!frags) return NULL;
+    *frags = (Fragments){.next = s->fragments};
     // Tiny marks let go of their text at once. Sample the beginning only to
     // choose the size of the fragments.
     enum { SAMPLE = 1 << 16 };
     Byte *text = mem_new(SAMPLE, 1);
-    if (!text) return false;
-    bool marks = points_sample((Bytes){text, flate_peek(input[streams - 1], text, SAMPLE)});
+    if (!text) return NULL;
+    bool marks = points_sample((Bytes){text, flate_peek(input[most], text, SAMPLE)});
     mem_free(text);
     frags->flow = (marks ? flate_fine : flate_start)(input, streams, limit, file_pool(s->file), &frags->count);
-    if (!frags->flow) return false;
-    s->fragments = frags;
-    return true;
+    if (!frags->flow) return NULL;
+    s->flowing = true;
+    return s->fragments = frags;
 }
 
-static bool split_array(Scene *s, Lexer input)
+static Fragments *split_array(Scene *s, const Contents *c)
 {
-    if (s->depth) return false;
     Bytes raw[FLATE_FRAGMENTS];
-    for (int n = 0; n < FLATE_FRAGMENTS; ++n) {
-        Obj v = object(&input), params;
-        bool filtered;
-        if (v.kind == END) return n > 1 && split_large(s, raw, n, MAX_READ);
-        if (v.kind != REF || !stream_bytes(s->file, v, &raw[n], &filtered, &params) || !filtered || params.kind ||
-            raw[n].len < (512u << 10))
-            return false;
+    if (c->n < 2 || c->n > FLATE_FRAGMENTS) return NULL;
+    for (int i = 0; i < c->n; ++i) {
+        if (!c->v[i].packed) return NULL;
+        raw[i] = c->v[i].data;
     }
-    return false;
+    return split_large(s, raw, c->n, MAX_READ);
 }
 
 static bool unpack_padded(Bytes raw, Buffer *out)
@@ -3642,13 +4259,15 @@ static bool unpack_padded(Bytes raw, Buffer *out)
     return flate_send(raw, compact_code, &c, (size_t)8 << 30);
 }
 
-// Damaged data count up to the damage, which is where the library's reader
-// stops as well. A string that is open there has no end and no operator.
+// Damaged data count up to the damage. A string that is open there has no end and no operator.
+// The library's reader does not hand out the last few of these bytes, but it knows where it
+// stopped, and data which end there are read in full.
 static bool salvage(Scene *s, Bytes raw, Buffer *out)
 {
     fz_alloc_context allocator;
     fz_context *ctx = native_fitz(&allocator);
     fz_stream *source = NULL, *data = NULL;
+    const size_t before = out->len;
     bool ok = false;
     if (!ctx) return false;
     fz_var(source);
@@ -3656,10 +4275,19 @@ static bool salvage(Scene *s, Bytes raw, Buffer *out)
     fz_try(ctx)
     {
         Byte part[4096];
-        source = fz_open_memory(ctx, raw.data, raw.len);
-        data = fz_open_flated(ctx, source, 15);
-        ok = true;
-        for (size_t n; ok && (n = fz_read(ctx, data, part, sizeof part));) ok = append(out, part, n, MAX_PROGRAM);
+        bool again = true;
+        for (int i = 0; i < 2 && again; ++i) {
+            out->len = before;
+            source = fz_open_memory(ctx, raw.data, raw.len);
+            data = fz_open_flated(ctx, source, 15);
+            ok = true;
+            for (size_t n; ok && (n = fz_read(ctx, data, part, sizeof part));) ok = append(out, part, n, MAX_PROGRAM);
+            again = ok && data->error;
+            raw.len = (size_t)(source->rp - raw.data);
+            fz_drop_stream(ctx, data);
+            fz_drop_stream(ctx, source);
+            data = source = NULL;
+        }
     }
     fz_always(ctx)
     {
@@ -3682,92 +4310,63 @@ static bool between_tokens(const Buffer *b, size_t *looked)
     return true;
 }
 
-static bool program_bytes(Scene *s, Obj streams, Buffer *out)
+// The whole text, or the fragments in which it will come if it is very long.
+static bool program_bytes(Parser *p, Contents *c, Buffer *out, Fragments **frags)
 {
-    if (streams.kind == DICT) {
-        Bytes raw;
-        Obj params;
-        bool filtered, simple = stream_bytes(s->file, streams, &raw, &filtered, &params) && filtered && !params.kind;
-        if (simple && !s->depth) {
-            if (padded(raw)) return unpack_padded(raw, out);
-            if (split_large(s, &raw, 1, MAX_READ)) return true;
-        }
-        // A cell is consumed in full. Avoid the resumable decoder's
-        // table setup for each short stream in a pattern hierarchy.
-        if (simple && s->depth && s->open[s->depth]->pattern) {
-            if (flate(raw, out, MAX_PROGRAM, file_pool(s->file))) return true;
-            out->len = 0;
-        }
-        if (decode_stream(s->file, streams, out, MAX_PROGRAM)) return true;
-        out->len = 0;
-        return simple && salvage(s, raw, out);
+    Scene *s = p->scene;
+    const bool page = page_text(p);
+    // What came out of other filters is not there twice.
+    if (c->n == 1 && !c->v->packed && c->v->own.data && c->v->own.data == c->v->data.data) {
+        *out = c->v->own;
+        out->len = c->v->data.len;
+        c->v->own = (Buffer){0};
+        return true;
     }
-    if (streams.kind != ARRAY) return false;
-    Lexer ls = elements(streams);
-    if (split_array(s, ls)) return true;
+    if (page && (*frags = split_array(s, c))) return true;
     // Pieces that lost their blanks, which a page can name many times.
     enum { SEEN = 256 };
     struct {
-        int id, generation;
+        const Byte *data;
         size_t at, len;
     } seen[SEEN] = {{0}}, *old;
     size_t looked = 0;
-    for (unsigned i = 0; i <= MAX_DRAWS; ++i) {
-        Obj v = object(&ls);
-        if (v.kind == END) return true;
-        if (v.kind != REF || i == MAX_DRAWS) return false;
-        old = seen + (unsigned)v.id % SEEN;
-        if (old->len && old->id == v.id && old->generation == v.generation && between_tokens(out, &looked)) {
-            if (!append(out, "\n", 1, MAX_PROGRAM) || !reserve(out, out->len + old->len, MAX_PROGRAM)) return false;
-            memcpy(out->data + out->len, out->data + old->at, old->len);
-            out->len += old->len;
-            continue;
-        }
-        Bytes raw;
-        Obj params;
-        bool filtered;
-        bool simple = stream_bytes(s->file, v, &raw, &filtered, &params);
-        // Some producers leave null pieces in a split Contents array,
-        // including a Filter entry but no bytes to pass to the filter.
-        if (simple && !raw.len) continue;
+    for (int i = 0; i < c->n; ++i) {
+        const Bytes raw = c->v[i].data;
+        const size_t before = out->len;
+        if (before && !append(out, "\n", 1, MAX_PROGRAM)) return false;
         // An array may have very many tiny unfiltered members. Copy
         // their already bounded slices directly from the file mapping.
-        if (simple && !filtered && !params.kind) {
-            if (out->len && !append(out, "\n", 1, MAX_PROGRAM)) return false;
+        if (!c->v[i].packed) {
             if (!append(out, raw.data, raw.len, MAX_PROGRAM)) return false;
             continue;
         }
-        if (simple && filtered && !params.kind) {
-            if (out->len && !append(out, "\n", 1, MAX_PROGRAM)) return false;
-            if (padded(raw) && between_tokens(out, &looked)) {
-                size_t at = out->len;
-                if (!unpack_padded(raw, out)) return false;
-                old->id = v.id;
-                old->generation = v.generation;
-                old->at = at;
-                old->len = out->len - at;
+        const size_t at = out->len;
+        if (page && padded(raw) && between_tokens(out, &looked)) {
+            old = seen + ((uintptr_t)raw.data >> 4) % SEEN;
+            if (old->len && old->data == raw.data) {
+                if (!reserve(out, at + old->len, MAX_PROGRAM)) return false;
+                memcpy(out->data + at, out->data + old->at, old->len);
+                out->len += old->len;
                 continue;
             }
-            Lexer tail = ls;
-            if (raw.len >= (32u << 20) && object(&tail).kind == END && split_large(s, &raw, 1, MAX_READ - out->len))
-                return true;
-            size_t before = out->len;
-            if (inflate_append(s->file, raw, out, MAX_PROGRAM)) continue;
-            out->len = before;
-            if (!salvage(s, raw, out)) return false;
+            if (!unpack_padded(raw, out)) return false;
+            old->data = raw.data;
+            old->at = at;
+            old->len = out->len - at;
             continue;
         }
-        Buffer b = {0};
-        bool valid = decode_stream(s->file, v, &b, MAX_PROGRAM - out->len);
-        if (valid && !out->len) {
-            discard(out);
-            *out = b;
-            b = (Buffer){0};
-        } else if (valid) valid = append(out, "\n", 1, MAX_PROGRAM) && append(out, b.data, b.len, MAX_PROGRAM);
-        discard(&b);
-        if (!valid) return false;
+        if (page && i + 1 == c->n && (*frags = split_large(s, &raw, 1, MAX_READ - out->len))) return true;
+        // A cell is consumed in full. Avoid the resumable decoder's
+        // table setup for each short stream in a pattern hierarchy.
+        if (!at && p->program->pattern) {
+            if (flate(raw, out, MAX_PROGRAM, file_pool(s->file))) continue;
+            out->len = 0;
+        }
+        if (inflate_append(s->file, raw, out, MAX_PROGRAM)) continue;
+        out->len = at;
+        if (!salvage(s, raw, out)) return false;
     }
-    return false;
+    return true;
 }
 
 typedef struct Note Note;
@@ -4124,11 +4723,45 @@ static Matrix in_place(Matrix page, const Note *n, Matrix m)
 // Fit a form into the rectangle of an annotation. An icon of ours keeps its size.
 // Not to zoom (12.5.3) concerns the magnification, which is none for a picture of
 // the page: most viewers fit such an annotation like the others.
+static bool fitted(const Note *n, Matrix page, Matrix own, Box box, Matrix *fit)
+{
+    // Fit the axis-aligned envelope *after* applying the form's Matrix.
+    // Normal form placement supplies that matrix and the page CTM later.
+    const Box b = mapped_box(own, box);
+    if (!nonempty(b)) return false;
+    double x = n->style ? 1 : (n->rect.x1 - n->rect.x0) / (b.x1 - b.x0);
+    double y = n->style ? 1 : (n->rect.y1 - n->rect.y0) / (b.y1 - b.y0);
+    *fit = in_place(page, n, (Matrix){x, 0, 0, y, -x * b.x0, -y * b.y1});
+    return x > 0 && y > 0;
+}
+
+// Reads annotations as parts of the page, up to the last one that has a long text. Returns the first
+// one that has to be a mark of its own.
+static bool read_notes(Parser *p, Note **notes)
+{
+    Scene *s = p->scene;
+    const Note *last = NULL;
+    for (const Note *n = *notes; n; n = n->next)
+        if (!n->style && extensive(s->file, n->normal, p->resources, 0)) last = n;
+    int done = 1;
+    while (last && done > 0) {
+        const Note *n = *notes;
+        Matrix own;
+        Box box;
+        if (n->style) return true;
+        frame(s->file, n->normal, &own, &box);
+        if (fitted(n, s->page.matrix, own, box, &p->g.ctm)) done = read_here(p, n->normal, NULL);
+        if (done > 0) *notes = n->next;
+        if (n == last) last = NULL;
+    }
+    return done >= 0;
+}
+
 static bool appearance(Parser *p, const Note *n, size_t *left)
 {
     Program *form;
     if (n->style) {
-        form = nothing(p->scene, (Obj){0});
+        form = take(&p->scene->arena, 1, sizeof *form);
         if (!form) return false;
         *form = (Program){.box = {INFINITY, INFINITY, -INFINITY, -INFINITY},
                           .matrix = IDENTITY,
@@ -4145,18 +4778,9 @@ static bool appearance(Parser *p, const Note *n, size_t *left)
     } else form = subprogram(p, n->normal, NULL, false);
     if (!form) return false;
     if (!form->first) return true;
-    Matrix fit = {1, 0, 0, 1, -n->rect.x0, -n->rect.y1};
-    if (n->style <= NOTE_ICON) {
-        // Fit the axis-aligned envelope *after* applying the form's Matrix.
-        // Normal form placement supplies that matrix and the page CTM later.
-        Box b = mapped_box(form->matrix, form->box);
-        if (!nonempty(b)) return true;
-        double x = n->style ? 1 : (n->rect.x1 - n->rect.x0) / (b.x1 - b.x0);
-        double y = n->style ? 1 : (n->rect.y1 - n->rect.y0) / (b.y1 - b.y0);
-        fit = (Matrix){x, 0, 0, y, -x * b.x0, -y * b.y1};
-        if (!(x > 0 && y > 0)) return true;
-    }
-    fit = in_place(p->program->matrix, n, fit);
+    Matrix fit;
+    if (n->style > NOTE_ICON) fit = in_place(p->program->matrix, n, (Matrix){1, 0, 0, 1, -n->rect.x0, -n->rect.y1});
+    else if (!fitted(n, p->program->matrix, form->matrix, form->box, &fit)) return true;
     if (!matrix_ok(fit)) return false;
     Draw *op = emit(p, FORM);
     if (!op) return false;
@@ -4299,64 +4923,60 @@ static bool odd_defaults(Parser *p, Obj spaces_dict)
     return true;
 }
 
+// Read the contents of a page, a form, a pattern or a glyph from the start to the end.
+static bool read_text(Parser *p, Obj streams)
+{
+    Scene *s = p->scene;
+    if (!odd_defaults(p, get(s->file, p->resources, "ColorSpace"))) return false;
+    Contents contents;
+    Buffer data = {0};
+    Fragments *frags = NULL;
+    bool ok = contents_open(&contents, s->file, streams) &&
+              (long_text(p, &contents) ? read_pieces(p, &contents, true)
+                                       : program_bytes(p, &contents, &data, &frags) &&
+                                             (s->decoded += data.len) <= MAX_READ && execute(p, &data, frags));
+    if (frags && frags->flow) ok = end_flow(s, frags) && ok;
+    contents_close(&contents);
+    discard(&data);
+    return ok;
+}
+
 static bool parse(Scene *s, Program *program, State initial, Obj streams)
 {
     // A page without Contents can still have visible annotations.
     bool empty = !s->depth && streams.kind == END;
-    Buffer data = {0};
-    Parser *p = mem_zero(1, sizeof *p);
+    Parser *p = parser(s, program, program->resources, initial);
     if (!p) return false;
-    p->scene = s;
-    p->program = program;
-    s->open[s->depth] = program;
-    p->g = initial;
-    p->text_m = p->line_m = IDENTITY;
     Note *notes = NULL;
     if (!s->depth && !annotations(p, field(program->object, "Annots"), &notes)) {
         mem_free(p);
         return false;
     }
     program->draws = s->nodes;
-    Obj spaces_dict = get(s->file, program->resources, "ColorSpace");
-    enum { STREAMS = 256 };
-    Bytes *input = s->depth || empty ? NULL : mem_new(STREAMS, sizeof *input);
-    int pieces = input ? long_text(s, streams, input, STREAMS) : 0;
-    bool valid = empty || (odd_defaults(p, spaces_dict) &&
-                           (pieces ? read_pieces(p, input, pieces, true)
-                                   : program_bytes(s, streams, &data) && (s->decoded += data.len) <= MAX_READ &&
-                                         execute(p, &data)));
-    mem_free(input);
-    if (s->fragments && s->fragments->flow && !s->depth) {
-        bool verified = flate_end(s->fragments->flow);
-        s->fragments->flow = NULL;
-        valid = valid && verified;
-    }
-    if (valid && s->dusty && !s->depth) valid = settle(p);
-    program->draws = s->nodes - program->draws;
-    if (program->thinnest) program->thinnest = fmax(program->thinnest * longest(program->matrix), 1e-300);
-    if (valid && !s->depth) {
+    bool valid = empty || read_text(p, streams);
+    if (!s->depth) {
         p->g = defaults();
         p->g.unit = initial.unit;
         p->hidden = false;
         p->odd = 0;
+        valid = valid && read_notes(p, &notes) && (!s->dusty || settle(p));
+    }
+    program->draws = s->nodes - program->draws;
+    if (program->thinnest) program->thinnest = fmax(program->thinnest * longest(program->matrix), 1e-300);
+    if (valid && !s->depth) {
+        p->g.ctm = IDENTITY;
         p->program = &s->notes;
         size_t left = 16u << 20;
         for (Note *n = notes; valid && n; n = n->next) valid = appearance(p, n, &left);
         s->notes.complete = valid;
     }
-    discard(&data);
-    discard(&p->string);
-    clear_path(&p->path);
-    clear_path(&p->glyphs);
-    clear_path(&p->joined);
-    mem_free(p->stack);
-    mem_free(p);
+    parser_drop(p);
     program->complete = valid;
     return valid;
 }
 
 bool interpret(Scene *s, File *file, FontCache **fonts, const Page *page, FormCache **forms, bool contiguous,
-               bool plain_paths, Painter painter)
+               bool plain_paths, bool closed, Painter painter)
 {
     // More threads need more to do at a time.
     int threads = pool_threads(file_pool(file));
@@ -4368,6 +4988,7 @@ bool interpret(Scene *s, File *file, FontCache **fonts, const Page *page, FormCa
                  .height = page->height,
                  .contiguous = contiguous,
                  .plain_paths = plain_paths,
+                 .closed = closed,
                  .painter = painter,
                  .part = part};
     allow(s, 0);
@@ -4380,10 +5001,10 @@ bool interpret(Scene *s, File *file, FontCache **fonts, const Page *page, FormCa
 
 void scene_free(Scene *s)
 {
-    if (s->fragments)
-        for (int i = 0; i <= s->fragments->count; ++i) {
-            discard(&s->fragments->part[i].bytes);
-            reset(&s->fragments->ahead[i].arena);
+    for (Fragments *f = s->fragments; f; f = f->next)
+        for (int i = 0; i <= f->count; ++i) {
+            discard(&f->part[i].bytes);
+            reset(&f->ahead[i].arena);
         }
     color_drop(s->colors);
     batch_drop(s);

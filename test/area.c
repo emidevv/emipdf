@@ -31,7 +31,7 @@ int main(void)
             p[i] = (Point){x, y};
             if (!vertex(&b, i ? LINE : MOVE, x, y)) return 1;
         }
-        if (!cell_coverage(p, n, 0, top, area)) return 2;
+        if (!cell_coverage(p, n, false, 0, top, area)) return 2;
         Draw d = {.kind = FILL, .path = view_path(&b), .ink = {.alpha = 1}};
         Placed op = {&d, IDENTITY, IDENTITY, {0, 0, W, H}};
         if (!paint(NULL, &im, &op, 1, true)) return 3;

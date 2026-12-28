@@ -2885,9 +2885,9 @@ static bool fan_jobs(void *arg, int job, int slot)
 static int shared_origin(Fan *f)
 {
     Box b = f->box;
-    int depth = 0, n = 4, cap = 32, work = 64000000;
-    Point *hull = budget_resize(f->scratch, NULL, (size_t)cap * sizeof *hull);
-    if (!hull) return 0;
+    enum { SIDES = 32 };
+    int depth = 0, n = 4, work = 64000000;
+    Point hull[SIDES], out[2 * SIDES];
     hull[0] = (Point){b.x0, b.y0};
     hull[1] = (Point){b.x1, b.y0};
     hull[2] = (Point){b.x1, b.y1};
@@ -2896,7 +2896,7 @@ static int shared_origin(Fan *f)
     // cross-section from the end back for a candidate, keeping the
     // default origin when it satisfies all the sampled constraints.
     // The full index must still validate every edge, including those
-    // between the probes. Placed paths allow an exact prefix search.
+    // between the probes. For placed paths, try every layer.
     Builder flat = {0};
     Point original = f->origin;
     bool centered = f->slice != NULL;
@@ -2941,17 +2941,25 @@ static int shared_origin(Fan *f)
             int k = 0;
             while (k < n && parameter(&line, hull[k]) >= 0) ++k;
             if (k == n) continue;
-            // Keep space for every vertex and every possible crossing,
-            // even if roundoff splits a nearly coincident side.
-            if (3 * n > cap) {
-                cap = 6 * n;
-                Point *v = budget_resize(f->scratch, hull, (size_t)cap * sizeof *v);
-                if (!v) goto done;
-                hull = v;
-            }
-            Point *out = hull + n;
             n = trim(&line, hull, n, out, 0, 1);
-            if (n < 3) goto done;
+            if (n < 3 || n > SIDES + 1) goto done;
+            // Many fine facets can survive as the boundary moves.
+            // Replace the smallest ear by its chord. This can only
+            // shrink the kernel, and keeps work per half-plane bounded.
+            if (n > SIDES) {
+                int least = 0;
+                double best = INFINITY;
+                for (int j = 0; j < n; ++j) {
+                    Point a = out[j ? j - 1 : n - 1], z = out[j + 1 < n ? j + 1 : 0];
+                    double area2 = fabs(cross(sub(a, out[j]), sub(z, out[j])));
+                    if (area2 < best) {
+                        best = area2;
+                        least = j;
+                    }
+                }
+                --n;
+                memmove(out + least, out + least + 1, (size_t)(n - least) * sizeof *out);
+            }
             b = (Box){INFINITY, INFINITY, -INFINITY, -INFINITY};
             for (int j = 0; j < n; ++j) {
                 Point a = hull[j] = out[j];
@@ -2970,7 +2978,6 @@ static int shared_origin(Fan *f)
     }
 done:
     clear_path(&flat);
-    budget_resize(f->scratch, hull, 0);
     if (centered) f->origin = original;
     return depth < f->depth ? depth : f->depth;
 }
@@ -3169,10 +3176,12 @@ static bool paint_fan(Pool *pool, Frame *im, Box box, Matrix base, const Coat *o
             if (p.y > b.y1) b.y1 = p.y;
         }
         hull = intersect(hull, b);
-        if (!nonempty(hull)) return false;
+        // The last clips may have no common point. The prefix can
+        // still be swept in sectors, leaving just the tail to reveal.
+        if (!nonempty(hull)) break;
     }
     f.origin = (Point){.5 * (hull.x0 + hull.x1), .5 * (hull.y0 + hull.y1)};
-    if (!angular(&f)) {
+    if (!nonempty(hull) || !angular(&f)) {
         depth = shared_origin(&f);
         if (depth <= BLOCK ||
             !(f.origin.x > box.x0 && f.origin.x < box.x1 && f.origin.y > box.y0 && f.origin.y < box.y1))
@@ -3533,11 +3542,20 @@ static bool box_feed(void *ctx, Bytes part)
     return true;
 }
 
-static Byte *box_page(Pool *pool, Frame *im, Matrix page, Lexer hint, const Bytes *raw, const bool *compressed, int n)
+// The streams of a page to be read piece by piece, each plain or packed by Flate.
+static bool fronts(File *file, Payload *part, int n)
+{
+    for (int i = 0; i < n; ++i)
+        if (!stream_front(file, part + i) || part[i].data.len > FAN_LIMIT) return false;
+    return true;
+}
+
+static Byte *box_page(File *file, Frame *im, Matrix page, Lexer hint, Payload *part, int n)
 {
     Box window = {0, 0, im->w, im->h};
     Rectangles r = {.page = page, .state = {.ctm = IDENTITY, .clip = window}, .probe = true};
-    if (!box_commands(&r, &hint, true)) return NULL;
+    if (!box_commands(&r, &hint, true) || !fronts(file, part, n)) return NULL;
+    Pool *pool = file_pool(file);
     Drawing boxes = {.boxes = true};
     bool compound = r.compound;
     r = (Rectangles){
@@ -3559,7 +3577,7 @@ static Byte *box_page(Pool *pool, Frame *im, Matrix page, Lexer hint, const Byte
             ok = false;
             break;
         }
-        ok = compressed[i] ? flate_send(raw[i], box_feed, &r, FAN_LIMIT - r.decoded) : box_feed(&r, raw[i]);
+        ok = part[i].count ? flate_send(part[i].data, box_feed, &r, FAN_LIMIT - r.decoded) : box_feed(&r, part[i].data);
     }
     Lexer tail = lexer(bytes(&r.pending));
     ok = ok && box_commands(&r, &tail, true);
@@ -3724,9 +3742,15 @@ typedef struct FanReader {
 static bool fan_ahead(FanReader *r)
 {
     if (!r->left || r->used == LOANS) return true;
-    Buffer *b = r->part + r->used++;
+    Buffer *b = r->part + r->used;
     --r->left;
-    return flate_next(r->flow, b, NULL) && fan_borrow(r->data, *b, &r->count);
+    if (!flate_next(r->flow, b, NULL)) return false;
+    if (!b->len) {
+        r->left = 0;
+        return true;
+    }
+    ++r->used;
+    return fan_borrow(r->data, *b, &r->count);
 }
 
 static bool fan_read(FanProgram *data, Bytes raw)
@@ -3743,10 +3767,8 @@ static bool fan_read(FanProgram *data, Bytes raw)
     int room_for_code = 0;
     bool ok = true;
     while (ok && (next.left || next.used)) {
-        if (!next.used && !fan_ahead(&next)) {
-            ok = false;
-            break;
-        }
+        if (!next.used) ok = fan_ahead(&next);
+        if (!ok || !next.used) break;
         FanReader current = next;
         next = (FanReader){.data = data, .flow = flow, .left = current.left};
         FanCode *code = data->code;
@@ -3764,45 +3786,28 @@ static bool fan_read(FanProgram *data, Bytes raw)
     return flate_end(flow) && ok;
 }
 
-static bool fan_program(File *file, Obj contents, FanProgram *data)
+static bool fan_streams(File *file, Payload *part, int n, FanProgram *data)
 {
-    enum { PARTS = 64 };
     Box window = data->fan.box;
     Matrix page = data->base;
-    if (contents.kind != ARRAY && contents.kind != DICT) return false;
-    Lexer list = contents.kind == ARRAY ? elements(contents) : (Lexer){0};
-    Bytes raw[PARTS];
-    bool compressed[PARTS];
-    int n = 0, probe = 0;
-    while (n < PARTS) {
-        Obj v = contents.kind == ARRAY ? object(&list) : contents;
-        if (v.kind == END) break;
-        Obj params;
-        if ((contents.kind == ARRAY && v.kind != REF) || !stream_bytes(file, v, &raw[n], &compressed[n], &params) ||
-            raw[n].len > FAN_LIMIT || params.kind)
-            return false;
-        // Probe the first long stream. An unrelated first paint
-        // should be enough to reject a whole-page interpretation.
-        if (raw[probe].len < (16 << 10) && raw[n].len > raw[probe].len) probe = n;
-        ++n;
-        if (contents.kind == DICT) break;
-    }
-    if (!n || n == PARTS || raw[probe].len < (16 << 10)) return false;
-    Byte prefix[4096];
-    const Byte *p = raw[probe].data;
-    size_t len = sizeof prefix;
-    if (compressed[probe]) {
-        len = flate_peek(raw[probe], prefix, len);
-        p = prefix;
-    }
+    int probe = 0;
+    // Probe the first long stream. An unrelated first paint
+    // should be enough to reject a whole-page interpretation.
+    for (int i = 0; i < n; ++i)
+        if (part[probe].data.len < (16 << 10) && part[i].data.len > part[probe].data.len) probe = i;
+    if (part[probe].data.len < (16 << 10)) return false;
+    Byte p[4096];
+    size_t len = stream_peek(part + probe, p, sizeof p);
     int clips = 0;
     for (size_t i = 1; i + 1 < len; ++i)
         if (p[i] == 'W' && white(p[i - 1]) && (p[i + 1] == '*' || white(p[i + 1]))) ++clips;
     if (clips < 2) goto rectangles;
+    if (!fronts(file, part, n)) return false;
 
     Buffer *out = &data->pending;
     for (int i = 0; i < n; ++i) {
-        if (!raw[i].len) continue;
+        const Bytes raw = part[i].data;
+        if (!raw.len) continue;
         if (i == probe) {
             if (out->len) {
                 Lexer header = {out->data, out->data + out->len};
@@ -3825,20 +3830,39 @@ static bool fan_program(File *file, Obj contents, FanProgram *data)
             if (!valid) goto rectangles;
         }
         if (out->len && !fan_feed(data, (Bytes){(const Byte *)"\n", 1})) return false;
-        if (compressed[i]) {
-            if (!fan_read(data, raw[i])) return false;
-            mem_past(raw[i].data, raw[i].len);
+        if (part[i].count) {
+            if (!fan_read(data, raw)) return false;
+            mem_past(raw.data, raw.len);
         } else {
-            for (size_t j = 0; j < raw[i].len; j += FAN_WINDOW / 2) {
-                size_t size = raw[i].len - j < FAN_WINDOW / 2 ? raw[i].len - j : FAN_WINDOW / 2;
-                if (!fan_feed(data, (Bytes){raw[i].data + j, size})) return false;
+            for (size_t j = 0; j < raw.len; j += FAN_WINDOW / 2) {
+                size_t size = raw.len - j < FAN_WINDOW / 2 ? raw.len - j : FAN_WINDOW / 2;
+                if (!fan_feed(data, (Bytes){raw.data + j, size})) return false;
             }
         }
     }
     return fan_portion(data, true);
 rectangles:
-    data->raster = box_page(data->pool, data->fan.im, page, (Lexer){p, p + len}, raw, compressed, n);
+    data->raster = box_page(file, data->fan.im, page, (Lexer){p, p + len}, part, n);
     return data->raster != NULL;
+}
+
+static bool fan_program(File *file, Obj contents, FanProgram *data)
+{
+    enum { PARTS = 63 };
+    Payload part[PARTS];
+    const bool list = contents.kind == ARRAY;
+    Lexer s = list ? elements(contents) : (Lexer){0};
+    int n = 0;
+    bool ok = list || contents.kind == DICT;
+    for (Obj v = list ? object(&s) : contents; ok && v.kind; v = list ? object(&s) : (Obj){0}) {
+        ok = n < PARTS && (!list || v.kind == REF) && stream_open(file, v, part + n);
+        if (!ok) break;
+        const Payload *one = part + n++;
+        ok = one->data.len <= FAN_LIMIT && (!one->count || !one->filter[one->count - 1].params.kind);
+    }
+    ok = ok && n && fan_streams(file, part, n, data);
+    while (n--) stream_close(part + n);
+    return ok;
 }
 
 bool clip_page(File *file, const Page *page, Frame *im)
@@ -5219,7 +5243,7 @@ static void order_sides(Pool *pool, Outline *p)
 // a copy of the backdrop. Only the frame is filtered as a whole.
 // Keep small runs in the exact joint sweep. Bound the lookahead by
 // the same limit as clip_run, even for empty paths.
-static int framed_marks(const Placed *v, int count)
+static int framed_marks(const Placed *v, int count, bool repaints)
 {
     if (count < 16 || v[1].draw->clip != v->draw->clip) return 0;
     int n = 0;
@@ -5230,8 +5254,11 @@ static int framed_marks(const Placed *v, int count)
             memcmp(&v[n].base, &v->base, sizeof(Matrix)))
             break;
         vertices += d->path.n;
+        if (repaints && !covers(v + n, v[n].bounds)) repaints = false;
     }
-    return n >= 16 && vertices >= 1024 ? n : 0;
+    // Inside a stack, solid fills that cover the whole frame replace
+    // just one colour. Breaking there would cut the same edges twice.
+    return !repaints && n >= 16 && vertices >= 1024 ? n : 0;
 }
 
 // A box cuts the many marks of a group as well where they are composed.
@@ -5286,25 +5313,25 @@ int clip_run(const Placed *ops, int count)
         int boxes = clipped_boxes(ops, count < (1 << 18) ? count : (1 << 18), NULL);
         return boxes >= 256 ? boxes : 0;
     }
-    int frame = framed_marks(ops, count);
+    int frame = framed_marks(ops, count, false);
     if (frame) return frame;
     if (replay_group(ops) || (!nested && boxed_group(ops)) || !vector_paint(d, ops->ctm, 0, false, &left)) return 0;
     int n = 1, pushes = 0, start = 0, levels = 0;
     while (n < count && n < (1 << 20) && ops[n].draw->clip) {
         if (n >= 8192 && 2 * pushes < n) break;
-        if (ops[n].draw->clip != ops[n - 1].draw->clip &&
-            (framed_marks(ops + n, count - n) || only_boxed(ops, n, count)))
-            break;
+        const Clip *c = ops[n].draw->clip, *prev = ops[n - 1].draw->clip;
+        if (c != prev && (framed_marks(ops + n, count - n, c->parent == prev) || only_boxed(ops, n, count))) break;
         if ((fine_dash(ops + n) && rectangular_clip(ops + n, &box)) || replay_group(ops + n) ||
             !vector_paint(ops[n].draw, ops[n].ctm, 0, false, &left))
             break;
         // An unrelated clip before or after a long stack should not
         // force them into a single geometric sweep. Keep marks on the
         // same clip together, including details between successive cuts.
-        const Clip *c = ops[n].draw->clip, *prev = ops[n - 1].draw->clip;
         if (c->parent == prev) {
             ++pushes;
             if (++levels == BLOCK && start) return start;
+        } else if (c == prev && levels && covers(ops + n, ops[n].bounds)) {
+            ++pushes;
         } else if (c != prev) {
             if (levels >= BLOCK) break;
             start = n;
@@ -5341,7 +5368,7 @@ int clip_sequence(Pool *pool, Frame *im, const Placed *ops, int count)
         // A field or a sparse compound mask can be solved more precisely
         // above. Otherwise shared_clip can apply the frame once, without
         // putting the boundaries of unrelated marks into the same sweep.
-        if (framed_marks(ops, count)) return 0;
+        if (framed_marks(ops, count, false)) return 0;
     }
     // About 0.1 ms for a paint. When intricate clips need more, the
     // ordinary painters are the faster ones.

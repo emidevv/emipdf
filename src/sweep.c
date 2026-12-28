@@ -29,9 +29,10 @@ typedef struct {
     Side *side;
     Run *run[WIDTHS];  // by the number of columns they meet
     int sides, side_cap, runs[WIDTHS], run_cap[WIDTHS];
-    void *store;
-    Lines *cells;  // in the store
-    int *sum;      // cells of each pixel inside the path
+    void *store, *more;
+    Lines *cells;      // in the store
+    Broad (*wide)[2];  // in more, if there are too many edges for them
+    int *sum;          // cells of each pixel inside the path
 } Scratch;
 typedef struct {
     Edge *edges;
@@ -141,6 +142,32 @@ static bool run_on(Scratch *s, Comb *c, const Side *e, int row, int last, int co
     return true;
 }
 
+// Can these edges and those of the list from first on wind too often for the cells?
+static bool crowded(const Scratch *s, int first)
+{
+    int64_t n = 0;
+    for (int k = 0; k < WIDTHS; ++k) n += s->runs[k];
+    if (n + s->sides <= CROWD) return false;
+    for (int k = first; k >= 0; k = s->side[k].next) ++n;
+    return n > CROWD;
+}
+static void crowd(const Scratch *s, Comb *c, int first)
+{
+    static const int columns[WIDTHS] = {4, 8, 12, 0};
+    for (int k = 0; k < WIDTHS; ++k)
+        for (int i = 0; i < s->runs[k]; i += CELL_MAX) {
+            int left = s->runs[k] - i;
+            comb_runs(c, s->run[k] + i, left < CELL_MAX ? left : CELL_MAX, columns[k]);
+            comb_empty(c);
+        }
+    for (int k = first, n = 1; k >= 0; k = s->side[k].next, ++n) {
+        const Side *e = s->side + k;
+        comb_edge(c, e->x, e->slope, e->from, e->to, e->weight);
+        if (n % CELL_MAX == 0) comb_empty(c);
+    }
+    comb_refill(c);
+}
+
 static bool tally_rows(void *ctx, int job, int slot)
 {
     const Pass *p = ctx;
@@ -218,15 +245,21 @@ static bool tally_rows(void *ctx, int job, int slot)
         }
         memset(s->sum, 0, (size_t)p->w * sizeof *s->sum);
         int from = 0, to = 0;
+        const bool many = !p->even && crowded(s, head[row - begin]);
+        if (many && !s->wide && !(s->wide = comb_wide(&s->more, p->w))) return false;
+        c.wide = many ? s->wide : NULL;
         for (int i = 0; i < combs; ++i) {
             comb_set(&c, top, height, i, combs);
-            comb_runs(&c, s->run[0], s->runs[0], 4);
-            comb_runs(&c, s->run[1], s->runs[1], 8);
-            comb_runs(&c, s->run[2], s->runs[2], 12);
-            comb_runs(&c, s->run[3], s->runs[3], 0);
-            for (int k = head[row - begin]; k >= 0; k = s->side[k].next) {
-                const Side *e = s->side + k;
-                comb_edge(&c, e->x, e->slope, e->from, e->to, e->weight);
+            if (many) crowd(s, &c, head[row - begin]);
+            else {
+                comb_runs(&c, s->run[0], s->runs[0], 4);
+                comb_runs(&c, s->run[1], s->runs[1], 8);
+                comb_runs(&c, s->run[2], s->runs[2], 12);
+                comb_runs(&c, s->run[3], s->runs[3], 0);
+                for (int k = head[row - begin]; k >= 0; k = s->side[k].next) {
+                    const Side *e = s->side + k;
+                    comb_edge(&c, e->x, e->slope, e->from, e->to, e->weight);
+                }
             }
             if (c.high < 0) continue;
             from = c.low / FINE;
@@ -270,6 +303,7 @@ static void free_scratch(Scratch *s)
     mem_free(s->side);
     for (int i = 0; i < WIDTHS; ++i) mem_free(s->run[i]);
     mem_free(s->store);
+    mem_free(s->more);
     mem_free(s->sum);
     *s = (Scratch){0};
 }
@@ -1452,7 +1486,7 @@ bool sweep_preferred(const Placed *op)
 // between the heights where one begins, ends or crosses another. But it divides
 // a row where no edge passes. So it is the better one, however long the path,
 // while few edges run side by side and across each other or little happens in
-// a row.
+// a row. But it has to sort them, which takes long if a row meets a crowd.
 static bool by_rows(const Placed *op, Box clip, bool *flat)
 {
     const Path p = op->draw->path;
@@ -1478,7 +1512,7 @@ static bool by_rows(const Placed *op, Box clip, bool *flat)
     double x = sides * (dx + level), y = sides * dy;
     *flat = x > y;
     if (fmax(x, y) > 1e8 && fmin(x, y) < .25 * fmax(x, y)) *flat = !*flat;
-    return (depth <= .5 && level <= 3 * w * h) || (ends + across * depth / 3) * across <= 1 << 17;
+    return (depth <= .5 && level <= 3 * w * h && across <= CROWD) || (ends + across * depth / 3) * across <= 1 << 17;
 }
 
 bool sweep_fill(Pool *pool, Frame *im, const Placed *op)
@@ -1492,7 +1526,7 @@ bool sweep_fill(Pool *pool, Frame *im, const Placed *op)
     if (!nonempty(clip)) return true;
     if (fan_fill(pool, im, op, clip)) return true;
     bool flat;
-    if (by_rows(op, clip, &flat)) return paint_over(pool, im, op, 1, false, NULL);
+    if (by_rows(op, clip, &flat) && d->path.n <= MOST_EDGES) return paint_over(pool, im, op, 1, false, NULL);
     Builder path = {0};
     bool ok = d->kind == FILL ? flatten_fill(&path, d->path, op->ctm, 0.0625)
                               : stroke_in(&path, d->path, op->ctm, d->pen, 0.015625, clip);

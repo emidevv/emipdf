@@ -7,92 +7,33 @@
 #include "region.h"
 #include <string.h>
 
-// Keep the residual of each operation while composing and inverting
-// the two PDF matrices. Neither the device nor the local origin need
-// lie on the pixel grid. The final rounding is at the sample point.
-typedef struct {
-    double hi, lo;
-} Precise;
-
-static inline Precise total(double a, double b)
+// A type 1 shading takes its inputs in its own coordinate system
+// (ISO 32000-1, 8.7.4.4). In default user space the page scale is a
+// ratio of lengths. Use it directly, then undo the shading translation
+// before applying the inverse linear map. A calculator can observe the
+// last bit of either input.
+static inline Point coordinates(const Field *f, double x, double y)
 {
-    double s = a + b, t = s - a;
-    return (Precise){s, (a - (s - t)) + (b - t)};
-}
-
-static inline Precise plus(Precise a, Precise b)
-{
-    Precise s = total(a.hi, b.hi);
-    return total(s.hi, s.lo + (a.lo + b.lo));
-}
-
-static inline Precise opposite(Precise a) { return (Precise){-a.hi, -a.lo}; }
-
-static inline Precise product(double a, double b)
-{
-    double p = a * b;
-    return (Precise){p, fma(a, b, -p)};
-}
-
-static inline Precise times_precise(Precise a, Precise b)
-{
-    Precise p = product(a.hi, b.hi);
-    return total(p.hi, p.lo + (a.hi * b.lo + a.lo * b.hi));
-}
-
-static inline Precise minor_value(Precise a, Precise b, Precise c, Precise d)
-{ return plus(times_precise(a, d), opposite(times_precise(b, c))); }
-
-static Precise ratio(Precise a, Precise b)
-{
-    double q = a.hi / b.hi;
-    return total(q, ((fma(-q, b.hi, a.hi) + a.lo) - q * b.lo) / b.hi);
-}
-
-static bool pixel_matrix(Matrix p, Matrix m, Matrix *hi, Matrix *lo)
-{
-    if (!matrix_ok(p) || !matrix_ok(m)) return false;
-    Precise a = plus(product(p.a, m.a), product(p.c, m.b));
-    Precise b = plus(product(p.b, m.a), product(p.d, m.b));
-    Precise c = plus(product(p.a, m.c), product(p.c, m.d));
-    Precise d = plus(product(p.b, m.c), product(p.d, m.d));
-    Precise e = plus(plus(product(p.a, m.e), product(p.c, m.f)), (Precise){p.e, 0});
-    Precise f = plus(plus(product(p.b, m.e), product(p.d, m.f)), (Precise){p.f, 0});
-    Precise det = minor_value(a, b, c, d);
-    if (fabs(det.hi) < 1e-100) return false;
-    Precise u = ratio(d, det), v = ratio(opposite(b), det);
-    Precise w = ratio(opposite(c), det), z = ratio(a, det);
-    Precise s = ratio(minor_value(c, d, e, f), det);
-    Precise t = ratio(minor_value(e, f, a, b), det);
-    *hi = (Matrix){u.hi, v.hi, w.hi, z.hi, s.hi, t.hi};
-    *lo = (Matrix){u.lo, v.lo, w.lo, z.lo, s.lo, t.lo};
-    return matrix_ok(*hi) && matrix_ok(*lo);
-}
-
-// A row has a common vertical contribution. On machines without
-// a hardware fused multiply-add, split the slope into halves so the
-// products with a short half-integer are both exact (Dekker).
-static void coordinates(double *restrict dst, int n, int x, int y, Precise step, Precise rise, Precise origin)
-{
-    Precise base = plus(times_precise(rise, (Precise){y + .5, 0}), origin);
-    if (!step.hi && !step.lo) {
-        for (int i = 0; i < n; ++i) dst[i] = base.hi;
-        return;
+    Matrix g = f->grid, m = f->local;
+    double u, v, scale = 1;
+    if (f->pixels) {
+        u = (g.a * x + g.c * y) / f->pixels + g.e;
+        v = (g.b * x + g.d * y) / f->pixels + g.f;
+    } else {
+        x -= g.e;
+        y -= g.f;
+        u = g.d * x - g.c * y;
+        v = g.a * y - g.b * x;
+        scale = determinant(g);
     }
-#if !defined(FP_FAST_FMA)
-    if (x >= 0 && x <= (1 << 24) - n) {
-        double split = 134217729. * step.hi;
-        double a = split - (split - step.hi), b = step.hi - a;
-        for (int i = 0; i < n; ++i) {
-            double at = x + i + .5, p = step.hi * at;
-            Precise s = total(p, base.hi);
-            double diff = (a * at - p) + b * at;
-            dst[i] = s.hi + (s.lo + ((diff + step.lo * at) + base.lo));
-        }
-        return;
-    }
-#endif
-    for (int i = 0; i < n; ++i) dst[i] = plus(times_precise(step, (Precise){(double)x + i + .5, 0}), base).hi;
+    // With mixed axes carry the common denominator through subtraction,
+    // so two shears need just one division per coordinate.
+    if (!m.b && !m.c) return (Point){(u / scale - m.e) * (1 / m.a), (v / scale - m.f) * (1 / m.d)};
+    if (!m.a && !m.d) return (Point){(v / scale - m.f) * (1 / m.b), (u / scale - m.e) * (1 / m.c)};
+    u -= m.e * scale;
+    v -= m.f * scale;
+    double det = scale * determinant(m);
+    return (Point){(m.d * u - m.c * v) / det, (m.a * v - m.b * u) / det};
 }
 
 bool shader_load(Shader *s, File *file, Obj d)
@@ -558,7 +499,12 @@ bool field_load(Field *f, Arena *arena, File *file, Obj d, Matrix ctm, bool comp
             !(f->domain[2] <= f->domain[3]))
             return false;
         f->ctm = concat(ctm, m);
-        if (!pixel_matrix(ctm, m, &f->inverse, &f->residual)) return false;
+        if (!matrix_ok(ctm) || !matrix_ok(m) || !invert(f->ctm, &f->inverse) ||
+            fabs(determinant(ctm) * determinant(m)) < 1e-100)
+            return false;
+        f->local = m;
+        f->pixels = file_grid(file, ctm, &f->grid);
+        if (!f->pixels) f->grid = ctm;
         // Compiled programs take 256 points at once. Everything else goes
         // through the interpreter of gradient.c, one point after another.
         Obj fn = get(file, d, "Function");
@@ -636,14 +582,16 @@ bool field_ends(Field *f, Region *r)
 static bool calculator_row(const Field *f, int slot, int y, int x0, int x1, float (*out)[4])
 {
     const double *d = f->domain;
-    Matrix m = f->inverse, r = f->residual;
     enum { CHUNK = 4 * FUNC_LANES };
     double u[CHUNK], v[CHUNK], rgb[FUNC_LANES][3];
     for (int x = x0; x < x1;) {
         int n = x1 - x < CHUNK ? x1 - x : CHUNK;
         float (*p)[4] = out + (x - x0);
-        coordinates(u, n, x, y, (Precise){m.a, r.a}, (Precise){m.c, r.c}, (Precise){m.e, r.e});
-        coordinates(v, n, x, y, (Precise){m.b, r.b}, (Precise){m.d, r.d}, (Precise){m.f, r.f});
+        for (int i = 0; i < n; ++i) {
+            Point q = coordinates(f, x + i + .5, y + .5);
+            u[i] = q.x;
+            v[i] = q.y;
+        }
         x += n;
         // A straight row lies in the shading domain if both endpoints do.
         if (f->fast && u[0] >= d[0] && u[0] <= d[1] && v[0] >= d[2] && v[0] <= d[3] && u[n - 1] >= d[0] &&
@@ -741,7 +689,6 @@ static bool filtered_row(const Field *f, int slot, int y, int x0, int x1, Pixel 
         // Ignore failures of probes outside the actual painted row.
         if (!neighbors[j]) neighbors[j] = row;
     }
-    Matrix m = f->inverse, r = f->residual;
     const double *d = f->domain;
     double u[FUNC_LANES], v[FUNC_LANES], rgb[FUNC_LANES][3];
     enum { EXTRA = 4 };
@@ -752,8 +699,8 @@ static bool filtered_row(const Field *f, int slot, int y, int x0, int x1, Pixel 
     double dx[EXTRA], dy[EXTRA];
     double a = 1 / sqrt(24.), b = 2 * a;
     for (int h = 0; h < EXTRA; ++h) {
-        dx[h] = a * m.a + b * m.c;
-        dy[h] = a * m.b + b * m.d;
+        dx[h] = a;
+        dy[h] = b;
         double temp = a;
         a = -b;
         b = temp;
@@ -762,18 +709,18 @@ static bool filtered_row(const Field *f, int slot, int y, int x0, int x1, Pixel 
         int k = 0, count = 0;
         for (; i < n && k < FUNC_LANES / EXTRA; ++i) {
             if (!transition(neighbors, i, n - 1) || local_average(neighbors, i, n - 1, out[i])) continue;
-            double x, z;
-            coordinates(&x, 1, x0 + i, y, (Precise){m.a, r.a}, (Precise){m.c, r.c}, (Precise){m.e, r.e});
-            coordinates(&z, 1, x0 + i, y, (Precise){m.b, r.b}, (Precise){m.d, r.d}, (Precise){m.f, r.f});
+            double x = x0 + i + .5, z = y + .5;
             int start = count;
             for (int h = 0; h < EXTRA; ++h) {
-                double s = x + dx[h], t = z + dy[h];
+                Point q = coordinates(f, x + dx[h], z + dy[h]);
+                double s = q.x, t = q.y;
                 if (s < d[0] || s > d[1] || t < d[2] || t > d[3]) continue;
                 u[count] = s;
                 v[count++] = t;
             }
             if (count > start) {
-                inside[k] = x >= d[0] && x <= d[1] && z >= d[2] && z <= d[3];
+                Point q = coordinates(f, x, z);
+                inside[k] = q.x >= d[0] && q.x <= d[1] && q.y >= d[2] && q.y <= d[3];
                 index[k] = i;
                 end[k++] = count;
             }

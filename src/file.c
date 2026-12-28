@@ -16,6 +16,7 @@
 #define MAX_NODES (1u << 22)
 #define MAX_SECTIONS 1024
 #define MAX_CLEAR ((size_t)768 << 20)  // of strings and of streams, for protected files
+#define MAX_FRONT ((size_t)1 << 30)    // of a stream behind some of its filters
 
 // An explicit free entry shadows all earlier versions of this object.
 // Only an absent slot may be supplied by a previous section. A broken one
@@ -996,6 +997,9 @@ struct File {
         Obj page;
         Node keys;
         size_t left;
+        Matrix ctm;
+        Box box;
+        int side;
     } found;       // last page
     size_t table;  // where a long table begins, until somebody looked there
     size_t size;
@@ -1023,7 +1027,7 @@ struct File {
     Scouts *scouts;
     int harvests;
     Places known, names, extents;  // by reference, and by address
-    Places direct_fonts, notes;
+    Places direct_fonts, notes, profiles;
     void *inks;
     Kept spaces;
     uint64_t seed;
@@ -1380,7 +1384,7 @@ static Names *index_names(const File *f, Obj dict)
     if (!n) return NULL;
     Lexer s = elements(dict);
     uint32_t count = 0, cap = 32;
-    for (Obj key; (key = token(&s)).kind != END;) {
+    for (Obj key; (key = next_key(&s)).kind != END;) {
         Obj value = key.kind == NAME ? object(&s) : bad;
         n->broken = value.kind <= INVALID;
         if (n->broken) break;
@@ -1466,15 +1470,6 @@ Pool *file_pool(File *f) { return pool_mine(f->pool) ? f->pool : NULL; }
 void file_share(File *f, bool shared) { f->shared = shared; }
 bool file_enter(File *f) { return gate_in(f); }
 void file_leave(File *f, bool entered) { gate_out(f, entered); }
-
-static Obj single(File *f, Obj v)
-{
-    if (v.kind != ARRAY) return v;
-    Lexer s = elements(v);
-    Obj first = object(&s);
-    if (token(&s).kind != END) return bad;
-    return resolve(f, first);
-}
 
 static bool start_stream(File *f, Obj v, Lexer *result)
 {
@@ -1586,17 +1581,6 @@ bool inflate_payload(File *f, Obj v, Buffer *out, size_t limit)
     return false;
 }
 
-bool stream_bytes(File *f, Obj v, Bytes *raw, bool *compressed, Obj *params)
-{
-    v = resolve(f, v);
-    if (!stream_payload(f, v, raw)) return false;
-    Obj filter = single(f, get(f, v, "Filter"));
-    *compressed = name(filter, "FlateDecode") || name(filter, "Fl");
-    *params = single(f, get(f, v, "DecodeParms"));
-    if (word(*params, "null")) *params = (Obj){0};
-    return (filter.kind == END || *compressed) && (params->kind == END || params->kind == DICT);
-}
-
 static bool param(File *f, Obj dict, const char *key, size_t def, size_t max, size_t *v)
 {
     Obj a = get(f, dict, key);
@@ -1671,63 +1655,156 @@ bool inflate_append(File *f, Bytes in, Buffer *out, size_t limit)
     return false;
 }
 
-bool apply_filter(File *f, Obj filter, Obj parms, Bytes raw, Buffer *out, size_t limit)
+static bool undo(File *f, const Wrap *w, Bytes raw, Buffer *out, size_t limit)
 {
-    if (word(parms, "null")) parms = (Obj){0};
-    if (parms.kind && parms.kind != DICT) return false;
-    if (name(filter, "FlateDecode") || name(filter, "Fl"))
-        return !out->len && inflate_append(f, raw, out, limit) && predictor(f, parms, out);
-    if (name(filter, "LZWDecode") || name(filter, "LZW")) {
-        size_t early;
-        return param(f, parms, "EarlyChange", 1, 1, &early) && filter_decode(LZW_FILTER, raw, out, limit, early) &&
-               predictor(f, parms, out);
+    static const Encoding other[] = {[BY_ASCII85] = A85_FILTER, [BY_HEX] = HEX_FILTER, [BY_RUNS] = RUN_FILTER};
+    size_t early;
+    if (w->kind == BY_FLATE) return !out->len && inflate_append(f, raw, out, limit) && predictor(f, w->params, out);
+    if (w->kind == BY_LZW)
+        return param(f, w->params, "EarlyChange", 1, 1, &early) &&
+               filter_decode(LZW_FILTER, raw, out, limit, early, NULL) && predictor(f, w->params, out);
+    return w->kind <= BY_RUNS && filter_decode(other[w->kind], raw, out, limit, false, file_pool(f));
+}
+
+static int wrap_kind(Obj filter)
+{
+    static const char *const names[][2] = {
+        [BY_FLATE] = {"FlateDecode", "Fl"},      [BY_LZW] = {"LZWDecode", "LZW"},
+        [BY_ASCII85] = {"ASCII85Decode", "A85"}, [BY_HEX] = {"ASCIIHexDecode", "AHx"},
+        [BY_RUNS] = {"RunLengthDecode", "RL"},   [BY_DCT] = {"DCTDecode", "DCT"},
+        [BY_FAX] = {"CCITTFaxDecode", "CCF"},    [BY_JPX] = {"JPXDecode", "JPXDecode"},
+        [BY_JBIG2] = {"JBIG2Decode", "JBIG2Decode"},
+    };
+    int i = sizeof names / sizeof *names;
+    while (i-- && !name(filter, names[i][0]) && !name(filter, names[i][1])) {}
+    return i;
+}
+
+bool apply_filter(File *f, Obj filter, Obj params, Bytes raw, Buffer *out, size_t limit)
+{
+    if (word(params, "null")) params = (Obj){0};
+    const int kind = wrap_kind(filter);
+    return kind >= 0 && (!params.kind || params.kind == DICT) && undo(f, &(Wrap){kind, params}, raw, out, limit);
+}
+
+// One more filter around the data. The one named Crypt is nothing if it stands for no encryption.
+// In a protected file that has to be known before: lock_stream() looks for the name in the array.
+static bool wrap(File *f, Payload *s, Obj filter, Obj params)
+{
+    const bool here = filter.kind == NAME || !f->lock;
+    filter = resolve(f, filter);
+    if (word(params, "null")) params = (Obj){0};
+    if (params.kind && params.kind != DICT) return false;
+    const int kind = wrap_kind(filter);
+    if (kind < 0) {
+        const Obj which = get(f, params, "Name");
+        return here && name(filter, "Crypt") && (!which.kind || name(which, "Identity"));
     }
-    if (parms.kind) return false;
-    if (name(filter, "ASCIIHexDecode") || name(filter, "AHx")) return filter_decode(HEX_FILTER, raw, out, limit, false);
-    if (name(filter, "ASCII85Decode") || name(filter, "A85")) return filter_decode(A85_FILTER, raw, out, limit, false);
-    if (name(filter, "RunLengthDecode") || name(filter, "RL")) return filter_decode(RUN_FILTER, raw, out, limit, false);
-    return false;
+    if (s->count == FILTERS) return false;
+    s->filter[s->count++] = (Wrap){kind, params};
+    return true;
+}
+
+// Parameters belong to the filter in the same place of the array. One filter can have them
+// in an array of one, and one in an array can do without.
+static bool wraps(File *f, Obj v, Payload *s)
+{
+    const Obj filter = get(f, v, "Filter");
+    Obj params = get(f, v, "DecodeParms");
+    s->count = 0;
+    if (!filter.kind || word(filter, "null")) return true;
+    Lexer names = elements(filter), args = elements(params);
+    if (filter.kind != ARRAY) {
+        if (params.kind == ARRAY) {
+            params = resolve(f, object(&args));
+            if (token(&args).kind) return false;
+        }
+        return wrap(f, s, filter, params);
+    }
+    Obj next = object(&names);
+    while (next.kind) {
+        const Obj one = next;
+        next = object(&names);
+        if (params.kind == ARRAY) {
+            if (!wrap(f, s, one, resolve(f, object(&args)))) return false;
+        } else if (!wrap(f, s, one, s->count || next.kind ? (Obj){0} : params)) return false;
+    }
+    return true;
+}
+
+bool stream_open(File *f, Obj v, Payload *s)
+{
+    *s = (Payload){0};
+    v = resolve(f, v);
+    return stream_payload(f, v, &s->data) && wraps(f, v, s);
+}
+
+void stream_close(Payload *s)
+{
+    discard(&s->own);
+    s->data = (Bytes){0};
+}
+
+bool stream_strip(File *f, Payload *s, int left, size_t limit)
+{
+    while (s->count > left) {
+        Buffer next = {0};
+        const bool ok = undo(f, s->filter, s->data, &next, limit);
+        if (ok) mem_past(s->data.data, s->data.len);
+        discard(&s->own);
+        s->own = next;
+        s->data = bytes(&next);
+        memmove(s->filter, s->filter + 1, (size_t)--s->count * sizeof *s->filter);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool stream_front(File *f, Payload *s)
+{
+    const Packing last = s->count ? s->filter[s->count - 1].kind : BY_RUNS;
+    return stream_strip(f, s, last == BY_FLATE || last > BY_RUNS, MAX_FRONT);
+}
+
+size_t stream_peek(const Payload *s, Byte *text, size_t cap)
+{
+    Bytes in = s->data;
+    Buffer own = {0};
+    int i = 0;
+    for (; i < s->count && (s->filter[i].kind == BY_ASCII85 || s->filter[i].kind == BY_HEX); ++i) {
+        Buffer next = {0};
+        if (in.len > 2 * cap + cap / 4) in.len = 2 * cap + cap / 4;
+        (void)filter_peek(s->filter[i].kind == BY_HEX ? HEX_FILTER : A85_FILTER, in, &next);
+        discard(&own);
+        own = next;
+        in = bytes(&own);
+    }
+    size_t n = 0;
+    if (i == s->count) {
+        n = in.len < cap ? in.len : cap;
+        if (n) memcpy(text, in.data, n);
+    } else if (i + 1 == s->count && s->filter[i].kind == BY_FLATE) n = flate_peek(in, text, cap);
+    discard(&own);
+    return n;
 }
 
 static bool decode_payload(File *f, Obj v, Bytes raw, Buffer *out, size_t limit, size_t *left)
 {
-    Obj filter = get(f, v, "Filter"), parms = get(f, v, "DecodeParms");
-    if (word(parms, "null")) parms = (Obj){0};
-    if (!filter.kind) return !parms.kind && append(out, raw.data, raw.len, limit);
-    if (filter.kind != ARRAY) return apply_filter(f, filter, single(f, parms), raw, out, limit);
-    Lexer names = elements(filter), args = elements(parms);
-    Obj next = object(&names);
-    Buffer prior = {0};
-    bool ok = false;
-    for (unsigned i = 0; next.kind && i < 8; ++i) {
-        Obj current = resolve(f, next);
-        next = object(&names);
-        Obj arg = parms.kind == ARRAY ? resolve(f, object(&args)) : parms;
-        if ((parms.kind == ARRAY && (!arg.kind || (!next.kind && token(&args).kind))) ||
-            (parms.kind && parms.kind != ARRAY && next.kind))
-            break;
-        if (!next.kind) {
-            ok = apply_filter(f, current, arg, raw, out, limit);
-            break;
-        }
-        // Intermediate data can be larger than the final stream. Bound
-        // it independently and keep at most two decoded stages alive.
-        Buffer tmp = {0};
+    Payload s = {.data = raw};
+    bool ok = wraps(f, v, &s);
+    if (ok && !s.count) return append(out, raw.data, raw.len, limit);
+    // Intermediate data can be larger than the final stream. Bound
+    // it independently and keep at most two decoded stages alive.
+    while (ok && s.count > 1) {
         size_t cap = limit < MAX_OBJECT ? MAX_OBJECT : limit;
         if (left && cap > *left) cap = *left;
-        if (!apply_filter(f, current, arg, raw, &tmp, cap)) {
-            discard(&tmp);
-            break;
-        }
-        if (left) {
-            *left -= tmp.len;
-            if (limit > *left) limit = *left;
-        }
-        discard(&prior);
-        prior = tmp;
-        raw = bytes(&prior);
+        ok = stream_strip(f, &s, s.count - 1, cap);
+        if (!ok || !left) continue;
+        *left -= s.data.len;
+        if (limit > *left) limit = *left;
     }
-    discard(&prior);
+    ok = ok && undo(f, s.filter, s.data, out, limit);
+    stream_close(&s);
     return ok;
 }
 
@@ -1738,17 +1815,20 @@ bool decode_stream(File *f, Obj v, Buffer *out, size_t limit)
     return !out->len && payload(f, v, &raw) && decode_payload(f, v, raw, out, limit, NULL);
 }
 
-void *file_note(File *f, Obj v, void *note)
+static void *noted(File *f, Places *among, Obj v, void *note)
 {
     v = resolve(f, v);
     if (v.kind != DICT || !v.raw.data) return NULL;
     const bool shared = gate_in(f);
-    Place *p = place(&f->notes, (uintptr_t)v.raw.data, note);
+    Place *p = place(among, (uintptr_t)v.raw.data, note);
     if (p && note) p->is.at = note;
     void *is = p ? p->is.at : NULL;
     gate_out(f, shared);
     return is;
 }
+
+void *file_note(File *f, Obj v, void *note) { return noted(f, &f->notes, v, note); }
+void *file_profile(File *f, Obj v, void *note) { return noted(f, &f->profiles, v, note); }
 
 void **file_inks(File *f) { return &f->inks; }
 Kept *file_spaces(File *f) { return &f->spaces; }
@@ -1825,8 +1905,8 @@ static bool blob_index(Bytes text, size_t first, size_t n, size_t size, uint32_t
 
 static bool payload_flate(File *f, Obj dict)
 {
-    Obj filter = single(f, get(f, dict, "Filter")), parms = single(f, get(f, dict, "DecodeParms"));
-    return (name(filter, "FlateDecode") || name(filter, "Fl")) && (!parms.kind || word(parms, "null"));
+    Payload s;
+    return wraps(f, dict, &s) && stream_flate(&s);
 }
 
 static bool blob_open(File *f, Blob *b)
@@ -2337,7 +2417,7 @@ static bool inspect(Obj dict, Node *node)
     Lexer s = elements(dict);
     *node = (Node){0};
     for (;;) {
-        Obj key = token(&s);
+        Obj key = next_key(&s);
         if (key.kind == END) return true;
         Obj v = object(&s);
         if (key.kind != NAME || v.kind <= INVALID) return false;
@@ -3645,6 +3725,7 @@ void file_close(File *f)
     mem_free(f->extents.place);
     mem_free(f->direct_fonts.place);
     mem_free(f->notes.place);
+    mem_free(f->profiles.place);
     for (size_t i = 0; f->blobs && i <= f->blob_mask; ++i)
         if (f->blobs[i]) blob_drop(f->blobs[i]);
     while (f->rows) {
@@ -3702,10 +3783,25 @@ bool file_page(File *f, int number, int side, Page *page, Frame *im)
     default: m = (Matrix){x, 0, 0, -y, -x * box.x0, y * box.y1}; break;
     }
     Obj contents = lookup(f, field(v, "Contents"), &bytes_left);
+    f->found.ctm = m;
+    f->found.box = box;
+    f->found.side = side;
     *page = (Page){v, resolve(f, found.resources), contents, box, m, im->w, im->h};
     if (page->resources.kind && page->resources.kind != DICT) return false;
     // Contents is optional. Only null and a missing key mean no program.
     // lookup() distinguishes both from an unresolved reference (INVALID).
     if (word(page->contents, "null")) page->contents = (Obj){0};
     return matrix_ok(m) && (page->contents.kind == END || page->contents.kind == ARRAY || page->contents.kind == DICT);
+}
+
+int file_grid(const File *f, Matrix m, Matrix *user)
+{
+    Matrix p = f->found.ctm;
+    if (!f->found.side || m.a != p.a || m.b != p.b || m.c != p.c || m.d != p.d || m.e != p.e || m.f != p.f) return 0;
+    Box b = f->found.box;
+    double span = fmax(b.x1 - b.x0, b.y1 - b.y0);
+    // The device axes are a signed permutation of the page axes.
+    double x = copysign(span, m.a ? m.a : m.b), y = copysign(span, m.d ? m.d : m.c);
+    *user = (Matrix){m.a ? x : 0, m.c ? y : 0, m.b ? x : 0, m.d ? y : 0, x < 0 ? b.x1 : b.x0, y < 0 ? b.y1 : b.y0};
+    return f->found.side;
 }

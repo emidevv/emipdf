@@ -44,7 +44,8 @@ void flate_steps(FlateStep *s, unsigned unit);
 bool predict_row(Byte *row, const Byte *prior, size_t len, int stride, int kind);
 
 // For one or more large streams, start speculative parallel decoding and
-// receive ordered fragments. The stream owns its pool until flate_end.
+// receive ordered fragments, *count at most and an empty one behind them.
+// The stream owns its pool until flate_end.
 // The caller owns every returned buffer even on failure. No pixels may
 // be published until flate_end verifies every checksum. first
 // indicates the first fragment of a new input stream.
@@ -57,9 +58,9 @@ FlateFlow *flate_fine(const Bytes *input, int streams, size_t limit, Pool *pool,
 // Single-stream fine fragments with a short queue for callers using
 // the same workers to paint while the next fragments are decoded.
 FlateFlow *flate_lend(Bytes in, size_t limit, Pool *pool, int *count);
-// Binary streams can return more than FLATE_FRAGMENTS, by flate_borrow. Hand
+// Binary streams return any number of fragments, by flate_borrow. Hand
 // each one back early to bound memory independently of size.
-FlateFlow *flate_window(Bytes in, size_t limit, Pool *pool, int *count);
+FlateFlow *flate_window(Bytes in, size_t limit, Pool *pool);
 bool flate_next(FlateFlow *flow, Buffer *dst, bool *first);
 // The same for a binary stream whose bytes are only looked at. They lie
 // somewhere inside the memory lent with them, which flate_recycle takes back.

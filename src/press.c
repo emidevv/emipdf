@@ -672,12 +672,10 @@ static size_t profile_need(Bytes icc)
 // More than half of a profile can be tables for other purposes. These stay packed.
 static bool profile_read(File *file, Obj profile, Buffer *icc)
 {
-    Bytes raw;
-    Obj params;
-    bool packed, more = true;
-    if (!stream_bytes(file, profile, &raw, &packed, &params) || !packed || params.kind)
-        return decode_stream(file, profile, icc, LONGEST);
-    Pieces *p = pieces_open(raw);
+    Payload s;
+    bool more = true;
+    if (!stream_open(file, profile, &s) || !stream_flate(&s)) return decode_stream(file, profile, icc, LONGEST);
+    Pieces *p = pieces_open(s.data);
     bool ok = p;
     size_t used = 0, need;
     while (ok && more && (need = profile_need(bytes(icc))) > icc->len)
@@ -770,10 +768,10 @@ Press *press_open(File *file, Obj profile)
         return inks ? *inks : &device;
     }
     pthread_mutex_lock(&lock);
-    Press *p = file_note(file, profile, NULL);
+    Press *p = file_profile(file, profile, NULL);
     if (!p) {
         p = press_load(file, profile);
-        file_note(file, profile, p ? p : &none);
+        file_profile(file, profile, p ? p : &none);
     }
     pthread_mutex_unlock(&lock);
     return p == &none ? NULL : p;
