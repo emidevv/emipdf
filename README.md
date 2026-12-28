@@ -16,7 +16,7 @@ With the same two paths, `make asan` builds it with AddressSanitizer and Undefin
 
     ./emipdf file.pdf 1000 out 1 3
 
-draws pages 1 and 3 with a long side of 1000 pixels into `out_p1.ppm` and `out_p3.ppm`, and prints one line of JSON per step, in the arena's format. A step that fails has `error` in its line, a page that MuPDF has drawn `"mupdf":true`.
+draws pages 1 and 3 with a long side of 1000 pixels into `out_p1.ppm` and `out_p3.ppm`, and prints one line of JSON per step, in the arena's format. A step that fails has `error` in its line, a page that MuPDF has drawn `"mupdf":true`, and one on which something is left out since it lies too deep in forms or patterns `"incompleta":true`.
 
 ## Good to know
 

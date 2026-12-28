@@ -7,6 +7,7 @@ wherever no side passes near it. The library may not be asked.
 
 from math import cos, hypot, pi, sin
 import random
+from resource import RUSAGE_CHILDREN, getrusage
 import sys
 import tempfile
 from pdfwriter import document, render
@@ -103,8 +104,23 @@ def check(work, binary, seed):
     return clear
 
 
+def words(work, binary, count):
+    """So many words within two letters: the picture, and what it costs."""
+    r = random.Random(count)
+    text = ["BT 7 Tr /F 200 Tf 20 60 Td (AB) Tj ET 0 0 240 240 re f 0 .5 1 rg"]
+    text += [f"BT 0 Tr /F 9 Tf {r.randint(0, 220)} {r.randint(40, 220)} Td (abcdef) Tj ET" for _ in range(count)]
+    font = "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> >>"
+    before = getrusage(RUSAGE_CHILDREN).ru_utime
+    picture = render(work, binary, document("\n".join(text), (), font, (SIDE, SIDE)), SIDE)
+    assert picture, f"{count} words were refused"
+    return picture[2], getrusage(RUSAGE_CHILDREN).ru_utime - before
+
+
 with tempfile.TemporaryDirectory() as work:
     count = int(sys.argv[2]) if len(sys.argv) > 2 else 60
     clear = sum(check(work, sys.argv[1], seed) for seed in range(count))
     assert clear > 25 * count, clear
+    (_, some), (picture, many) = (words(work, sys.argv[1], n) for n in (800, 7000))
+    assert many < 20 * max(some, 0.04), f"7000 words in a clip take {many:.2f} s, 800 only {some:.2f}"
+    assert picture[:3] == picture[-3:] == b"\xff" * 3 and bytes((0, 128, 255)) in picture
     print(f"{count} pages of marks under chains of clips, {clear} pixels passed")

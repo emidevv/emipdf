@@ -99,7 +99,14 @@ int main(void)
             submit(pool, ticket, exercise, &brief, 640, true);
             CHECK(!receive_ticket(pool, ticket) && parallel(pool, 2, exercise, &brief));
             submit(pool, ticket, exercise, &brief, 640, true);
-            CHECK(pause_brief(pool) && ready(pool, ticket) && !pause_brief(pool));
+            CHECK(pause_stream(pool) == BRIEF_STREAM && ready(pool, ticket) && pause_stream(pool) == NO_STREAM);
+            // One of long tickets waits for nobody but the owner, who can pause it.
+            CHECK(begin_stream(pool));
+            submit(pool, ticket, exercise, &brief, 1, true);
+            CHECK(pause_stream(pool) == LONG_STREAM && ready(pool, ticket) && parallel(pool, 2, exercise, &brief));
+            resume_stream(pool, LONG_STREAM);
+            submit(pool, ticket, exercise, &brief, 1, true);
+            CHECK(!begin_stream(pool) && finish_stream(pool) && ready(pool, ticket));
             t.stop = -1;
         }
     }

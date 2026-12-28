@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "blend.h"
+#include "clip.h"
 #include "mark.h"
 #include "rect.h"
 #include "shade.h"
@@ -273,6 +274,21 @@ static void span(uint64_t *bits, int row, int start, int end)
     }
 }
 
+// The eight lines of a row of pixels, with one span in each. What lies within all of them is filled at once.
+static void spans(uint64_t *bits, const int from[8], const int to[8])
+{
+    int a = 0, b = INT_MAX;
+    for (int k = 0; k < 8; ++k) {
+        if (a < (from[k] + 7) >> 3) a = (from[k] + 7) >> 3;
+        if (b > to[k] >> 3) b = to[k] >> 3;
+    }
+    for (int i = a; i < b; ++i) bits[i] = ~UINT64_C(0);
+    for (int k = 0; k < 8; ++k) {
+        span(bits, k, from[k], a < b ? 8 * a : to[k]);
+        if (a < b) span(bits, k, 8 * b, to[k]);
+    }
+}
+
 typedef struct {
     double x, y, slope;
     int sign, end, next;
@@ -283,7 +299,7 @@ typedef struct {
 static bool window_coverage(uint64_t *mask, int x0, int y0, int w, int h, Path p, Matrix m, bool even)
 {
     Builder b = {0};
-    if (!matrix_ok(m) || !flatten_fill(&b, p, m, .001)) {
+    if (!matrix_ok(m) || !flatten_seen(&b, p, m, .001, (Box){x0, y0, x0 + (double)w, y0 + (double)h})) {
         clear_path(&b);
         return false;
     }
@@ -305,7 +321,7 @@ static bool window_coverage(uint64_t *mask, int x0, int y0, int w, int h, Path p
     MaskEdge *edges = mem_new((size_t)b.n, sizeof *edges);
     int *starts = mem_new((size_t)h * 8, sizeof *starts);
     bool ok = delta && busy && edges && starts;
-    int active = -1;
+    int active = -1, left[8], right[8];
     int64_t budget = 1 << 27;
     if (ok)
         for (int i = 0; i < h * 8; ++i) starts[i] = -1;
@@ -349,18 +365,17 @@ static bool window_coverage(uint64_t *mask, int x0, int y0, int w, int h, Path p
             if (e->end == y + 1) *j = e->next;
             else j = &e->next;
         }
-        if (!n) continue;
         uint64_t *out = mask + (size_t)(y >> 3) * w;
+        left[y & 7] = right[y & 7] = 0;
         if (n == 2) {
-            span(out, y & 7, lo, hi);
+            left[y & 7] = lo;
+            right[y & 7] = hi;
             delta[lo] = 0;
             delta[hi] = 0;
             busy[lo >> 6] = 0;
             busy[hi >> 6] = 0;
-            continue;
         }
-        int start = 0, sum = 0;
-        for (int i = lo >> 6; i <= hi >> 6; ++i) {
+        for (int i = lo >> 6, start = 0, sum = 0; n != 2 && i <= hi >> 6; ++i) {
             uint64_t bits = busy[i];
             busy[i] = 0;
             for (; bits; bits &= bits - 1) {
@@ -371,6 +386,7 @@ static bool window_coverage(uint64_t *mask, int x0, int y0, int w, int h, Path p
                 delta[x] = 0;
             }
         }
+        if ((y & 7) == 7) spans(out, left, right);
     }
     mem_free(starts);
     mem_free(edges);
@@ -406,14 +422,8 @@ typedef struct {
     bool literal;
 } Variation;
 
-static bool variation(Bytes code, const double domain[4], const double range[6], Matrix m, double *slope)
+static bool program_variation(Bytes code, int n, int outputs, Variation v[32])
 {
-    Variation v[32];
-    int n = 2;
-    v[0] = (Variation){
-        .lo = domain[0], .hi = domain[1], .d = {fmax(fabs(domain[0]), fabs(domain[1])), fmax(fabs(m.a), fabs(m.c))}};
-    v[1] = (Variation){
-        .lo = domain[2], .hi = domain[3], .d = {fmax(fabs(domain[2]), fabs(domain[3])), fmax(fabs(m.b), fabs(m.d))}};
     Lexer l = lexer(code);
     if (token(&l).kind != PROC) return false;
     for (;;) {
@@ -498,42 +508,81 @@ static bool variation(Bytes code, const double domain[4], const double range[6],
             if (!(r.d[k] <= 1e8)) return false;
         v[n++] = r;
     }
-    if (n != 3 || token(&l).kind != END) return false;
-    if (slope) *slope = fmax(v[0].d[1], fmax(v[1].d[1], v[2].d[1]));
+    return n == outputs && token(&l).kind == END;
+}
+
+static bool in_ranges(File *file, Obj ranges, int n, const Variation *v)
+{
+    double r[6];
+    if (number_list(file, ranges, r, 2 * n) != 2 * n) return false;
+    for (int i = 0; i < n; ++i)
+        if (v[i].lo < r[2 * i] || v[i].hi > r[2 * i + 1]) return false;
+    return true;
+}
+
+// From up to three inputs to as many outputs, none of which is cut to a range. There can be a function for each.
+static bool function_variation(File *file, Obj fn, int inputs, int outputs, Variation v[32])
+{
+    Variation in[3], out[3];
+    if (fn.kind == ARRAY && outputs > 1) {
+        memcpy(in, v, sizeof in);
+        for (int i = 0; i < outputs; ++i) {
+            Obj part = resolve(file, item(fn, i));
+            memcpy(v, in, sizeof in);
+            if (!function_variation(file, part, inputs, 1, v)) return false;
+            out[i] = v[0];
+        }
+        memcpy(v, out, sizeof out);
+        return !item(fn, outputs).kind;
+    }
+    Buffer code = {0};
+    bool ok = get(file, fn, "FunctionType").num == 4 && in_ranges(file, get(file, fn, "Domain"), inputs, v) &&
+              decode_stream(file, fn, &code, 4096) && program_variation(bytes(&code), inputs, outputs, v) &&
+              in_ranges(file, get(file, fn, "Range"), outputs, v);
+    discard(&code);
+    return ok;
+}
+
+// How the colours of a shading vary in a direction in which its inputs change by du and dv.
+static bool color_variation(File *file, Obj shading, const double *domain, double du, double dv, double *slope)
+{
+    Variation v[32] = {
+        {.lo = domain[0], .hi = domain[1], .d = {fmax(fabs(domain[0]), fabs(domain[1])), fabs(du)}},
+        {.lo = domain[2], .hi = domain[3], .d = {fmax(fabs(domain[2]), fabs(domain[3])), fabs(dv)}},
+    };
+    const Obj space = get(file, shading, "ColorSpace");
+    if (!function_variation(file, get(file, shading, "Function"), 2, 3, v)) return false;
+    // Three inks go through a function of their own.
+    if (space.kind == ARRAY ? !name(resolve(file, item(space, 0)), "DeviceN") ||
+                                  !name(resolve(file, item(space, 2)), "DeviceRGB") ||
+                                  !function_variation(file, resolve(file, item(space, 3)), 3, 3, v)
+                            : !name(space, "DeviceRGB"))
+        return false;
+    *slope = fmax(v[0].d[1], fmax(v[1].d[1], v[2].d[1]));
     // The three-point Gauss remainder on a unit interval is bounded
     // by max |f^(6)| / 2016000. Positive weights add the two axis
     // errors. A bound of 1/16 here costs < 0.012 of an 8-bit step.
-    for (int i = 0; i < 3; ++i)
-        if (v[i].lo < range[2 * i] || v[i].hi > range[2 * i + 1] || v[i].d[6] > 1. / 16) return false;
-    return true;
+    return fmax(v[0].d[6], fmax(v[1].d[6], v[2].d[6])) <= 1. / 16;
 }
 
 static bool smooth_shader(File *file, Obj resource, Stencil *s, double *slope)
 {
-    if (s->shader.boxed) return false;
-    Obj fn = get(file, resource, "Function");
-    double range[6], domain[4];
-    if (get(file, fn, "FunctionType").num != 4 || !numbers(get(file, fn, "Domain"), domain, 4) ||
-        !numbers(get(file, fn, "Range"), range, 6))
-        return false;
     const double *d = s->shader.domain;
+    if (s->shader.boxed) return false;
     for (int i = 0; i < 4; ++i)
-        if (!(d[i] == domain[i] && fabs(d[i]) <= 1e8)) return false;
+        if (!(fabs(d[i]) <= 1e8)) return false;
     Matrix m = concat(s->shader.inverse, s->inverse);
     if (!matrix_ok(m)) return false;
     double u = .5 * (fabs(m.a) + fabs(m.c)), v = .5 * (fabs(m.b) + fabs(m.d));
     s->interior = (Box){d[0] + u, d[2] + v, d[1] - u, d[3] - v};
     s->local = m;
-    Buffer code = {0};
     // Bound the two pure partial derivatives independently. Combining
     // both coordinate changes in every product would also include
     // mixed derivatives, which the tensor-product rule does not need.
-    Matrix dx = {m.a, m.b, 0, 0, 0, 0}, dy = {m.c, m.d, 0, 0, 0, 0};
     double x = 0, y = 0;
-    bool ok = nonempty(s->interior) && decode_stream(file, fn, &code, 4096) &&
-              variation(bytes(&code), domain, range, dx, &x) && variation(bytes(&code), domain, range, dy, &y);
+    bool ok = nonempty(s->interior) && color_variation(file, resource, d, m.a, m.b, &x) &&
+              color_variation(file, resource, d, m.c, m.d, &y);
     if (ok && slope) *slope = fmax(x, y);
-    discard(&code);
     return ok;
 }
 
@@ -686,16 +735,32 @@ static bool footprint(const Draw *d, Matrix base, Box bounds, Box *b)
 // Where a line folds back or crosses itself, length times width counts
 // the overlap twice. Integrate the union of the strips, joins and caps
 // (ISO 32000-1, 8.5.3.2) with the ordinary vector rasterizer.
-static bool stroke_area(Raster *r, const Draw *d, Matrix m)
+static bool stroke_area(Raster *r, const Draw *d, Matrix m, Matrix base, const Box *cut)
 {
     size_t count = (size_t)r->w * r->h;
     if (count > (1u << 20) || d->path.n >= LONG_PATH) return false;
     Frame mask = {.w = r->w, .h = r->h, .data = mem_zero(count, 3)};
+    if (!mask.data) return false;
     m.e -= r->x;
     m.f -= r->y;
     Draw line = {.kind = STROKE, .path = d->path, .pen = d->pen, .ink = {.color = {1, 1, 1}, .alpha = 1}};
     Placed white = {&line, m, IDENTITY, {0, 0, r->w, r->h}};
-    bool ok = mask.data && paint(NULL, &mask, &white, 1, false);
+    bool ok;
+    if (cut) {
+        // A turned form can cut the stroke even when its centreline
+        // lies inside. Intersect the outline with the box in one sweep.
+        Builder path = {0};
+        base.e -= r->x;
+        base.f -= r->y;
+        ok = rectangle(&path, cut->x0, cut->y0, cut->x1 - cut->x0, cut->y1 - cut->y0);
+        if (ok) {
+            Clip clip = clip_within(NULL, view_path(&path), base, false);
+            line.clip = &clip;
+            int64_t spare = SOME_WORK;
+            ok = clip_sequence(NULL, &mask, &white, 1, &spare, SOME_WORK) == 1;
+        }
+        clear_path(&path);
+    } else ok = paint(NULL, &mask, &white, 1, false);
     if (ok)
         for (size_t i = 0; i < count; ++i) r->pixels[i] = times(r->color, mask.data[3 * i] / 255.f);
     mem_free(mask.data);
@@ -797,7 +862,8 @@ static bool component(File *file, const Draw *d, Raster *r, int columns, int row
         if (!r->pixels || !invert(base, &local)) return false;
         // Keep the length integral for a single segment and for lines
         // so fine that a byte of coverage gives fewer than eight steps.
-        if (d->path.n > 2 && width * 255 >= 8 && covers(box, local, b) && stroke_area(r, d, ctm)) return true;
+        if (d->path.n > 2 && width * 255 >= 8 && stroke_area(r, d, ctm, base, covers(box, local, b) ? NULL : &box))
+            return true;
         return thin_stroke(r->pixels, x, y, w, h, d->path, ctm, width, r->color, local, box);
     }
     if (!raster_clip(r, d, base, box, bounds)) return false;
@@ -815,7 +881,7 @@ static bool component(File *file, const Draw *d, Raster *r, int columns, int row
             ok = ok && s.banks && shader_load(&s.shader, file, d->resource);
             if (ok) s.smooth = smooth_shader(file, d->resource, &s, NULL);
             for (int i = 0; ok && i < threads; ++i) {
-                s.banks[i] = registers_new(s.shader.fn);
+                s.banks[i] = shader_bank(&s.shader);
                 ok = s.banks[i] != NULL;
             }
         }
@@ -1417,13 +1483,22 @@ static Texture *texture(Atlas *a, const Program *p)
     return NULL;
 }
 
+// Whether only boxes clip a form. compose() refuses all others, and so late that all pictures before are made in vain.
+static bool in_boxes(const Clip *c)
+{
+    Box b;
+    for (int left = 128; c; c = c->parent)
+        if (--left < 0 || !path_box(c->path, &b)) return false;
+    return true;
+}
+
 // Reverse postorder of the Form DAG puts every caller before its
 // callees. Propagate the maximum projected size over all incoming
 // transforms first. This avoids creating different rasters of one
 // program on each route through a diamond-shaped graph.
 static bool order(Atlas *a, const Program *p, int depth)
 {
-    if (!p || !p->complete || !nonempty(p->box) || depth > 64 || (!p->group && p->sets_state) ||
+    if (!p || !p->complete || !nonempty(p->box) || depth > 64 || (!p->group && p->sets_paint) ||
         ++a->nodes > (a->probe ? 256 : 16384))
         return false;
     if (texture(a, p)) {
@@ -1440,7 +1515,7 @@ static bool order(Atlas *a, const Program *p, int depth)
             if (a->probe && --a->budget < 0) return false;
             if (d->ink.mode != NORMAL) dependent = true;
             if (d->kind == FORM) {
-                if (!order(a, d->child, depth + 1)) return false;
+                if ((!a->probe && !in_boxes(d->clip)) || !order(a, d->child, depth + 1)) return false;
                 const Texture *child = texture(a, d->child);
                 if (child->backdrop) dependent = true;
                 if (expanded < 65536) expanded += child->expanded;
@@ -1517,9 +1592,13 @@ static bool fit_atlas(Atlas *a, double root_size)
         // already filtered inputs and can use a smaller minimum size.
         double floor_size = a->resolved ? (p->group ? 48 : 192) : (p->group ? 80 : 128);
         double extent = fmax(t->demand, floor_size);
-        if (a->halves)
-            for (extent = t->demand; extent < floor_size;) extent *= 2;
-        // The last digits of a rotated matrix must not cost a stride.
+        if (a->halves) {
+            // Round a projected length to a whole texel before padding.
+            // A small error in a rotation must not add a stride to each
+            // level, or select a different mip at a half-size placement.
+            for (extent = t->demand; extent + .5 < floor_size;) extent *= 2;
+            extent = round(extent);
+        }
         t->side = 16 * (int)ceil(extent / 16 - 1e-7);
         // Isolated forms are rendered once, nonisolated groups once
         // per distinct backdrop. Count retained planes and mark passes
@@ -1602,6 +1681,7 @@ static bool compose(Atlas *a, Frame *im, Level *dst, const Draw *d, Matrix base,
     if (!nonempty(b)) return true;
     double desired = resolution(m, p->box) * (dst ? 1 : a->density);
     if (!(desired > 0 && desired <= 8192)) return false;
+    if (a->halves) desired = round(desired);
     Texture *t = build_texture(a, p, depth + 1, m, dst);
     if (!t) return false;
     // At final projection use positive, bilinear weights within each
@@ -1648,8 +1728,13 @@ static bool compose(Atlas *a, Frame *im, Level *dst, const Draw *d, Matrix base,
                 double area = fabs(determinant(c.sample));
                 double major = resolution(c.sample, (Box){0, 0, 1, 1});
                 if (area >= .8 && area <= 1.6 && major * major <= area * 1.00001 && c.src->side >= 4 &&
-                    fabs(c.sample.e) < 1e8 && fabs(c.sample.f) < 1e8)
-                    c.kernel = !a->resolved && depth == 2 ? SPLINE_FILTER : TENT_FILTER;
+                    fabs(c.sample.e) < 1e8 && fabs(c.sample.f) < 1e8) {
+                    // Small groups can afford a cubic before each fold.
+                    // Subtract the texel's own variance, 1/12, from that
+                    // of the footprint, area/12. The cubic adds b/3.
+                    if (a->halves && c.src->side <= 256) c.filter = (float)fmax(0, .25 * (area - 1));
+                    else c.kernel = !a->resolved && depth == 2 ? SPLINE_FILTER : TENT_FILTER;
+                }
             }
         }
         int cost = dst ? 1 : 25;
@@ -1956,6 +2041,7 @@ typedef struct {
     double x, y;
     float weight;
 } Tap;
+enum { MAX_ACROSS = 6, MAX_TAPS = MAX_ACROSS * MAX_ACROSS };
 typedef struct {
     Composite *layers;
     Frame *im;
@@ -1968,7 +2054,7 @@ typedef struct {
     bool reduce, rotated, joint;
     Matrix to_group;
     Point radius;
-    Tap taps[36];
+    Tap taps[MAX_TAPS];
 } Replay;
 
 // A normal, isolated source is independent of both backdrops.
@@ -2216,7 +2302,7 @@ static bool replay_row(void *ctx, int job, int slot)
             project_pixel(r, q, s);
             continue;
         }
-        Pixel tile[36] = {0};
+        Pixel tile[MAX_TAPS] = {0};
         for (int k = 0; k < r->count; ++k) {
             const Composite *c = r->layers + k;
             if (x < c->x0 || x >= c->x1 || y < c->y0 || y >= c->clip.y1) continue;
@@ -2291,6 +2377,11 @@ static bool motif_extent(const Program *p, double *size)
     return isfinite(*size);
 }
 
+static bool folds(Blend mode)
+{
+    return mode != NORMAL && mode != SCREEN && mode != MULTIPLY && mode != EXCLUSION;
+}
+
 // A two-level projection only stores the shared grandchild. The first
 // filter integrates the smallest caller footprint over linear tents.
 // A later quadratic reconstruction adds the variance difference for
@@ -2303,6 +2394,7 @@ typedef struct {
     float alpha, variance;
     Blend mode;
     int first, end;
+    bool tent;
 } Instance;
 typedef struct {
     Replay *replay;
@@ -2312,6 +2404,7 @@ typedef struct {
     Batch batch;
     float weight[4];
     int count, used;
+    bool fine;
     Instance parents[32], calls[CALLS];
 } Projection;
 
@@ -2399,7 +2492,8 @@ static void stamp_row(const Level *l, const Instance *c, Pixel *dst, int start, 
     Matrix m = c->sample;
     if (!row_interval(m, y, n - 2 * HALO, HALO, &start, &end)) return;
     Point p = map(m, start + .5, y + .5);
-    uint64_t u = fixed(p.x + HALO), v = fixed(p.y + HALO);
+    double origin = c->tent ? HALO - .5 : HALO;
+    uint64_t u = fixed(p.x + origin), v = fixed(p.y + origin);
     uint64_t du = fixed(m.a), dv = fixed(m.b);
     for (int x = start; x < end; ++x, u += du, v += dv) {
         unsigned i = u >> 32, j = v >> 32;
@@ -2416,7 +2510,9 @@ static void stamp_row(const Level *l, const Instance *c, Pixel *dst, int start, 
             __builtin_prefetch(q + n, 0, 1);
         }
 #endif
-        Pixel s = spline(l->data + j * n + i, n, fraction(u), fraction(v), c->variance);
+        const Pixel *texel = l->data + j * n + i;
+        Pixel s = c->tent ? bilinear(texel, n, fraction(u), fraction(v))
+                          : spline(texel, n, fraction(u), fraction(v), c->variance);
         float k = c->alpha;
         if (c->mask) k *= opacity(c->mask, x + .5, y + .5);
         Pixel *pout = dst + (x - begin);
@@ -2441,50 +2537,59 @@ static inline void inner_axis(double slope, double value, double h, int *l, int 
     if (x + dx < *r) *r = (int)floor(x + dx);
 }
 
+static void project_strip(const Projection *f, Pixel *result, int x0, int x1, int y)
+{
+    Pixel group[RUN];
+    memset(result, 0, (size_t)(x1 - x0) * sizeof *result);
+    for (int k = 0; k < f->count; ++k) {
+        const Instance *parent = &f->parents[k];
+        Box b = parent->bounds;
+        if (y + 1 <= b.y0 || y >= b.y1 || x1 <= b.x0 || x0 >= b.x1) continue;
+        int left = x0 < b.x0 ? (int)floor(b.x0) : x0;
+        int end = x1 > b.x1 ? (int)ceil(b.x1) : x1;
+        Matrix m = parent->sample;
+        double rx = .5 * (fabs(m.a) + fabs(m.c)), ry = .5 * (fabs(m.b) + fabs(m.d));
+        if (!row_interval(m, y, 1, fmax(rx, ry), &left, &end)) continue;
+        memset(group, 0, (size_t)(end - left) * sizeof *group);
+        for (int j = parent->first; j < parent->end; ++j) stamp_row(f->blur, f->calls + j, group, left, end, y);
+        int il = left, ir = end;
+        Point z = map(m, .5, y + .5);
+        inner_axis(m.a, z.x - .5, .5 - rx, &il, &ir);
+        inner_axis(m.b, z.y - .5, .5 - ry, &il, &ir);
+        for (int x = left; x < end; ++x) {
+            Pixel s = group[x - left];
+            if (!s.a) continue;
+            float alpha = parent->alpha;
+            if (x < il || x >= ir) {
+                Point p = map(m, x + .5, y + .5);
+                double ax = .5 - fabs(p.x - .5), ay = .5 - fabs(p.y - .5);
+                if (ax <= -rx || ay <= -ry) continue;
+                if (ax < rx) alpha *= edge_share(ax, m.a, m.c);
+                if (ay < ry) alpha *= edge_share(ay, m.b, m.d);
+            }
+            if (parent->mask) alpha *= opacity(parent->mask, x + .5, y + .5);
+            Pixel *pout = result + (x - x0);
+            *pout = pout->a ? filtered_over(*pout, times(s, alpha), parent->mode) : times(s, alpha);
+        }
+    }
+}
+
 static bool project_rows(void *ctx, int job, int slot)
 {
     (void)slot;
     const Projection *f = ctx;
     const Replay *r = f->replay;
-    int y = job + r->y0;
-    for (int x0 = r->x0; x0 < r->x1; x0 += RUN) {
-        int x1 = x0 + RUN < r->x1 ? x0 + RUN : r->x1;
-        Pixel result[RUN] = {0}, group[RUN];
-        for (int k = 0; k < f->count; ++k) {
-            const Instance *parent = &f->parents[k];
-            Box b = parent->bounds;
-            if (y + 1 <= b.y0 || y >= b.y1 || x1 <= b.x0 || x0 >= b.x1) continue;
-            int left = x0 < b.x0 ? (int)floor(b.x0) : x0;
-            int end = x1 > b.x1 ? (int)ceil(b.x1) : x1;
-            Matrix m = parent->sample;
-            double rx = .5 * (fabs(m.a) + fabs(m.c)), ry = .5 * (fabs(m.b) + fabs(m.d));
-            if (!row_interval(m, y, 1, fmax(rx, ry), &left, &end)) continue;
-            memset(group, 0, (size_t)(end - left) * sizeof *group);
-            for (int j = parent->first; j < parent->end; ++j) stamp_row(f->blur, f->calls + j, group, left, end, y);
-            int il = left, ir = end;
-            Point z = map(m, .5, y + .5);
-            inner_axis(m.a, z.x - .5, .5 - rx, &il, &ir);
-            inner_axis(m.b, z.y - .5, .5 - ry, &il, &ir);
-            for (int x = left; x < end; ++x) {
-                Pixel s = group[x - left];
-                if (!s.a) continue;
-                float alpha = parent->alpha;
-                if (x < il || x >= ir) {
-                    Point p = map(m, x + .5, y + .5);
-                    double ax = .5 - fabs(p.x - .5), ay = .5 - fabs(p.y - .5);
-                    if (ax <= -rx || ay <= -ry) continue;
-                    if (ax < rx) alpha *= edge_share(ax, m.a, m.c);
-                    if (ay < ry) alpha *= edge_share(ay, m.b, m.d);
-                }
-                if (parent->mask) alpha *= opacity(parent->mask, x + .5, y + .5);
-                Pixel *pout = result + (x - x0);
-                *pout = pout->a ? filtered_over(*pout, times(s, alpha), parent->mode) : times(s, alpha);
-            }
-        }
+    int y = job + r->y0, step = f->fine ? 2 : 1;
+    for (int x0 = r->x0; x0 < r->x1; x0 += RUN / step) {
+        int x1 = x0 + RUN / step < r->x1 ? x0 + RUN / step : r->x1;
+        Pixel row[2][RUN];
+        for (int k = 0; k < step; ++k) project_strip(f, row[k], step * x0, step * x1, step * y + k);
         Byte *q = r->im->data + 3 * ((size_t)y * r->im->w + x0);
         for (int x = x0; x < x1; ++x, q += 3) {
-            Pixel s = times(result[x - x0], r->alpha);
-            project_pixel(r, q, s);
+            int i = step * (x - x0);
+            Pixel s = row[0][i];
+            if (f->fine) s = times(add(add(s, row[0][i + 1]), add(row[1][i], row[1][i + 1])), .25f);
+            project_pixel(r, q, times(s, r->alpha));
         }
     }
     return true;
@@ -2544,6 +2649,23 @@ static bool filter_batch(Atlas *a, Projection *f, const Texture *t)
     f->batch = b;
     f->src = &f->source;
     return true;
+}
+
+// Move a caller, its clip and mask together to a half-pixel grid.
+static void half_grid(Instance *c)
+{
+    const Matrix unit = {.5, 0, 0, .5, 0, 0};
+    c->sample = concat(c->sample, unit);
+    // Halving both footprints quarters their variance difference.
+    // The tent contributes 1/6 on average. Only switch to a quadratic
+    // spline once it can supply the full 1/4 with positive weights.
+    c->variance = .25f * c->variance - 1.f / 12;
+    c->tent = c->variance <= 0;
+    c->bounds = mapped_box((Matrix){2, 0, 0, 2, 0, 0}, c->bounds);
+    if (c->mask) {
+        c->mask->space = concat(c->mask->space, unit);
+        c->mask->inverse = concat(c->mask->inverse, unit);
+    }
 }
 
 static bool two_levels(Atlas *a, Projection *f, const Program *p, Matrix m, Box clip)
@@ -2638,6 +2760,19 @@ static bool two_levels(Atlas *a, Projection *f, const Program *p, Matrix m, Box 
         while (j < i && f->batch.cmd[j].src != src) ++j;
         if (i == j) sharp = high_contrast(src);
     }
+    // Two smooth fields may cross inside a pixel. If their blend
+    // folds at the crossing, filter and blend the four quarters
+    // separately. Only two short scanlines survive until averaging.
+    bool fold = false;
+    for (int i = 0; i < f->count; ++i) fold |= folds(f->parents[i].mode);
+    for (int i = 0; i < f->used; ++i) fold |= folds(f->calls[i].mode);
+    if (fold && !sharp && !a->projected && small >= 4 - 1e-7 && work <= a->budget / 32 &&
+        f->replay->im->w < INT_MAX / 2 && f->replay->im->h < INT_MAX / 2) {
+        f->fine = true;
+        for (int i = 0; i < f->count; ++i) half_grid(f->parents + i);
+        for (int i = 0; i < f->used; ++i) half_grid(f->calls + i);
+        small *= .5;
+    }
     if (sharp && small > 2) small = sqrt(fmax(4, small * small - 7));
     // Integrated tent weights over spans of two to five texels.
     double edge = fmax(0, .5 * small - 2);
@@ -2701,7 +2836,7 @@ static void index_coverage(Atlas *a, Level *l)
 // detail. Project each of its callers onto the same footprint and retain
 // only one short row of samples. This avoids a full-size, one-use raster
 // and a further bilinear interpolation before the page reduction.
-enum { JOINT_TAPS = 12, GRID = 2, GRID_TAPS = GRID * GRID, ACROSS = 4, STRIP = 48, MAX_TAPS = ACROSS * ACROSS };
+enum { JOINT_TAPS = 12, GRID = 2, ACROSS = 4, STRIP = 48 * ACROSS * ACROSS };
 typedef struct {
     Instance call;
     uint64_t du[MAX_TAPS], dv[MAX_TAPS];
@@ -2797,12 +2932,12 @@ static bool stack_row(void *ctx, int job, int slot)
     int y = job + s->y0;
     const Replay *first = &s->items->replay;
     Frame *im = first->im;
-    Pixel dst[MAX_TAPS * STRIP], tmp[MAX_TAPS * STRIP];
+    Pixel dst[STRIP], tmp[STRIP];
     int taps = first->samples;
     bool single = s->count == 1;
     // The sample storage is shared by all kernel sizes. With fewer
     // taps, span more pixels before restarting the projected walks.
-    int width = MAX_TAPS * STRIP / taps;
+    int width = STRIP / taps;
     for (int left = s->x0; left < s->x1; left += width) {
         int end = left + width < s->x1 ? left + width : s->x1;
         memset(dst, 0, (size_t)(end - left) * taps * sizeof(Pixel));
@@ -2854,6 +2989,13 @@ static bool stack_row(void *ctx, int job, int slot)
     return true;
 }
 
+static void tap_grid(Replay *r, int n)
+{
+    r->samples = 0;
+    for (int j = 0; j < n; ++j)
+        for (int i = 0; i < n; ++i) r->taps[r->samples++] = (Tap){(i + .5) / n, (j + .5) / n, 1.f / (n * n)};
+}
+
 static bool resolved_stack(Atlas *a, Resolved *f, const Placed *op, Matrix m, Box clip, bool many)
 {
     const Program *p = op->draw->child;
@@ -2874,17 +3016,13 @@ static bool resolved_stack(Atlas *a, Resolved *f, const Placed *op, Matrix m, Bo
     r->y0 = (int)floor(clip.y0);
     r->bounds = clip;
     r->alpha = op->draw->ink.alpha;
-    if (many) {
-        for (int j = 0; j < GRID; ++j)
-            for (int i = 0; i < GRID; ++i)
-                r->taps[r->samples++] = (Tap){(i + .5) / GRID, (j + .5) / GRID, 1.f / GRID_TAPS};
-    } else if (a->projected) {
+    if (many) tap_grid(r, GRID);
+    else if (a->projected) {
         // With magnification the surface covers more pixels, but a
         // pixel contains fewer source texels. Integrate with at most
         // two source spacings per subdivision.
         int n = a->density <= 1.5 ? 1 : a->density <= 3 ? 2 : ACROSS;
-        for (int j = 0; j < n; ++j)
-            for (int i = 0; i < n; ++i) r->taps[r->samples++] = (Tap){(i + .5) / n, (j + .5) / n, 1.f / (n * n)};
+        tap_grid(r, n);
     } else {
         quadrature(r, true);
         if (r->samples != JOINT_TAPS) return false;
@@ -2910,6 +3048,10 @@ static bool resolved_stack(Atlas *a, Resolved *f, const Placed *op, Matrix m, Bo
         Box area = b->call.bounds;
         if (nonempty(area))
             work += (int64_t)(ceil(area.x1) - floor(area.x0)) * (int64_t)(ceil(area.y1) - floor(area.y0));
+        // A source used at several scales may have a finer grid than
+        // this placement needs. Keep at most two texels per sample.
+        if (!many && a->halves && w > 2 * sqrt(r->samples) && w <= 2 * MAX_ACROSS)
+            tap_grid(r, (int)ceil(.5 * w));
         if (!(w >= (many           ? 2
                     : a->projected ? .25
                                    : 4) &&
@@ -3103,14 +3245,11 @@ static bool paint_stack(Atlas *a, Frame *im, const Placed *ops, int count)
 // separate grid for the nonlinear blends when the leaf is unresolved.
 static bool folded_field(Atlas *a)
 {
-    bool fold = false, divide = false;
+    bool fold = false;
     for (Texture *t = a->cache; t; t = t->next) {
         if (t->shape) return false;
-        for (const Draw *e = t->source->first; e; e = e->next) {
-            Blend mode = e->ink.mode;
-            if (mode != NORMAL && mode != SCREEN && mode != MULTIPLY && mode != EXCLUSION) fold = true;
-            if (mode == DODGE || mode == BURN) divide = true;
-        }
+        for (const Draw *e = t->source->first; e; e = e->next)
+            if (folds(e->ink.mode)) fold = true;
     }
     if (!fold) return false;
     for (Texture *t = a->cache; t; t = t->next) {
@@ -3124,9 +3263,7 @@ static bool folded_field(Atlas *a)
             bool known = invert(m, &s.inverse) && shader_load(&s.shader, a->file, d->resource) &&
                          smooth_shader(a->file, d->resource, &s, &slope);
             shader_drop(&s.shader);
-            if (known && slope >= .125 && t->demand + 1 > t->side * .25 &&
-                (t->demand + 1 > t->side * .5 || slope > .5 || divide))
-                return true;
+            if (known && slope >= .125 && t->demand + 1 > t->side * .25) return true;
         }
     }
     return false;
@@ -3149,9 +3286,8 @@ static bool joint_projection(Atlas *a, Frame *im, Byte *second, const Placed *op
     Resolved f = {.replay = {.im = im, .second = second}};
     bool ok = order(&stack, p, 0) && fit_atlas(&stack, size);
     if (ok && folded_field(&stack)) {
-        // What comes out of a fold depends on the grid. Take the usual one,
-        // at least four samples across a pixel, on surfaces that are all
-        // reduced to the size at which they are placed by exact halves.
+        // At least four samples across where the blend depends on the
+        // grid, on surfaces reduced by exact halves to their placed size.
         stack.projected = stack.halves = true;
         stack.density = fmin(exp2(ceil(log2(ACROSS * size))), PROJECTION_SIDE) / size;
         ok = fit_atlas(&stack, size);
@@ -3240,8 +3376,10 @@ static bool project(Atlas *a, Frame *im, Byte *second, const Placed *op, Matrix 
     a->reduce = stream && op->draw->ink.mode == NORMAL && !op->draw->ink.mask && reduction_size(a, p, m, &joint);
     if (!stream || (rotated && !a->reduce)) {
         if (joint_projection(a, im, second, op, m)) return true;
-        if (second || a->density < 1) return false;
-        return compose(a, im, NULL, op->draw, op->base, op->bounds, 0, NULL, NULL);
+        if (a->density < 1 || !compose(a, im, NULL, op->draw, op->base, op->bounds, 0, NULL, NULL)) return false;
+        Frame other = *im;
+        other.data = second;
+        return !second || compose(a, &other, NULL, op->draw, op->base, op->bounds, 0, NULL, NULL);
     }
     Replay r = {.im = im,
                 .second = second,
@@ -3606,7 +3744,7 @@ static bool group_mask(File *f, Frame *dest, Ink ink, Matrix base, Obj options)
 {
     const Program *p = ink.mask;
     Matrix m = concat(base, concat(ink.mask_ctm, p->matrix));
-    if (!axial(m) || !matrix_ok(m)) return false;
+    if (!axial(m) || !matrix_ok(m) || p->knockout) return false;
     bool alpha = name(get(f, options, "S"), "Alpha");
     bool gray = false;
     if (!alpha) {
@@ -3856,6 +3994,8 @@ static bool blend_rect_band(void *ctx, int band, int slot)
     return true;
 }
 
+static Box whole_pixels(Box b) { return (Box){floor(b.x0), floor(b.y0), ceil(b.x1), ceil(b.y1)}; }
+
 bool blend_shape(File *f, Frame *im, const Placed *op)
 {
     Ink ink = op->draw->ink;
@@ -3890,7 +4030,7 @@ bool blend_shape(File *f, Frame *im, const Placed *op)
         if (!transfer_table(f, get(f, options, "TR"), m.lut)) return false;
         const Program *mp = ink.mask;
         Matrix mm = concat(op->base, concat(ink.mask_ctm, mp->matrix));
-        if (!axial(mm) || !matrix_ok(mm)) return false;
+        if (!axial(mm) || !matrix_ok(mm) || mp->knockout) return false;
         mask_alpha = name(get(f, options, "S"), "Alpha");
         unsigned oob_lum = 0;
         if (!mask_alpha) {
@@ -3900,7 +4040,8 @@ bool blend_shape(File *f, Frame *im, const Placed *op)
         }
         m.has_mask = true;
         m.oob_q = m.lut[oob_lum];
-        mask_box = intersect(mapped_box(mm, mp->box), window);
+        // The mask fills all pixels that the mark touches, however little of them it covers.
+        mask_box = intersect(clip_area(mm, mp->box), whole_pixels(window));
         if (nonempty(mask_box)) {
             bool mok = place(&mask_list, mp, mm, mask_box) && mask_list.n <= 32768;
             mask_copies = mok ? mem_new((size_t)mask_list.n + 1, sizeof *mask_copies) : NULL;
@@ -3939,13 +4080,13 @@ bool blend_shape(File *f, Frame *im, const Placed *op)
             if (tight_ok) mask_box = mask_list.n ? intersect(mask_box, tight) : (Box){0};
         }
         if (m.oob_q == 0.f) {
-            window = mask_box;
+            window = nonempty(mask_box) ? intersect(window, whole_pixels(mask_box)) : (Box){0};
             if (!nonempty(window)) {
                 mem_free(mask_copies);
                 mem_free(mask_list.v);
                 return true;
             }
-            if (rect_shape) rect = intersect(rect, window);
+            if (rect_shape) rect = window;
         }
     }
 

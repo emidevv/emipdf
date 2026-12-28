@@ -16,7 +16,38 @@ typedef struct {
 } List;
 
 static inline bool plain(Ink a) { return a.mode == NORMAL && a.alpha == 1 && !a.mask && !a.pattern; }
+// The marks of a plain form are painted with the state that the form is drawn with, but for what
+// their own program has set. line says that the ink is that of a stroke.
+enum { OWN_FILL = 1, OWN_STROKE = 2, OWN_MODE = 4, OWN_MASK = 8 };
+static inline void inherit_ink(Ink *ink, double *stroke_alpha, bool line, const Ink *form, double form_stroke)
+{
+    if (ink->alpha == 1 && !(ink->own & (line ? OWN_STROKE : OWN_FILL))) ink->alpha = line ? form_stroke : form->alpha;
+    if (*stroke_alpha == 1 && !(ink->own & OWN_STROKE)) *stroke_alpha = form_stroke;
+    if (ink->mode == NORMAL && !(ink->own & OWN_MODE)) ink->mode = form->mode;
+    if (!ink->mask && !(ink->own & OWN_MASK)) {
+        ink->mask = form->mask;
+        ink->mask_options = form->mask_options;
+        ink->mask_ctm = form->mask_ctm;
+    }
+}
+// The group that content.c makes of a fill and its outline. As a whole it has the mode and the mask of its
+// marks, but the opacity is that of each.
+static inline bool is_pair(const Program *p) { return p->knockout && !p->object.kind; }
+// Whether a mark is too transparent for a picture of 8 bits. What nobody sees when it is drawn once must
+// not become visible in some places when it is drawn a thousand times.
+static inline bool faint(const Draw *d, double alpha)
+{ return alpha * 255 < .5 && (d->kind != FORM || d->child->group); }
 static inline bool axial(Matrix m) { return (m.b == 0 && m.c == 0) || (m.a == 0 && m.d == 0); }
+// Nobody can tell these places apart, in pixels.
+static inline bool same_place(double a, double b) { return fabs(a - b) < 1. / 4096; }
+static inline bool covers_window(Box b, Box window)
+{
+    // Translating the MediaBox and cancelling that translation in the
+    // content can round a page edge inwards. Allow roundoff in device
+    // space only, independent of how large the PDF coordinates are.
+    const double eps = 1e-9;
+    return b.x0 <= window.x0 + eps && b.y0 <= window.y0 + eps && b.x1 >= window.x1 - eps && b.y1 >= window.y1 - eps;
+}
 // An upright picture takes all pixels that it touches, as in every viewer, and so
 // do a rectangular clip and the box of a form. Else a seam would show between the
 // strips into which many programs cut their pictures and gradients, and a thin clip
@@ -80,3 +111,10 @@ static inline int picture_clip(const Placed *op, Box *bounds)
     return others;
 }
 static inline Byte channel(double c) { return (Byte)(c <= 0 ? 0 : c < 1 ? c * 255 + 0.5 : 255); }
+
+// Whether a mark fills the outline of a clip: the same one, as in `W f`, or written once more
+static inline bool same_outline(const Draw *d, const Clip *c)
+{
+    return d->kind == FILL && c->even == d->even && !memcmp(&c->ctm, &d->ctm, sizeof(Matrix)) &&
+           same_path(c->path, d->path);
+}

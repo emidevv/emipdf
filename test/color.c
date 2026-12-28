@@ -51,7 +51,7 @@ int main(void)
     args[1].num = 80.092;
     args[2].num = 67.203;
     CHECK(color_convert(m, args, 3, &c) && c.r > .999 && c.g < .001 && c.b < .001);
-    color_drop(page.colors);
+    color_drop(&page);
     reset(&page.arena);
     CHECK(!mem_used());
     puts("Tint transforms, indexed tables and CIE Lab checks passed");

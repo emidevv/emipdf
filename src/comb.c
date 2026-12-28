@@ -406,15 +406,17 @@ static void across(Strip *s, const int16_t *const in[3], int a, int b)
 static void put_row(const Strip *s, const int16_t *o, int row, int a, int b)
 {
     const RowPicture *p = s->p;
-    Byte *page = p->page + row * p->down + a * p->across;
-    if (p->across == 3) {
-        blend(page, s->color + 4 * (size_t)a, o + a, b - a);
-        return;
+    for (int k = 0; k < 2 && p->page[k]; ++k) {
+        Byte *page = p->page[k] + row * p->down + a * p->across;
+        if (p->across == 3) {
+            blend(page, s->color + 4 * (size_t)a, o + a, b - a);
+            continue;
+        }
+        for (int i = 0; i < b - a; ++i) memcpy(s->column + 3 * (size_t)i, page + i * p->across, 3);
+        blend(s->column, s->color + 4 * (size_t)a, o + a, b - a);
+        for (int i = 0; i < b - a; ++i)
+            if (o[a + i]) memcpy(page + i * p->across, s->column + 3 * (size_t)i, 3);
     }
-    for (int i = 0; i < b - a; ++i) memcpy(s->column + 3 * (size_t)i, page + i * p->across, 3);
-    blend(s->column, s->color + 4 * (size_t)a, o + a, b - a);
-    for (int i = 0; i < b - a; ++i)
-        if (o[a + i]) memcpy(page + i * p->across, s->column + 3 * (size_t)i, 3);
 }
 
 static bool lay_pixels(Strip *s, int row)

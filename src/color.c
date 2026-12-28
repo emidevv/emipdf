@@ -39,12 +39,28 @@ typedef struct {
     int channels;
 } TintRamp;
 
+// What the programs of all spaces share: their registers, and the colours
+// that they have made. Marks often have a few colours between them, and a
+// program can take long for each.
+enum { MADE = 4096, MADE_WAYS = 4, MADE_INKS = 4 };
+typedef struct {
+    const ColorModel *by;  // NULL if there is none here
+    double v[MADE_INKS];
+    Color color;
+} Made;
+typedef struct ColorWork {
+    Registers *bank;
+    int slots;
+    Made made[MADE];
+} ColorWork;
+
 struct ColorModel {
     ColorModel *next, *chain;  // of all, and of those in the same slot
     const Byte *key;
     enum { INDEXED, TINT, LAB, CAL, PROFILE, CMYK, GENERAL } type;
     Tint tint;             // if it has a space, for PROFILE, CMYK and GENERAL
     int n, last, checked;  // 1 if it differs from the device, 2 if not
+    int parts;             // that a tint has in its alternate space
     Color *palette;
     TintRamp ramp;
     CIE cie;
@@ -52,8 +68,8 @@ struct ColorModel {
     ProfileTable *profile;
     ColorModel *alternate;
     TintTable *table;
-    Function *fn, *black;
-    Registers *reg, *black_reg;
+    Function *fn;
+    ColorWork *work;  // for a program
 };
 
 static inline double clip_value(double x, double lo, double hi) { return x < lo ? lo : x > hi ? hi : x; }
@@ -80,17 +96,16 @@ static bool adapt(CIE *cie)
 
 static bool cie_init(CIE *lab, File *file, Obj d)
 {
-    Obj black = get(file, d, "BlackPoint"), limits = get(file, d, "Range");
+    Obj black = get(file, d, "BlackPoint");
     double pt[3] = {0};
-    *lab = (CIE){.range = {-100, 100, -100, 100}};
+    *lab = (CIE){0};
+    lab_range(file, d, lab->range);
     if (!numbers(get(file, d, "WhitePoint"), lab->white, 3) ||
         !(lab->white[0] > 0 && lab->white[1] == 1 && lab->white[2] > 0) || lab->white[0] > 10 || lab->white[2] > 10 ||
-        (black.kind && (!numbers(black, pt, 3) || pt[0] || pt[1] || pt[2])) ||
-        (limits.kind && !numbers(limits, lab->range, 4)))
+        (black.kind && (!numbers(black, pt, 3) || pt[0] || pt[1] || pt[2])))
         return false;
-    for (int i = 0; i < 4; i += 2)
-        if (!(lab->range[i] <= 0 && lab->range[i + 1] >= 0 && lab->range[i] >= -10000 && lab->range[i + 1] <= 10000))
-            return false;
+    // The first colour of the space has zeros.
+    if (lab->range[0] > 0 || lab->range[1] < 0 || lab->range[2] > 0 || lab->range[3] < 0) return false;
     return adapt(lab);
 }
 
@@ -342,7 +357,7 @@ static bool load_profile(ColorModel *m, Scene *s, Obj d)
             if (v[j * 2] || v[j * 2 + 1] != 1) return false;
     }
     Buffer data = {0};
-    bool ok = decode_stream(s->file, d, &data, 4u << 20) && profile_tags(m, &s->arena, bytes(&data));
+    bool ok = decode_front(s->file, d, &data, 4u << 20) && profile_tags(m, &s->arena, bytes(&data));
     discard(&data);
     return ok;
 }
@@ -373,45 +388,6 @@ static Color calibrated_rgb(const ColorModel *m, const double *values)
     return from_xyz(c, xyz);
 }
 
-// Adapt one or four outputs to the immutable RGB calculator evaluator.
-// The compiler resolves these extra stack operators to references, so
-// the resulting programs need only compute the selected components.
-static Function *projected_calculator(File *file, Obj stream, int inputs, int outputs, bool black)
-{
-    const size_t limit = 65536;
-    Buffer src = {0}, proc = {0};
-    Function *fn = NULL;
-    double domain[4] = {0}, range[8];
-    if ((inputs != 1 && inputs != 2) || !numbers(get(file, stream, "Domain"), domain, 2 * inputs) ||
-        !numbers(get(file, stream, "Range"), range, 2 * outputs) || !decode_stream(file, stream, &src, limit))
-        goto done;
-    Lexer it = lexer(bytes(&src));
-    if (token(&it).kind != PROC) goto done;
-    const Byte *body = it.p;
-    int depth = 1;
-    while (depth) {
-        Obj v = token(&it);
-        if (v.kind == PROC) ++depth;
-        else if (v.kind == RPROC) --depth;
-        else if (v.kind != NUMBER && v.kind != KEYWORD) goto done;
-    }
-    size_t n = (size_t)(it.p - 1 - body);
-    const char *suffix = outputs == 1 ? "\n dup dup }" : black ? "\n 4 1 roll pop pop pop dup dup }" : "\n pop }";
-    if (token(&it).kind != END || !append(&proc, "{ pop ", inputs == 1 ? 6 : 2, limit) ||
-        !append(&proc, body, n, limit) || !append(&proc, suffix, strlen(suffix), limit))
-        goto done;
-    if (outputs == 1 || black)
-        for (int j = 0; j < 6; ++j) range[j] = range[(black ? 6 : 0) + (j & 1)];
-    fn = function_compile(bytes(&proc), domain, range);
-done:
-    discard(&src);
-    discard(&proc);
-    return fn;
-}
-
-Function *mark_calculator(File *file, Obj stream, int inputs)
-{ return projected_calculator(file, stream, inputs, 1, false); }
-
 // Type 0 sample streams are packed most significant bit first across
 // component and row boundaries. Decode endpoints are linear, but Range
 // clipping must wait until after all interpolation.
@@ -435,7 +411,7 @@ double *mark_samples(File *file, Obj fn, Arena *arena, size_t count, int channel
     size_t len = (count * channels * bits + 7) / 8;
     Buffer data = {0};
     double *values = NULL;
-    if (decode_stream(file, fn, &data, len) && data.len == len) values = take(arena, count * channels, sizeof(double));
+    if (decode_front(file, fn, &data, len) && data.len >= len) values = take(arena, count * channels, sizeof(double));
     if (values) {
         size_t pos = 0;
         for (size_t i = 0; i < count; ++i)
@@ -509,7 +485,6 @@ static void interpolate_tint(const TintTable *t, const double *v, int n, double 
         for (int i = 0; i < count; ++i) value += weight[i] * t->values[start + index[i] + j];
         out[j] = clip_value(value, t->range[2 * j], t->range[2 * j + 1]);
     }
-    if (t->channels == 1) out[2] = out[1] = out[0];
 }
 
 static ColorModel *common_model(Scene *s, Obj d);
@@ -607,6 +582,24 @@ static ColorModel *keep_model(ColorModel *m, const Byte *key, ColorModel **slot)
     return *slot = m;
 }
 
+static bool work_with(Scene *s, ColorModel *m)
+{
+    ColorWork *w = s->color_work;
+    if (!w) {
+        w = s->color_work = take(&s->arena, 1, sizeof *w);
+        if (!w) return false;
+        memset(w, 0, sizeof *w);
+    }
+    m->work = w;
+    const int slots = m->fn ? function_slots(m->fn) : 0;
+    if (slots > w->slots) {
+        registers_drop(w->bank);
+        w->bank = registers_make(slots);
+        w->slots = w->bank ? slots : 0;
+    }
+    return slots <= w->slots;
+}
+
 static ColorModel *common_model(Scene *s, Obj d)
 {
     if (!d.raw.data || (d.kind != ARRAY && !name(d, "DeviceCMYK"))) return NULL;
@@ -683,6 +676,7 @@ static ColorModel *common_model(Scene *s, Obj d)
             if (!m->alternate) return NULL;
             n = m->alternate->n;
         }
+        m->parts = n;
         Obj kind = get(file, fn, "FunctionType");
         if (kind.kind == NUMBER && kind.num == 0) {
             if (!tint_table(m, s, fn, n)) return NULL;
@@ -690,16 +684,8 @@ static ColorModel *common_model(Scene *s, Obj d)
             if (!tint_ramp(m, file, fn, n)) return NULL;
         } else {
             // One function, not an array of them as a shading may have.
-            if (!file || m->n > 2 || fn.kind != DICT) return NULL;
-            if (n == 1 && kind.num == 4) m->fn = mark_calculator(file, fn, m->n);
-            else if (n == 3) m->fn = function_load_inputs(file, fn, m->n);
-            else if (n == 4 && kind.num == 4) {
-                m->black = projected_calculator(file, fn, m->n, 4, true);
-                if (!m->black || function_cost(m->black) > 1024 || !(m->black_reg = registers_new(m->black)))
-                    return NULL;
-                m->fn = projected_calculator(file, fn, m->n, 4, false);
-            }
-            if (!m->fn || function_cost(m->fn) > 1024 || !(m->reg = registers_new(m->fn))) return NULL;
+            if (!file || fn.kind != DICT || !(m->fn = function_load_n(file, fn, m->n, n)) || !work_with(s, m))
+                return NULL;
         }
     }
     return keep_model(m, d.raw.data, slot);
@@ -741,6 +727,7 @@ static ColorModel *general_model(Scene *s, Obj d)
     // An index is a whole number below 256, whatever the largest one is.
     if (!space_tint(&m->tint, &s->arena, file, d, 255, range)) return NULL;
     m->n = m->tint.parts;
+    if (!work_with(s, m)) return NULL;
     // The first colour has all inks of a tint, and else zeros.
     m->last = name(resolve(file, item(d, 0)), "Separation") || name(resolve(file, item(d, 0)), "DeviceN");
     m->next = s->colors;
@@ -754,14 +741,9 @@ ColorModel *color_model(Scene *s, Obj d)
     return m || !d.raw.data ? m : general_model(s, d);
 }
 
-bool color_convert(ColorModel *m, const Obj *a, int n, Color *out)
+// The colour of values, or that of black inks before any is set.
+static bool make_color(ColorModel *m, double *v, bool set, Color *out)
 {
-    if (!m || (a && m->n != n)) return false;
-    double v[MAX_PARTS] = {0};
-    for (int j = 0; j < m->n; ++j) {
-        if (a && a[j].kind != NUMBER) return false;
-        v[j] = a ? a[j].num : m->type == TINT || (m->type == GENERAL && m->last) || (m->type == CMYK && j == 3);
-    }
     if (m->tint.space) {
         float rgb[3];
         for (int j = 0; m->type != GENERAL && j < m->n; ++j) v[j] = clip_value(v[j], 0, 1);
@@ -774,7 +756,7 @@ bool color_convert(ColorModel *m, const Obj *a, int n, Color *out)
     case CMYK: {
         // ISO 32000-1, 10.3.2, uncalibrated subtractive process inks.
         // The device color space starts at black.
-        double paper = a ? 1 - clip_value(v[3], 0, 1) : 0;
+        double paper = set ? 1 - clip_value(v[3], 0, 1) : 0;
         *out = (Color){paper - clip_value(v[0], 0, paper), paper - clip_value(v[1], 0, paper),
                        paper - clip_value(v[2], 0, paper)};
         return true;
@@ -784,23 +766,20 @@ bool color_convert(ColorModel *m, const Obj *a, int n, Color *out)
     case PROFILE: *out = m->profile ? profile_rgb(m, v) : calibrated_rgb(m, v); return true;
     case INDEXED: *out = m->palette[(int)(clip_value(v[0], 0, m->last) + .5)]; return true;
     case TINT: {
-        double x = clip_value(v[0], 0, 1), y = clip_value(v[1], 0, 1), result[4] = {0};
+        double result[4] = {0};
+        for (int j = 0; j < m->n; ++j) v[j] = clip_value(v[j], 0, 1);
         if (m->table) interpolate_tint(m->table, v, m->n, result);
         else if (m->fn) {
-            double rgb[1][3];
-            if (!evaluate(m->fn, m->reg, &x, &y, 1, rgb)) return false;
-            memcpy(result, rgb, sizeof rgb);
-            if (m->black) {
-                if (!evaluate(m->black, m->black_reg, &x, &y, 1, rgb)) return false;
-                result[3] = rgb[0][0];
-            }
+            const double *in[MAX_INKS];
+            for (int j = 0; j < m->n; ++j) in[j] = v + j;
+            if (!evaluate_n(m->fn, m->work->bank, in, 1, result, 4)) return false;
         } else {
             const TintRamp *r = &m->ramp;
-            double t = pow(clip_value(x, r->input[0], r->input[1]), r->power);
+            double t = pow(clip_value(v[0], r->input[0], r->input[1]), r->power);
             for (int j = 0; j < r->channels; ++j)
                 result[j] = clip_value(r->from[j] + t * (r->to[j] - r->from[j]), r->range[2 * j], r->range[2 * j + 1]);
-            if (r->channels == 1) result[2] = result[1] = result[0];
         }
+        if (m->parts == 1) result[2] = result[1] = result[0];
         if (m->alternate) {
             Obj alt[4];
             for (int j = 0; j < m->alternate->n; ++j) alt[j] = (Obj){.kind = NUMBER, .num = result[j]};
@@ -811,6 +790,54 @@ bool color_convert(ColorModel *m, const Obj *a, int n, Color *out)
     }
     }
     return false;
+}
+
+static bool made_by(const Made *a, const ColorModel *m, const double *v)
+{ return a->by == m && !memcmp(a->v, v, sizeof a->v); }
+
+// Where the colour of these values is, or where it goes.
+static Made *made_at(const ColorModel *m, const double *v)
+{
+    uint64_t key = (uintptr_t)m, bits;
+    for (int j = 0; j < MADE_INKS; ++j) {
+        memcpy(&bits, v + j, sizeof bits);
+        key = (key ^ bits) * UINT64_C(0x9e3779b97f4a7c15);
+        key ^= key >> 32;
+    }
+    Made *set = m->work->made + key % (MADE / MADE_WAYS) * MADE_WAYS;
+    for (int j = 0; j < MADE_WAYS; ++j)
+        if (!set[j].by || made_by(set + j, m, v)) return set + j;
+    return set + (key >> 32) % MADE_WAYS;
+}
+
+bool color_convert(ColorModel *m, const Obj *a, int n, Color *out)
+{
+    if (!m || (a && m->n != n)) return false;
+    double v[MAX_PARTS] = {0};
+    for (int j = 0; j < m->n; ++j) {
+        if (a && a[j].kind != NUMBER) return false;
+        v[j] = a ? a[j].num : m->type == TINT || (m->type == GENERAL && m->last) || (m->type == CMYK && j == 3);
+    }
+    Made *made = m->work && m->n <= MADE_INKS ? made_at(m, v) : NULL, now = {.by = m};
+    if (made && made_by(made, m, v)) {
+        *out = made->color;
+        return true;
+    }
+    memcpy(now.v, v, sizeof now.v);
+    if (!make_color(m, v, a != NULL, out)) return false;
+    now.color = *out;
+    if (made) *made = now;
+    return true;
+}
+
+int color_parts(const ColorModel *m) { return m ? m->n : 0; }
+
+// Programs reckon in the registers of the page, and keep what they have made.
+bool color_shared(const ColorModel *m)
+{
+    for (; m; m = m->alternate)
+        if (m->work) return false;
+    return true;
 }
 
 bool color_plain(Scene *s, Obj d, int parts)
@@ -838,12 +865,8 @@ bool color_plain(Scene *s, Obj d, int parts)
     return m->checked == 2;
 }
 
-void color_drop(ColorModel *list)
+void color_drop(Scene *s)
 {
-    for (ColorModel *m = list; m; m = m->next) {
-        function_drop(m->fn);
-        registers_drop(m->reg);
-        function_drop(m->black);
-        registers_drop(m->black_reg);
-    }
+    for (ColorModel *m = s->colors; m; m = m->next) function_drop(m->fn);
+    if (s->color_work) registers_drop(s->color_work->bank);
 }

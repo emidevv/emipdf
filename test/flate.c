@@ -5,58 +5,41 @@
 
 static bool collect(void *ctx, Bytes part) { return append(ctx, part.data, part.len, 64u << 20); }
 
-// Two independent members must restart their windows, report their
-// boundaries in order and agree with serial output. The second member
-// alone is corrupted in the last pass.
-static bool members(Pool *pool, Bytes in, const Buffer *expected)
+// The parts of a text of one or two passages, one behind the other, are what serial decoding gives.
+static bool split_text(const Passage *in, int n, const Buffer *expected, size_t limit, bool right, Pool *pool)
 {
-    Buffer second = {0};
-    if (!append(&second, in.data, in.len, 64u << 20) || !append(&second, "\r\n", 2, 64u << 20)) return false;
-    Bytes streams[2] = {in, bytes(&second)};
-    bool ok = true;
-    for (int pass = 0; pass < 3 && ok; ++pass) {
-        size_t limit = 2 * expected->len - (pass == 1);
-        if (pass == 2) second.data[in.len - 1] ^= 1;
-        int n;
-        FlateFlow *flow = flate_start(streams, 2, limit, pool, &n);
-        if (!flow) continue;
-        int members_seen = 0;
-        size_t off = 0;
-        for (int k = 0; k < n; ++k) {
-            Buffer b = {0};
-            bool first;
-            if (!flate_next(flow, &b, &first) || !b.len) break;
-            if (first) {
-                if (members_seen && off != expected->len) ok = false;
-                ++members_seen;
-                off = 0;
-            }
-            if (!members_seen || b.len > expected->len - off || memcmp(b.data, expected->data + off, b.len)) ok = false;
-            off += b.len;
-            discard(&b);
-            if (!ok) break;
-        }
-        bool complete = flate_end(flow);
-        if (complete != (pass == 0) || (complete && (members_seen != 2 || off != expected->len))) ok = false;
+    FlateFlow *flow = flate_start(in, n, limit, pool);
+    if (!flow) return true;
+    size_t off = 0;
+    int seen = 0;
+    bool same = true;
+    for (Buffer b = {0}; same; discard(&b)) {
+        bool first;
+        if (!flate_next(flow, &b, &first) || !b.len) break;
+        if (first && seen++) off += off < expected->len && expected->data[off] == '\n';
+        same = seen && b.len <= expected->len - off && !memcmp(b.data, expected->data + off, b.len);
+        off += b.len;
     }
-    discard(&second);
-    return ok;
+    return flate_end(flow) == right && same && (!right || off == expected->len);
 }
 
-// The caller owns each fragment. Zero means that no split is available.
-static int split_whole(Bytes in, Buffer *fragments, size_t limit, Pool *pool)
+// Two independent passages must restart their windows. The second alone is corrupted in the last pass.
+static bool passages(Pool *pool, Bytes in, const Buffer *expected)
 {
-    int n = 0, count = 0;
-    FlateFlow *f = flate_start(&in, 1, limit, pool, &n);
-    if (!f) return 0;
-    while (count < n) {
-        fragments[count] = (Buffer){0};
-        if (!flate_next(f, fragments + count, NULL) || !fragments[count].len) break;
-        ++count;
-    }
-    if (flate_end(f)) return count;
-    for (int i = 0; i < count; ++i) discard(fragments + i);
-    return 0;
+    enum { ALL = 64u << 20 };
+    Buffer second = {0}, both = {0};
+    if (!append(&second, in.data, in.len, ALL) || !append(&second, "\r\n", 2, ALL)) return false;
+    if (!append(&both, expected->data, expected->len, 2 * ALL) || !append(&both, "\n", 1, 2 * ALL) ||
+        !append(&both, expected->data, expected->len, 2 * ALL))
+        return false;
+    const Passage text[2] = {{in, true}, {bytes(&second), true}};
+    bool ok = split_text(text, 2, &both, both.len, true, pool) &&
+              split_text(text, 2, &both, 2 * expected->len - 1, false, pool);
+    second.data[in.len - 1] ^= 1;
+    ok = ok && split_text(text, 2, &both, both.len, false, pool);
+    discard(&second);
+    discard(&both);
+    return ok;
 }
 
 int main(int argc, char **argv)
@@ -75,20 +58,12 @@ int main(int argc, char **argv)
                                         (out.len <= sizeof prefix && peek != out.len))))
         return 9;
     if (input.len > (512u << 10)) {
-        Buffer fragments[FLATE_FRAGMENTS] = {0};
-        int total = split_whole(bytes(&input), fragments, max, pool);
-        size_t used = 0;
-        for (int i = 0; i < total; ++i) {
-            Buffer *p = fragments + i;
-            if (!ok || p->len > out.len - used || memcmp(p->data, out.data + used, p->len)) return 5;
-            used += p->len;
-            discard(p);
-        }
-        if (total && used != out.len) return 6;
-        if (total && !members(pool, bytes(&input), &out)) return 7;
+        const Passage one = {bytes(&input), true};
+        if (!split_text(&one, 1, &out, max, ok, pool)) return 5;
+        if (ok && !passages(pool, bytes(&input), &out)) return 7;
         FlateFlow *window = flate_window(bytes(&input), max, pool);
         if (window) {
-            used = 0;
+            size_t used = 0;
             bool matched = true;
             for (;;) {
                 Bytes part;

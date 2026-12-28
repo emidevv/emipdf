@@ -51,9 +51,9 @@ typedef struct Shapes Shapes;
 // NULL if this is no program that we know everything about.
 const Shapes *shapes_open(Arena *a, Bytes program);
 int shapes_count(const Shapes *s);
-// The glyph with this name in a compact font or a Type 1 program, or 0.
+// The first glyph with this name, or 0.
 int shapes_named(const Shapes *s, const char *text);
-// The names of the glyphs in any font, until "see" says no. False without memory.
+// The names of the glyphs, in any order. False once "see" has said no.
 bool shapes_names(const Shapes *s, bool (*see)(void *, Bytes name, unsigned gid), void *arg);
 // Append the outline of a glyph, a character number in a font with keys. 0 if
 // something about it is unusual: then the library has to say what it is.

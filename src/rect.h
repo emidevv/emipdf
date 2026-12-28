@@ -17,9 +17,23 @@ typedef struct {
     const Ink *ink;
 } RectRange;
 bool rect_profile(RectSample *line, int offset, int end, const RectRange *ranges, int count);
+// Marks that lie on each other hide each other exactly. But one that is painted again at its place
+// makes the pixels darker that it covers in part, like any mark that is painted twice.
+// Such ranges end a pass over the line. Note where each pass ends, and return how many there are, or 0.
+// The sides of the ranges are whole if they lie between pixels.
+int rect_passes(const RectRange *ranges, int count, bool whole, int *ends);
+// What of the pixels at a side of the ranges they cover, and how much of these is open to them.
+typedef struct {
+    double covered, open;
+} RectSide;
+// The samples of several passes: first of the pixels between the sides, then of those at each side.
+bool rect_overlay(RectSample *lines, int offset, int end, const RectRange *ranges, const int *ends, int passes,
+                  const RectSide side[2], double lo, double hi);
 
 // A geometrical chord bound for the fill scan converter only.
 bool flatten_fill(Builder *out, Path path, Matrix m, double tolerance);
+// The same for a window: a curve beside it is only as high as it has to be.
+bool flatten_seen(Builder *out, Path path, Matrix m, double tolerance, Box seen);
 void rect_resolve(List *l, Box viewport);
 
 // ---- Counting on scan lines ----

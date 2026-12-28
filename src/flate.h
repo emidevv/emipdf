@@ -40,30 +40,39 @@ typedef struct {
 } FlateStep;
 void flate_steps(FlateStep *s, unsigned unit);
 
-// In-place reconstruction of an 8-bit PNG row. prior may be NULL for row 0.
+// In-place reconstruction of a PNG row, with so many bytes for a pixel. prior may be NULL for row 0.
 bool predict_row(Byte *row, const Byte *prior, size_t len, int stride, int kind);
+// The same for many rows, step bytes apart. Each lies behind its kind, which becomes 0.
+bool predict_rows(Byte *rows, size_t step, size_t count, const Byte *prior, size_t len, int stride);
+// And for all rows of a picture. Then they follow each other without their kinds. The last one may end early.
+bool predict_all(Buffer *b, size_t len, int stride);
 
-// For one or more large streams, start speculative parallel decoding and
-// receive ordered fragments, *count at most and an empty one behind them.
-// The stream owns its pool until flate_end.
+// A long text can lie in any number of passages, each packed or plain.
+typedef struct {
+    Bytes data;
+    bool packed;
+} Passage;
+// Start speculative parallel decoding of a long text and receive ordered
+// fragments, and an empty one behind the last. A fragment can have many short
+// passages, with blanks between them, or a part of a long one.
+// The stream owns its pool until flate_end, and reads the passages until then.
 // The caller owns every returned buffer even on failure. No pixels may
-// be published until flate_end verifies every checksum. first
-// indicates the first fragment of a new input stream.
-enum { FLATE_FRAGMENTS = 160 };
+// be published until flate_end verifies every checksum. first tells that
+// a fragment begins with a passage. NULL if there are no threads for that.
 typedef struct FlateFlow FlateFlow;
-FlateFlow *flate_start(const Bytes *input, int streams, size_t limit, Pool *pool, int *count);
+FlateFlow *flate_start(const Passage *input, int passages, size_t limit, Pool *pool);
 // The same in many small fragments, for a caller who hands most of them back
 // before the next.
-FlateFlow *flate_fine(const Bytes *input, int streams, size_t limit, Pool *pool, int *count);
-// Single-stream fine fragments with a short queue for callers using
-// the same workers to paint while the next fragments are decoded.
-FlateFlow *flate_lend(Bytes in, size_t limit, Pool *pool, int *count);
+FlateFlow *flate_fine(const Passage *input, int passages, size_t limit, Pool *pool);
+// Fine fragments with a short queue for callers using the same workers
+// to paint while the next fragments are decoded.
+FlateFlow *flate_lend(const Passage *input, int passages, size_t limit, Pool *pool);
 // Binary streams return any number of fragments, by flate_borrow. Hand
 // each one back early to bound memory independently of size.
 FlateFlow *flate_window(Bytes in, size_t limit, Pool *pool);
 bool flate_next(FlateFlow *flow, Buffer *dst, bool *first);
-// The same for a binary stream whose bytes are only looked at. They lie
-// somewhere inside the memory lent with them, which flate_recycle takes back.
+// The same for a binary stream, without a copy. The bytes lie somewhere inside
+// the memory lent with them, which is the caller's until flate_recycle takes it back.
 bool flate_borrow(FlateFlow *flow, Bytes *part, Buffer *memory);
 // Hand back the memory of a fragment which nothing refers to any more. It is
 // warm and serves one of the next. Leaves the buffer empty. Any thread may

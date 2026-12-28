@@ -8,7 +8,7 @@
 enum {
     ROUND = 512,      // pictures at most
     AHEAD = 1 << 14,  // marks that are looked at for them
-    BUCKETS = 256,
+    BUCKETS = 1 << 12,
     SEEN = 1024,
     SMALL = 1 << 20  // pixels of a picture that is made beside others
 };
@@ -22,9 +22,9 @@ typedef struct {
     int id, generation, w, h;
 } Key;
 typedef struct Print {
-    struct Print *next;
+    struct Print *next, *older, *newer;  // next in the bucket; and by the last use
     Key key;
-    uint64_t stamp;
+    uint64_t hash;
     size_t bytes;
     int users;
     bool made;
@@ -32,9 +32,9 @@ typedef struct Print {
 } Print;
 typedef struct {
     const File *file;
-    Print *bucket[BUCKETS];
+    Print *bucket[BUCKETS], *oldest, *newest;
     size_t bytes;
-    uint64_t clock, seen[SEEN];
+    uint64_t seen[SEEN];
 } Shelf;
 
 // A picture in the list.
@@ -43,7 +43,6 @@ typedef struct {
     int twin;          // the next one to be made of the same samples, or -1
     bool odd;          // under a clip that is no box
     bool whole, soft;  // nothing of the page is seen through it, or through its soft mask
-    bool maker;        // the print is made for this one
     uint64_t hash;
     double work, alone;       // how long it takes, and with all threads
     const DecodedImage *img;  // if it is decoded already
@@ -71,8 +70,32 @@ static uint64_t hash(const Key *k)
     return h | 1;
 }
 
-static void discard_print(Print *p)
+static Print **bucket(Shelf *s, uint64_t hash)
 {
+    return s->bucket + (hash >> 52);
+}
+
+static void put_last(Shelf *s, Print *p)
+{
+    p->older = s->newest;
+    p->newer = NULL;
+    *(s->newest ? &s->newest->newer : &s->oldest) = p;
+    s->newest = p;
+}
+
+static void take_out(Shelf *s, Print *p)
+{
+    *(p->older ? &p->older->newer : &s->oldest) = p->newer;
+    *(p->newer ? &p->newer->older : &s->newest) = p->older;
+}
+
+static void discard_print(Shelf *s, Print *p)
+{
+    Print **at = bucket(s, p->hash);
+    while (*at != p) at = &(*at)->next;
+    *at = p->next;
+    take_out(s, p);
+    s->bytes -= p->bytes;
     mem_free(p->cutout.rgb);
     mem_free(p->cutout.veil);
     mem_free(p->cutout.mixed);
@@ -81,12 +104,7 @@ static void discard_print(Print *p)
 
 static void clear_shelf(Shelf *s)
 {
-    for (int i = 0; i < BUCKETS; ++i)
-        while (s->bucket[i]) {
-            Print *p = s->bucket[i];
-            s->bucket[i] = p->next;
-            discard_print(p);
-        }
+    while (s->oldest) discard_print(s, s->oldest);
     *s = (Shelf){0};
 }
 
@@ -111,12 +129,13 @@ static Shelf *shelf(File *file)
 
 static Print *find(Shelf *s, const Key *k, uint64_t h)
 {
-    for (Print *p = s->bucket[h >> 56]; p; p = p->next)
-        if (!memcmp(&p->key, k, sizeof *k)) {
-            p->stamp = ++s->clock;
-            return p;
-        }
-    return NULL;
+    Print *p = *bucket(s, h);
+    while (p && memcmp(&p->key, k, sizeof *k) != 0) p = p->next;
+    if (p) {
+        take_out(s, p);
+        put_last(s, p);
+    }
+    return p;
 }
 
 static Print *add(Shelf *s, const Key *k, uint64_t h)
@@ -124,33 +143,38 @@ static Print *add(Shelf *s, const Key *k, uint64_t h)
     Print *p = mem_zero(1, sizeof *p);
     if (!p) return NULL;
     p->key = *k;
+    p->hash = h;
     p->cutout = (Cutout){.w = k->w, .h = k->h};
-    p->stamp = ++s->clock;
-    p->next = s->bucket[h >> 56];
-    s->bucket[h >> 56] = p;
+    p->next = *bucket(s, h);
+    *bucket(s, h) = p;
+    put_last(s, p);
     return p;
 }
 
 // Whatever has not been used for the longest time goes first.
 static void tidy(Shelf *s)
 {
-    for (;;) {
-        Print **oldest = NULL;
-        for (int i = 0; i < BUCKETS; ++i)
-            for (Print **p = &s->bucket[i]; *p; p = &(*p)->next) {
-                if ((*p)->users) continue;
-                if (!(*p)->made) {
-                    oldest = p;
-                    goto drop;
-                }
-                if (!oldest || (*p)->stamp < (*oldest)->stamp) oldest = p;
-            }
-        if (!oldest || s->bytes <= KEPT) return;
-drop:;
-        Print *p = *oldest;
-        *oldest = p->next;
-        s->bytes -= p->bytes;
-        discard_print(p);
+    for (Print *p = s->oldest, *newer; p && s->bytes > KEPT; p = newer) {
+        newer = p->newer;
+        if (!p->users) discard_print(s, p);
+    }
+}
+
+// Those that were not made are of no use to others.
+static void let_go(Shelf *s, Item *p)
+{
+    if (!--p->print->users && !p->print->made) discard_print(s, p->print);
+    p->print = NULL;
+}
+
+// A picture that a round does not make is a matter for its turn, wherever it comes again.
+static void give_up(Album *a, int i)
+{
+    const Print *p = a->v[i].print;
+    for (int left = p->users; left; ++i) {
+        if (a->v[i].print != p) continue;
+        let_go(a->shelf, a->v + i);
+        --left;
     }
 }
 
@@ -163,17 +187,6 @@ static void account(Shelf *s, Print *p)
     s->bytes += p->bytes;
 }
 
-static Obj last_filter(File *file, Obj d)
-{
-    Obj filter = get(file, d, "Filter"), last = filter;
-    for (int i = 0; filter.kind == ARRAY && i < 9; ++i) {
-        Obj next = resolve(file, item(filter, i));
-        if (!next.kind) break;
-        last = next;
-    }
-    return last;
-}
-
 // About how many nanoseconds it takes to decode a picture or its mask, and how
 // many of them one thread has to do alone. False if it is not one to be made here.
 static bool estimate(File *file, Obj d, double *work, double *alone)
@@ -182,16 +195,32 @@ static bool estimate(File *file, Obj d, double *work, double *alone)
     if (!natural(get(file, d, "Width"), 1u << 16, &w) || !natural(get(file, d, "Height"), 1u << 16, &h) ||
         w * h > 1u << 22)
         return false;
-    const Obj filter = last_filter(file, d);
-    if (name(filter, "JPXDecode")) return false;
+    const Packing codec = picture_codec(file, d);
+    if (codec == BY_JPX) return false;
     (void)natural(get(file, d, "Length"), 1u << 30, &bytes);
     const double n = (double)w * (double)h;
-    if (name(filter, "DCTDecode") || name(filter, "DCT")) *work += 8 * n;
+    if (codec == BY_DCT) *work += 8 * n;
     else {
         *work += 6 * (double)bytes + 2 * n;
         *alone += 6 * (double)bytes + n;
     }
     return true;
+}
+
+static bool few_samples(File *file, Obj d, double area)
+{
+    size_t w, h;
+    return d.kind != DICT || (natural(get(file, d, "Width"), 1u << 16, &w) &&
+                              natural(get(file, d, "Height"), 1u << 16, &h) && 4. * (double)w * (double)h <= area);
+}
+
+// Whether a picture and its mask have so few samples that to paint them takes no longer than to lay down what was
+// painted before. A clip that has to be painted, too, takes longer.
+static bool enlarged(File *file, Obj d, const Item *p)
+{
+    const double area = (double)p->key.w * p->key.h, *m = p->key.place;
+    return !p->odd && ((!m[1] && !m[2]) || (!m[0] && !m[3])) && few_samples(file, d, area) &&
+           few_samples(file, get(file, d, "SMask"), area) && few_samples(file, get(file, d, "Mask"), area);
 }
 
 // Whether a mark is a picture of the kind that is made here, and where it is seen.
@@ -238,7 +267,7 @@ static bool suits(File *file, const Frame *im, const Placed *v, int i, int n, It
     item->soft = full && field(o, "SMask").kind;
     item->whole = full && !item->soft;
     item->hash = hash(&item->key);
-    return true;
+    return (double)item->key.w * item->key.h <= SMALL || !enlarged(file, o, item);
 }
 
 static bool draw_cutout(File *file, const Placed *op, const Item *p, const DecodedImage *img, const DecodedMask *mask,
@@ -282,6 +311,7 @@ static bool work_on(void *arg, int index, int slot)
     bool ok = true;
     if (!img && p->twin >= 0) {
         ok = load_decoded_image_direct(r->file, r->v[p->at].draw->resource, &own, &hole);
+        allow_copies(&own, &hole);
         img = &own;
         mask = &hole;
     }
@@ -292,13 +322,6 @@ static bool work_on(void *arg, int index, int slot)
     decoded_image_free(&own);
     decoded_mask_free(&hole);
     return true;
-}
-
-static void leave_out(Item *p)
-{
-    --p->print->users;
-    p->print = NULL;
-    p->maker = false;
 }
 
 static bool grow(Album *a)
@@ -343,7 +366,6 @@ static void gather(Album *a, File *file, const Frame *im, const Placed *v, int f
             if (area > SMALL || !(p->print = add(s, &p->key, p->hash))) continue;
             p->alone += (p->work - p->alone) / threads;
             p->print->users = 1;
-            p->maker = true;
             bytes += (size_t)area * sizeof(Fine);
             total += p->work;
             int k = count++;
@@ -352,6 +374,7 @@ static void gather(Album *a, File *file, const Frame *im, const Placed *v, int f
         }
         if (p->odd) {
             ++covers;
+            bytes += (size_t)area;
             total += 4 * area;
         }
     }
@@ -373,10 +396,10 @@ static void gather(Album *a, File *file, const Frame *im, const Placed *v, int f
     }
     for (int k = 0; k < first; ++k) {
         total -= a->v[order[k]].work;
-        leave_out(a->v + order[k]);
+        give_up(a, order[k]);
     }
     if (count - first + covers < 2 || total < 1 << 17 || threads < 2) {
-        while (first < count) leave_out(a->v + order[first++]);
+        while (first < count) give_up(a, order[first++]);
         return;
     }
     Round r = {.a = a, .file = file, .v = v};
@@ -401,18 +424,17 @@ static void gather(Album *a, File *file, const Frame *im, const Placed *v, int f
         if (a->v[order[k]].print->made) account(s, a->v[order[k]].print);
 }
 
-static void release(Item *p)
+static void release(Shelf *s, Item *p)
 {
-    if (p->print) --p->print->users;
+    if (p->print) let_go(s, p);
     mem_free(p->cover);
-    p->print = NULL;
     p->cover = NULL;
 }
 
 void album_drop(Album *a)
 {
     if (!a) return;
-    while (a->now < a->n) release(a->v + a->now++);
+    while (a->now < a->n) release(a->shelf, a->v + a->now++);
     if (a->shelf) tidy(a->shelf);
     mem_free(a->v);
     mem_free(a);
@@ -429,9 +451,14 @@ static bool lift(const Frame *im, const Item *p, Cutout *s)
 }
 
 // A picture that was here before and comes again will come again. One with a
-// soft mask is made in this way in any case.
+// soft mask is made in this way in any case, unless it is enlarged.
 static bool keep(Album *a, File *file, Frame *im, const Placed *op, Item *p, bool *painted)
 {
+    // It may have been here since the round began.
+    if ((p->print = find(a->shelf, &p->key, p->hash))) {
+        ++p->print->users;
+        return p->print->made;
+    }
     const Draw *d = op->draw;
     const DecodedMask *mask;
     const DecodedImage *img = image_kept(file, d->resource, &mask);
@@ -439,13 +466,13 @@ static bool keep(Album *a, File *file, Frame *im, const Placed *op, Item *p, boo
     uint64_t *seen = a->shelf->seen + p->hash % SEEN;
     const bool before = *seen == p->hash;
     *seen = p->hash;
-    if (!before && !p->soft) return false;
+    if (p->soft ? enlarged(file, d->resource, p) : !before) return false;
     if (bytes > KEPT / 2 || !(p->print = add(a->shelf, &p->key, p->hash))) return false;
     p->print->users = 1;
     if (p->whole && !p->odd && d->ink.alpha == 1 && d->ink.mode == NORMAL) {
         *painted = image_layer(file, im, op);
         p->print->made = *painted && lift(im, p, &p->print->cutout);
-    } else if (!name(last_filter(file, d->resource), "JPXDecode"))
+    } else if (picture_codec(file, d->resource) != BY_JPX)
         p->print->made = draw_cutout(file, op, p, img, mask, &p->print->cutout);
     if (p->print->made) account(a->shelf, p->print);
     return p->print->made;
@@ -462,11 +489,11 @@ int album_picture(Album **album, File *file, Frame *im, const Placed *v, int i, 
         a->end = i;
     }
     if (i >= a->end) {
-        while (a->now < a->n) release(a->v + a->now++);
+        while (a->now < a->n) release(a->shelf, a->v + a->now++);
         tidy(a->shelf);
         gather(a, file, im, v, i, n);
     }
-    while (a->now < a->n && a->v[a->now].at < i) release(a->v + a->now++);
+    while (a->now < a->n && a->v[a->now].at < i) release(a->shelf, a->v + a->now++);
     if (a->now == a->n || a->v[a->now].at != i) return 0;
     Item *p = a->v + a->now;
     bool painted = false;

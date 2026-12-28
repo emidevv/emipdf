@@ -318,6 +318,22 @@ def vast(check):
         )
 
 
+def masked(check):
+    """The mask of a picture replaces the soft mask of the graphics state."""
+    image = "/Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray "
+    half = stream(".5 g 0 0 100 100 re f", "/Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>")
+    masks = [stream(b"\xff\x55", image), stream(b"\x40", "/Subtype /Image /Width 2 /Height 1 /BitsPerComponent 1 /ImageMask true")]
+    states = "/M << /SMask << /S /Luminosity /G 4 0 R >> >>"
+    for field, shown in (("/SMask 5 0 R", (1, 1 / 3)), ("/Mask 6 0 R", (1, 0)), ("/Mask [80 90]", (.5, 0)), ("", (.5, .5))):
+        picture = stream(b"\x00\x55", image + field)
+        want = np.full((SIDE, SIDE, 1), 255.0)
+        for i, (level, share) in enumerate(zip((0, 85), shown)):
+            want[20 : 80, 20 + 30 * i : 50 + 30 * i] = 255 + (level - 255) * share
+        body = "/M gs 60 0 0 60 20 %d cm /I Do" % (SIDE - 80)
+        resources = f"/ExtGState << {states} >> /XObject << /I 7 0 R >>"
+        check(("masked", field), document(body, [half, *masks, picture], resources, (SIDE, SIDE)), want, True)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="pictures-") as folder:
         run = Check(sys.argv[1], folder)
@@ -326,4 +342,5 @@ if __name__ == "__main__":
         letters(run)
         inline(run)
         vast(run)
+        masked(run)
         print(run.count, "pictures passed")

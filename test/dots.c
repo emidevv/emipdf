@@ -102,7 +102,7 @@ int main(void)
                   abs(rgb[2] - channel(sum.b / (N * N))) <= 1);
         }
     // As paths they are the same dots, one path for each of these.
-    CHECK(points_count(run, 1000) == 27 * 16 && !points_count(run, 400));
+    CHECK(points_count(run, 7000) == 27 * 256 && !points_count(run, 6900));
     for (int i = 0; i < 27; ++i) {
         Path path;
         Pen pen = {.cap = 1};
@@ -127,7 +127,7 @@ int main(void)
     bool stroke = true;
     int seen = 0;
     run = points_scan(&arena, &q, &stroke, IDENTITY, (Pen){0}, false, NULL);
-    CHECK(run && !points_joined(run, 0));
+    CHECK(run && !points_joined(run, 1));
     while (run) {
         Path path;
         CHECK(points_next(&arena, &run, &path, NULL, NULL) && path.n % 5 == 0);
@@ -156,16 +156,28 @@ int main(void)
         seen += path.n / 2;
     }
     CHECK(seen == 60);
-    // Runs of dark dots in a raster, column by column.
+    // Runs of dark dots in a raster, column by column. A few of them are one path.
+    for (int many = 100; many <= 1200; many += 1100) {
+        code.len = 0;
+        for (int i = 0; i < many; ++i) {
+            char line[80];
+            int n = snprintf(line, sizeof line, "%.2f %.2f %.2f %d re f\n", i / 5 * 1.3, i % 5 * 7.9, 1.3, 1 + i * i % 4);
+            CHECK(n > 0 && append(&code, line, (size_t)n, 1 << 20));
+        }
+        q = lexer(bytes(&code));
+        run = points_scan(&arena, &q, &stroke, IDENTITY, (Pen){0}, false, NULL);
+        CHECK(run && points_count(run, many) == many);
+        CHECK(points_joined(run, 1) == (many > 1000));
+    }
+    // Two boxes side by side, again and again, are none.
     code.len = 0;
     for (int i = 0; i < 100; ++i) {
-        char line[80];
-        int n = snprintf(line, sizeof line, "%.2f %.2f %.2f %d re f\n", i / 5 * 1.3, i % 5 * 7.9, 1.3, 1 + i * i % 4);
-        CHECK(n > 0 && append(&code, line, (size_t)n, 1 << 20));
+        const char *box = i % 2 ? "3 3 2 .3 re f\n" : "5 3 2 .3 re f\n";
+        CHECK(append(&code, box, strlen(box), 1 << 20));
     }
     q = lexer(bytes(&code));
     run = points_scan(&arena, &q, &stroke, IDENTITY, (Pen){0}, false, NULL);
-    CHECK(run && points_joined(run, 0) && points_count(run, 100) == 100);
+    CHECK(run && !points_joined(run, 1));
     reset(&arena);
     discard(&code);
     CHECK(!mem_used());

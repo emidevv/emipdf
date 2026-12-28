@@ -40,7 +40,6 @@ bool mark_coverage(uint64_t *bits, int w, int h, Path p, Matrix m, bool even);
 // Tint transforms and soft masks share the same PDF function formats.
 // The decoded table is immutable and lives as long as its arena.
 double *mark_samples(File *file, Obj fn, Arena *arena, size_t count, int channels, const double *range);
-Function *mark_calculator(File *file, Obj stream, int inputs);
 
 // Keep glyph outlines shared when their brush can be evaluated directly
 // in device coordinates. The renderer can retry the original joined paths

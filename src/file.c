@@ -2,6 +2,7 @@
 #include "file.h"
 #include "flate.h"
 #include "filters.h"
+#include <limits.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <string.h>
@@ -11,10 +12,18 @@
 #include <arm_neon.h>
 #endif
 
-#define MAX_XREF (1u << 24)
-#define MAX_OBJECT (64u << 20)
-#define MAX_NODES (1u << 22)
-#define MAX_SECTIONS 1024
+#define MAX_XREF (1u << 27)
+#define MAX_SPARSE (1u << 20)  // entries for a file with fewer bytes
+#define MAX_OBJECT (256u << 20)
+#define MAX_STAGE (64u << 20)  // of a stream between two filters
+#define MAX_SHARE (16u << 20)  // of an object stream that is read by one of many threads
+#define MAX_NODES (1u << 27)
+#define MAX_SECTIONS (1 << 20)
+#define MAX_MEMBERS (1u << 22)  // of an object stream
+#define MAX_PACKED (1u << 28)  // bytes of all of them
+// A wide tree can come back to the same padded page or count millions of times. This many bytes may be
+// read to find a page.
+#define MAX_TREE ((size_t)2 << 30)
 #define MAX_CLEAR ((size_t)768 << 20)  // of strings and of streams, for protected files
 #define MAX_FRONT ((size_t)1 << 30)    // of a stream behind some of its filters
 
@@ -407,9 +416,17 @@ INLINE Byte *run_codes(Inflater *z, Byte *base, Byte *out, const Byte *limit, co
                 to += 16;
                 src += 16;
             }
-        } else do
-                *to++ = *src++;
-            while (--n);
+        } else {
+            // Fill a word with the bytes that are repeated, and write as many of it as hold them completely.
+            static const Byte complete[8] = {0, 8, 8, 6, 8, 5, 6, 7};
+            const unsigned step = complete[back];
+            uint64_t word = load64(src) & ((UINT64_C(1) << 8 * back) - 1);
+            for (size_t bits = 8 * back; bits < 64; bits *= 2) word |= word << bits;
+            for (;; to += step, n -= step) {
+                memcpy(to, &word, 8);
+                if (n <= step) break;
+            }
+        }
     }
 #undef PUT
 #undef SPEND
@@ -590,42 +607,65 @@ static uint32_t adler32(uint32_t before, const Byte *p, size_t n)
     return (b % 65521) << 16 | a % 65521;
 }
 
-static bool inflate_ended(const Inflater *z, const Buffer *b)
-{
-    if (z->phase != Z_DONE) return false;
-    const Byte *p = z->in - (z->have >> 3);
-    return adler32(1, b->data + z->start, b->len - z->start) ==
-           ((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]);
-}
-
 struct Pieces {
     Inflater z;
     Worn worn;
+    const Passage *passage, *end;  // the one that is being read
+    size_t copied;                 // of a plain one
     const Byte *seen;
     uint32_t sum;
-    bool begun;
+    bool begun, packed;  // the passage, and one that is packed
 };
 
-Pieces *pieces_open(Bytes raw)
+Pieces *pieces_open(const Passage *passage, int count)
 {
     Pieces *p = mem_new(1, sizeof *p);
     if (!p) return NULL;
     p->worn = (Worn){0};
-    p->seen = raw.data;
-    p->sum = 1;
-    p->begun = false;
-    if (inflate_start(&p->z, raw)) return p;
-    mem_free(p);
-    return NULL;
+    p->passage = passage;
+    p->end = passage + count;
+    p->begun = p->packed = false;
+    return p;
+}
+
+// Goes on in one passage until the text has want bytes. False if it is damaged.
+static bool pieces_passage(Pieces *p, Buffer *text, size_t want)
+{
+    const Bytes in = p->passage->data;
+    Inflater *z = &p->z;
+    const size_t at = text->len;
+    if (!p->begun) {
+        if (p->passage->packed && !inflate_start(z, in)) return false;
+        z->start = at;
+        p->packed = p->passage->packed;
+        p->copied = 0;
+        p->seen = in.data;
+        p->sum = 1;
+        p->begun = true;
+    }
+    if (!p->packed) {
+        const size_t n = in.len - p->copied < want - at ? in.len - p->copied : want - at;
+        if (!append(text, in.data + p->copied, n, SIZE_MAX / 2)) return false;
+        wear(&p->worn, in.data + p->copied, n);
+        p->copied += n;
+        p->begun = p->copied < in.len;
+        return true;
+    }
+    if (!inflate_more(z, text, want)) return false;
+    p->sum = adler32(p->sum, text->data + at, text->len - at);
+    wear(&p->worn, p->seen, (size_t)(z->in - p->seen));
+    p->seen = z->in;
+    if (z->phase != Z_DONE) return text->len > at;
+    p->begun = p->packed = false;
+    const Byte *end = z->in - (z->have >> 3);
+    return p->sum == ((uint32_t)end[0] << 24 | (uint32_t)end[1] << 16 | (uint32_t)end[2] << 8 | end[3]);
 }
 
 bool pieces_next(Pieces *p, Buffer *text, size_t *used, size_t size, bool *more)
 {
     enum { HISTORY = 32768 };
     Inflater *z = &p->z;
-    if (!p->begun) z->start = text->len;
-    p->begun = true;
-    size_t history = text->len - z->start;
+    const size_t history = p->packed ? text->len - z->start : 0;
     size_t drop = text->len - (history < HISTORY ? history : HISTORY);
     if (drop > *used) drop = *used;
     if (drop) {
@@ -634,16 +674,16 @@ bool pieces_next(Pieces *p, Buffer *text, size_t *used, size_t size, bool *more)
         *used -= drop;
         z->start = z->start > drop ? z->start - drop : 0;
     }
-    size_t at = text->len;
-    if (!reserve(text, at + size + 2 * SLACK, SIZE_MAX / 2) || !inflate_more(z, text, at + size)) return false;
-    p->sum = adler32(p->sum, text->data + at, text->len - at);
-    wear(&p->worn, p->seen, (size_t)(z->in - p->seen));
-    p->seen = z->in;
-    *more = z->phase != Z_DONE;
-    if (*more) return text->len > at;
-    give_back(&p->worn);
-    const Byte *end = z->in - (z->have >> 3);
-    return p->sum == ((uint32_t)end[0] << 24 | (uint32_t)end[1] << 16 | (uint32_t)end[2] << 8 | end[3]);
+    const size_t want = text->len + size;
+    if (!reserve(text, want + 2 * SLACK, SIZE_MAX / 2)) return false;
+    while (p->passage < p->end && text->len < want) {
+        if (!pieces_passage(p, text, want)) return false;
+        // Only a blank is between two passages: for all viewers a comment goes on in the next one.
+        if (!p->begun && ++p->passage < p->end) text->data[text->len++] = ' ';
+    }
+    *more = p->passage < p->end;
+    if (!*more) give_back(&p->worn);
+    return true;
 }
 
 void pieces_close(Pieces *p)
@@ -932,8 +972,9 @@ typedef struct Rows {
 } Rows;
 typedef struct {
     size_t first, count, skip;
-    const Byte *text;  // classic rows in the file
-    Rows *rows;        // or those of a stream, from skip bytes on
+    const Byte *text;  // classic rows in the file, so many bytes each
+    unsigned stride;
+    Rows *rows;  // or those of a stream, from skip bytes on
 } Span;
 
 // An object stream. The text grows as far as somebody asked. Full room is
@@ -941,17 +982,18 @@ typedef struct {
 // the address it was given first.
 enum { PARTS = 24 };
 typedef struct Blob {
-    struct Blob *next;
     int number;
     bool ready;
     Inflater *z;
     Buffer part[PARTS];
+    size_t begin[PARTS];  // the place of each in the text
     int parts;
     size_t *held;  // by the streams of the file together: HELD_TEXT and HELD_ROOM
     Bytes text;    // the last part, or bytes of the file
     uint32_t *at;  // starts of the objects, in the text
     uint32_t *id;
     size_t count;
+    bool ordered;  // they follow each other
 } Blob;
 
 // A table from numbers to whatever we know of them. Zero is no key.
@@ -967,7 +1009,7 @@ typedef struct {
     size_t mask, count;
 } Places;
 // A large object, and a large dictionary by its names. Links are one-based and
-// built backwards, so that the first of equal names is found.
+// lead backwards, so that the last of equal names is found.
 typedef struct {
     Obj value;
     size_t used;
@@ -985,6 +1027,8 @@ typedef struct {
 } Names;
 typedef struct Spine Spine;
 typedef struct Scouts Scouts;
+typedef struct Listing Listing;
+typedef struct Census Census;
 typedef struct {
     Obj type, count, kids, media, crop, rotate, resources;
 } Node;
@@ -1000,7 +1044,13 @@ struct File {
         Matrix ctm;
         Box box;
         int side;
-    } found;       // last page
+    } found;  // last page
+    // Whether the counts in the page tree are right, as far as somebody looked,
+    // and all pages in their order if they are not.
+    enum { UNCHECKED, LIKELY, PROVEN, WRONG } counts;
+    Listing *listing;
+    Census *census;
+    bool taken;  // or that was tried
     size_t table;  // where a long table begins, until somebody looked there
     size_t size;
     int count, depth;
@@ -1026,7 +1076,7 @@ struct File {
     Spine *spine;
     Scouts *scouts;
     int harvests;
-    Places known, names, extents;  // by reference, and by address
+    Places known, names, extents, spelled, changed;  // by reference, and by address
     Places direct_fonts, notes, profiles;
     void *inks;
     Kept spaces;
@@ -1146,7 +1196,7 @@ static Entry stream_row(const File *f, const Span *s, size_t k)
     uint64_t off = big(p + r->at[1], r->width[1]), gen = big(p + r->at[2], r->width[2]);
     if (type == OFFSET && off < f->data.len && gen <= 65535)
         return (Entry){.off = (size_t)off, .gen = (uint16_t)gen, .kind = OFFSET};
-    if (type == PACKED && off < f->size && gen <= 1000000)
+    if (type == PACKED && off < f->size && gen <= MAX_MEMBERS)
         return (Entry){.off = (size_t)off, .index = (uint32_t)gen, .kind = PACKED};
     return (Entry){.kind = type ? BROKEN : FREE};
 }
@@ -1171,7 +1221,7 @@ static Entry entry(const File *f, size_t id)
         size_t k = id - s->first;
         if (k >= s->count) continue;
         if (s->rows) return stream_row(f, s, k);
-        const Byte *p = s->text + 20 * k;
+        const Byte *p = s->text + s->stride * k;
         size_t off, gen;
         if (!text_row(p, &off, &gen)) return (Entry){.kind = BROKEN};
         if (p[17] == 'f') return (Entry){.kind = FREE};
@@ -1181,16 +1231,24 @@ static Entry entry(const File *f, size_t id)
     return (Entry){0};
 }
 
-// Nothing from a table with a broken row can be trusted. All that is left to
-// do then goes to the fallback, as if the file had been rejected at once.
+// Nothing from a table with a broken row can be trusted.
 static Entry used_entry(File *f, size_t id)
 {
     Entry e = entry(f, id);
-    if (e.kind == BROKEN) f->broken = true;
+    if (e.kind == BROKEN) f->broken = f->damaged = true;
     return e;
 }
 
 static bool packed(File *f, Entry e, int id, Bytes *text);
+
+// Behind the first line of an object, if it is "123 0 obj" as mostly. Sixteen bytes can be read.
+static const Byte *plain_header(const Byte *p, uint32_t id)
+{
+    uint64_t w = load64(p);
+    const unsigned k = digits(&w);
+    if (!k || k == 8 || decimal8(w, k) != id || memcmp(p + k, " 0 obj", 6)) return NULL;
+    return p[k + 6] == '\n' || p[k + 6] == '\r' ? p + k + 6 : NULL;
+}
 
 // Return the start of the lookup, including the indirect object header.
 // An object stream holds its objects without one.
@@ -1216,17 +1274,10 @@ static const Byte *source(File *f, Obj ref, Lexer *s)
     size_t n = f->data.len - e.off;
     *s = lexer((Bytes){f->data.data + e.off, n > MAX_OBJECT ? MAX_OBJECT : n});
     int id, gen;
-    const Byte *start = s->p;
-    if (n >= 16) {
-        // Most headers are "123 0 obj" and the end of the line.
-        uint64_t w = load64(start);
-        unsigned k = digits(&w);
-        const Byte *p = start + k;
-        if (k && k < 8 && decimal8(w, k) == (uint32_t)ref.id && !ref.generation && !memcmp(p, " 0 obj", 6) &&
-            (p[6] == '\n' || p[6] == '\r')) {
-            s->p = p + 6;
-            return start;
-        }
+    const Byte *start = s->p, *after = n >= 16 && !ref.generation ? plain_header(start, (uint32_t)ref.id) : NULL;
+    if (after) {
+        s->p = after;
+        return start;
     }
     if (object_header(s, &id, &gen) && id == ref.id && gen == ref.generation) return start;
     f->damaged = true;
@@ -1235,12 +1286,12 @@ static const Byte *source(File *f, Obj ref, Lexer *s)
 
 // A reference to an object that the file does not have means null. The table
 // is complete when the root is known.
-static bool gone(const File *f, int id)
+static bool absent(const File *f, int id)
 {
-    if (!f->root.kind || id <= 0 || f->broken) return false;
-    unsigned kind = (size_t)id < f->size ? entry(f, (size_t)id).kind : ABSENT;
+    unsigned kind = id > 0 && (size_t)id < f->size ? entry(f, (size_t)id).kind : ABSENT;
     return kind == ABSENT || kind == FREE;
 }
+static bool gone(const File *f, int id) { return !id || (f->root.kind && !f->broken && absent(f, id)); }
 
 // The place for a key, a new one with nothing in it. NULL if there is no memory
 // for it, or if it is missing and shall not be added.
@@ -1333,19 +1384,6 @@ static Obj follow_refs(File *f, Obj v, size_t *left)
     return v;
 }
 
-static Obj lookup(File *f, Obj v, size_t *left)
-{
-    if (v.kind != REF) return v;
-    const bool shared = gate_in(f);
-    v = follow_refs(f, v, left);
-    gate_out(f, shared);
-    return v;
-}
-
-Obj resolve(File *f, Obj v) { return lookup(f, v, NULL); }
-Obj resolve_within(File *f, Obj v, size_t *left) { return lookup(f, v, left); }
-Obj get(File *f, Obj dict, const char *key) { return resolve(f, field(dict, key)); }
-
 // Whether these bytes stay in place until file_close().
 static bool stays(const File *f, const Byte *p)
 {
@@ -1358,6 +1396,69 @@ static bool stays(const File *f, const Byte *p)
     }
     return owns(&f->clear, p);
 }
+
+// Writes the array with the numbers and names that its references lead to in their place.
+static bool spell(File *f, Obj array, int depth, Buffer *out, bool *changed)
+{
+    enum { DEEPEST = 8, LONGEST = 1 << 14 };
+    Lexer s = elements(array);
+    bool ok = append(out, "[", 1, LONGEST);
+    for (Obj v; ok && (v = object(&s)).kind != END;) {
+        if (v.kind == ARRAY && depth < DEEPEST) {
+            ok = spell(f, v, depth + 1, out, changed);
+            continue;
+        }
+        Obj to = v.kind == REF ? follow_refs(f, v, NULL) : v;
+        const bool plain = to.kind == NUMBER || to.kind == NAME || word(to, "true") || word(to, "false") || word(to, "null");
+        if (v.kind == REF && plain) *changed = true;
+        else to = v;
+        ok = v.kind > INVALID && append(out, to.raw.data, to.raw.len, LONGEST) && append(out, " ", 1, LONGEST);
+    }
+    return ok && append(out, "]", 1, LONGEST);
+}
+
+static bool may_refer(Obj v)
+{ return v.kind == ARRAY && v.raw.len <= 1 << 13 && memchr(v.raw.data, 'R', v.raw.len); }
+
+// A member of an array can be an object of its own, even a number. Nobody who reads an array has to
+// ask for that: here it comes with plain members in it. Each one is looked at once.
+static Obj spelled(File *f, Obj v)
+{
+    static const Byte behind[16] = {0};
+    Place *p = place(&f->spelled, (uintptr_t)v.raw.data, false);
+    if (!p && stays(f, v.raw.data) && (p = place(&f->spelled, (uintptr_t)v.raw.data, true)) && f->clear.held <= MAX_CLEAR) {
+        Buffer b = {0};
+        bool changed = false;
+        size_t n = spell(f, v, 0, &b, &changed) && changed ? b.len : 0;
+        Byte *text = n && append(&b, behind, sizeof behind, SIZE_MAX) ? take(&f->clear, b.len, 1) : NULL;
+        Obj *made = text ? take(&f->clear, 1, sizeof *made) : NULL;
+        if (made) {
+            memcpy(text, b.data, b.len);
+            *made = object(&(Lexer){text, text + n});
+            p->is.at = made;
+        }
+        discard(&b);
+    }
+    if (!p || !p->is.at) return v;
+    Obj made = *(const Obj *)p->is.at;
+    made.id = v.id;
+    made.generation = v.generation;
+    return made;
+}
+
+static Obj lookup(File *f, Obj v, size_t *left)
+{
+    if (!f || (v.kind != REF && (left || !may_refer(v)))) return v;
+    const bool shared = gate_in(f);
+    v = follow_refs(f, v, left);
+    if (!left && may_refer(v)) v = spelled(f, v);
+    gate_out(f, shared);
+    return v;
+}
+
+Obj resolve(File *f, Obj v) { return lookup(f, v, NULL); }
+Obj resolve_within(File *f, Obj v, size_t *left) { return lookup(f, v, left); }
+Obj get(File *f, Obj dict, const char *key) { return resolve(f, field(dict, key)); }
 
 static const Byte *large_extent(void *owner, const Byte *start, const Byte *end)
 {
@@ -1388,8 +1489,7 @@ static Names *index_names(const File *f, Obj dict)
         Obj value = key.kind == NAME ? object(&s) : bad;
         n->broken = value.kind <= INVALID;
         if (n->broken) break;
-        uint64_t hash = name_hash(key, f->seed);
-        if (!hash) continue;
+        const uint64_t hash = name_hash(key, f->seed);
         if (!n->entries || count == cap) {
             if (n->entries) cap *= 2;
             NameEntry *e = cap ? mem_resize(n->entries, cap, sizeof *e) : NULL;
@@ -1407,7 +1507,7 @@ static Names *index_names(const File *f, Obj dict)
         names_drop(n);
         return NULL;
     }
-    for (uint32_t i = count; i; --i) {
+    for (uint32_t i = 1; i <= count; ++i) {
         NameEntry *e = n->entries + i - 1;
         uint32_t *bucket = n->buckets + (e->hash & n->mask);
         e->next = *bucket;
@@ -1436,7 +1536,7 @@ static bool large_find(void *owner, Obj dict, const char *key, Obj other, Obj *v
     const Names *n = p->is.at;
     uint64_t hash = key ? text_hash(key, f->seed) : name_hash(other, f->seed);
     *value = n->broken ? bad : (Obj){0};
-    for (uint32_t i = hash ? n->buckets[hash & n->mask] : 0; i;) {
+    for (uint32_t i = n->buckets[hash & n->mask]; i;) {
         const NameEntry *e = n->entries + i - 1;
         if (hash == e->hash && (key ? name(e->key, key) : same_name(e->key, other))) {
             *value = e->value;
@@ -1466,18 +1566,59 @@ Obj catalog(File *f) { return f->root; }
 bool file_damaged(const File *f) { return f->damaged; }
 bool file_packed(const File *f, Obj v)
 { return v.id > 0 && (size_t)v.id < f->size && entry(f, (size_t)v.id).kind == PACKED; }
-Pool *file_pool(File *f) { return pool_mine(f->pool) ? f->pool : NULL; }
+Pool *file_pool(File *f) { return f && pool_mine(f->pool) ? f->pool : NULL; }
 void file_share(File *f, bool shared) { f->shared = shared; }
 bool file_enter(File *f) { return gate_in(f); }
 void file_leave(File *f, bool entered) { gate_out(f, entered); }
 
+// What was made of a value with this text in it.
+typedef struct {
+    const Byte *value, *text;
+    Obj made;
+} Change;
+
+Obj file_changed(File *f, Obj v, Bytes part, Bytes text)
+{
+    static const Byte behind[16] = {0};
+    const size_t before = (uintptr_t)part.data - (uintptr_t)v.raw.data;
+    if (v.kind < ARRAY || v.kind > DICT || before >= v.raw.len || part.len > v.raw.len - before) return bad;
+    const bool shared = gate_in(f);
+    Place *p = place(&f->changed, (uintptr_t)v.raw.data * UINT64_C(0xff51afd7ed558ccd) ^ (uintptr_t)text.data, true);
+    Change *c = p ? p->is.at : NULL;
+    if (p && !c && f->clear.held <= MAX_CLEAR) {
+        const Bytes rest = {part.data + part.len, v.raw.len - before - part.len};
+        const size_t n = before + text.len + rest.len + 2;
+        c = take(&f->clear, 1, sizeof *c);
+        Byte *to = c ? take(&f->clear, n + sizeof behind, 1) : NULL;
+        const Place *own = f->ends.count ? place(&f->ends, (uintptr_t)v.raw.data, false) : NULL;
+        const Byte *end = own ? own->is.at : v.raw.data + v.raw.len;
+        Place *at = to ? place(&f->ends, (uintptr_t)to, true) : NULL;
+        if (at) {
+            at->is.at = (void *)end;
+            memcpy(to, v.raw.data, before);
+            to[before] = ' ';
+            memcpy(to + before + 1, text.data, text.len);
+            to[before + 1 + text.len] = ' ';
+            memcpy(to + before + 2 + text.len, rest.data, rest.len);
+            memcpy(to + n, behind, sizeof behind);
+            *c = (Change){v.raw.data, text.data, object(&(Lexer){to, to + n})};
+            c->made.id = v.id;
+            c->made.generation = v.generation;
+            p->is.at = c;
+        } else c = NULL;
+    }
+    const Obj made = c && c->value == v.raw.data && c->text == text.data ? c->made : bad;
+    gate_out(f, shared);
+    return made;
+}
+
 static bool start_stream(File *f, Obj v, Lexer *result)
 {
-    if (v.kind != DICT || !v.id || field(v, "F").kind) return false;
+    if (v.kind != DICT || !v.id || !missing(get(f, v, "F"))) return false;
     // Only indirect, unpacked objects from the mapped file can be streams.
     const bool shared = gate_in(f),
                here = !f->size || ((size_t)v.id < f->size && entry(f, (size_t)v.id).kind == OFFSET);
-    const Place *own = f->lock ? place(&f->ends, (uintptr_t)v.raw.data, false) : NULL;
+    const Place *own = f->ends.count ? place(&f->ends, (uintptr_t)v.raw.data, false) : NULL;
     Lexer s = {own ? own->is.at : v.raw.data + v.raw.len, f->data.data + f->data.len};
     gate_out(f, shared);
     if (!here) return false;
@@ -1545,125 +1686,76 @@ static const Byte *payload(File *f, Obj v, Bytes *raw)
 
 bool stream_payload(File *f, Obj v, Bytes *raw) { return payload(f, resolve(f, v), raw) != NULL; }
 
-// A zero /Length sometimes precedes a real Flate member. Bound the
-// search by the following object, require both end markers and a line
-// break, then insist on a structurally valid stream including its Adler.
-// No xref offset or underlying PDF byte is changed during recovery.
-bool inflate_payload(File *f, Obj v, Buffer *out, size_t limit)
+bool get_natural(File *f, Obj dict, const char *key, size_t fallback, size_t most, size_t *v)
 {
-    Bytes raw;
-    v = resolve(f, v);
-    if (stream_payload(f, v, &raw)) return flate(raw, out, limit, file_pool(f));
-    Lexer s;
-    size_t n;
-    if (!start_stream(f, v, &s) || !natural(get(f, v, "Length"), 0, &n) || f->size > 65536) return false;
-    size_t start = (size_t)(s.p - f->data.data);
-    size_t end = f->data.len < start + MAX_OBJECT ? f->data.len : start + MAX_OBJECT;
-    if (f->shared) return false;
-    for (size_t i = 0; i < f->size; ++i) {
-        Entry e = entry(f, i);
-        if (e.kind == OFFSET && e.off > start && e.off < end) end = e.off;
-    }
-    s.end = f->data.data + end;
-    const Byte *p = s.p;
-    while (s.end - p > 9) {
-        const Byte *mark = memchr(p, 'e', (size_t)(s.end - p) - 8);
-        if (!mark) break;
-        p = mark + 1;
-        if (mark == s.p || (mark[-1] != '\r' && mark[-1] != '\n') || memcmp(mark, "endstream", 9)) continue;
-        Lexer tail = {mark, s.end};
-        if (!word(token(&tail), "endstream") || !word(token(&tail), "endobj")) return false;
-        size_t len = (size_t)(mark - s.p) - 1;
-        if (len && mark[-1] == '\n' && mark[-2] == '\r') --len;
-        raw = (Bytes){s.p, len};
-        return unlocked(f, v, &raw) && flate(raw, out, limit, file_pool(f));
-    }
-    return false;
+    const Obj a = get(f, dict, key);
+    *v = fallback;
+    return missing(a) || natural(a, most, v);
 }
 
-static bool param(File *f, Obj dict, const char *key, size_t def, size_t max, size_t *v)
+static bool predictor(File *f, Obj params, Buffer *out)
 {
-    Obj a = get(f, dict, key);
-    if (a.kind == END) {
-        *v = def;
-        return true;
-    }
-    return natural(a, max, v);
-}
-
-static bool predictor(File *f, Obj parms, Buffer *out)
-{
-    if (!parms.kind) return true;
-    size_t pred, colors, cols, bpc;
-    if (!param(f, parms, "Predictor", 1, 15, &pred)) return false;
-    if (pred == 1) return true;
-    if ((pred != 2 && pred < 10) || !param(f, parms, "Colors", 1, 32, &colors) || !colors ||
-        !param(f, parms, "Columns", 1, 1u << 28, &cols) || !cols || !param(f, parms, "BitsPerComponent", 8, 16, &bpc) ||
-        !bpc || (bpc & (bpc - 1)))
+    size_t kind, colors, columns, bits;
+    if (!get_natural(f, params, "Predictor", 1, 15, &kind)) return false;
+    if (kind == 1) return true;
+    if ((kind != 2 && kind < 10) || !get_natural(f, params, "Colors", 1, 32, &colors) || !colors ||
+        !get_natural(f, params, "Columns", 1, 1u << 28, &columns) || !columns ||
+        !get_natural(f, params, "BitsPerComponent", 8, 16, &bits) || !bits || (bits & (bits - 1)))
         return false;
-    size_t row = (colors * cols * bpc + 7) / 8, step = (colors * bpc + 7) / 8;
     // The last row can end early. What there is of it counts for all viewers.
-    if (pred == 2) {
-        if (bpc < 8) return false;
-        for (size_t i = 0; i < out->len; i += row) {
-            Byte *p = out->data + i;
-            size_t n = out->len - i < row ? out->len - i : row;
-            if (bpc == 8)
-                for (size_t j = step; j < n; ++j) p[j] += p[j - step];
-            else
-                for (size_t j = step; j + 1 < n; j += 2) {
-                    unsigned v = 256u * p[j] + p[j + 1] + 256u * p[j - step] + p[j - step + 1];
-                    p[j] = (Byte)(v >> 8);
-                    p[j + 1] = (Byte)v;
-                }
-        }
-        return true;
-    }
-    size_t dst = 0;
-    for (size_t i = 0; i < out->len; i += row + 1) {
-        int kind = out->data[i];
-        size_t n = out->len - i - 1 < row ? out->len - i - 1 : row;
-        if (n < step) break;
-        memmove(out->data + dst, out->data + i + 1, n);
-        if (!predict_row(out->data + dst, dst ? out->data + dst - row : NULL, n, (int)step, kind)) return false;
-        dst += n;
-    }
-    out->len = dst;
-    return true;
+    if (kind == 2) return tiff_rows(out, columns, colors, (unsigned)bits);
+    return predict_all(out, (colors * columns * bits + 7) / 8, (int)((colors * bits + 7) / 8));
 }
 
-// The result is that of flate_append(), which has several threads for large
-// streams.
-bool inflate_append(File *f, Bytes in, Buffer *out, size_t limit)
+static bool undo(File *f, const Wrap *w, Bytes raw, Buffer *out, size_t limit, size_t enough)
 {
-    if (in.len >= (512u << 10)) return flate_append(in, out, limit, file_pool(f));
-    Inflater z;
-    size_t start = out->len, room = 4 * in.len + SLACK;
-    if (out->cap > limit || !inflate_start(&z, in)) return false;
-    z.start = start;
-    while (z.phase != Z_DONE) {
-        if (room > limit - start) room = limit - start;
-        if (!reserve(out, start + room, limit) || !inflate_more(&z, out, SIZE_MAX)) break;
-        // Only the end of the last block needs no room.
-        if (z.phase != Z_DONE && out->cap >= limit) break;
-        room = 2 * (out->cap - start);
-    }
-    if (inflate_ended(&z, out)) return true;
-    // Bytes that fail here can have another proof. Leave those of a single
-    // stream to the caller, as flate() does.
-    if (start) out->len = start;
-    return false;
-}
-
-static bool undo(File *f, const Wrap *w, Bytes raw, Buffer *out, size_t limit)
-{
+    enum { STEP = 1 << 17 };  // more than the decoder makes at once
     static const Encoding other[] = {[BY_ASCII85] = A85_FILTER, [BY_HEX] = HEX_FILTER, [BY_RUNS] = RUN_FILTER};
     size_t early;
-    if (w->kind == BY_FLATE) return !out->len && inflate_append(f, raw, out, limit) && predictor(f, w->params, out);
+    if (w->kind == BY_FLATE) {
+        // In front of each row of a predictor is a byte that names it, and a row can have only one itself.
+        const size_t most = (w->params.kind ? 2 * enough : enough) + STEP;
+        if (enough && limit > most) limit = most;
+        // Not all was read if the limit has been reached.
+        return (flate(raw, out, limit, file_pool(f)) || (enough && out->len + STEP >= limit)) &&
+               predictor(f, w->params, out);
+    }
     if (w->kind == BY_LZW)
-        return param(f, w->params, "EarlyChange", 1, 1, &early) &&
-               filter_decode(LZW_FILTER, raw, out, limit, early, NULL) && predictor(f, w->params, out);
+        return get_natural(f, w->params, "EarlyChange", 1, 1, &early) &&
+               filter_decode(LZW_FILTER, raw, out, limit, early, file_pool(f)) && predictor(f, w->params, out);
     return w->kind <= BY_RUNS && filter_decode(other[w->kind], raw, out, limit, false, file_pool(f));
+}
+
+// Whether the end of a picture is among its data. JPEG and JPEG 2000 have the same marker there, which is not among
+// their codes. What stands before the codes of a JPEG can hold a small picture with an end of its own.
+static bool picture_ends(Packing codec, Bytes b)
+{
+    const Byte *p = b.data, *const end = p + b.len;
+    if (codec != BY_DCT && codec != BY_JPX) return true;  // the others fail when something is missing
+    while (end - p > 1 && (p = memchr(p, 255, (size_t)(end - p - 1)))) {
+        const int marker = p[1];
+        if (marker == 0xD9) return true;
+        p += marker == 255 ? 1 : 2;
+        if (codec == BY_JPX || marker < 2 || marker == 255 || (marker >= 0xD0 && marker <= 0xD8)) continue;
+        const int length = end - p > 1 ? p[0] << 8 | p[1] : 65535;
+        if (length > end - p) return false;
+        p += length;
+    }
+    return false;
+}
+
+// Takes the first filter off. In front of a picture codec the wanted part only does if the picture ends in it.
+static bool undo_front(File *f, const Payload *s, Buffer *out, size_t limit, size_t enough)
+{
+    const bool codec = s->count > 1;
+    // What the limit cuts, up to a step before it, is less than what is wanted.
+    if (limit < (codec ? enough + (1u << 20) : enough)) enough = 0;
+    if (!undo(f, s->filter, s->data, out, limit, enough)) return false;
+    if (!enough || out->len <= enough) return true;
+    out->len = enough;
+    if (!codec || picture_ends(s->filter[1].kind, bytes(out))) return true;
+    out->len = 0;
+    return undo(f, s->filter, s->data, out, limit, 0);
 }
 
 static int wrap_kind(Obj filter)
@@ -1680,39 +1772,45 @@ static int wrap_kind(Obj filter)
     return i;
 }
 
-bool apply_filter(File *f, Obj filter, Obj params, Bytes raw, Buffer *out, size_t limit)
+Packing picture_codec(File *f, Obj picture)
 {
-    if (word(params, "null")) params = (Obj){0};
-    const int kind = wrap_kind(filter);
-    return kind >= 0 && (!params.kind || params.kind == DICT) && undo(f, &(Wrap){kind, params}, raw, out, limit);
+    const Obj filter = get(f, picture, "Filter");
+    Lexer names = elements(filter);
+    Obj last = filter;
+    for (Obj v = filter; filter.kind == ARRAY && (v = object(&names)).kind;) last = v;
+    const int kind = wrap_kind(resolve(f, last));
+    return kind > BY_RUNS ? (Packing)kind : BY_RUNS;
+}
+
+// Whether a crypt filter leaves the data as they are, like all that have no method.
+static bool no_cipher(File *f, Obj which)
+{
+    if (!f || !which.kind || name(which, "Identity")) return true;
+    const Obj own = resolve(f, named_field(get(f, resolve(f, f->sealed), "CF"), which)), method = get(f, own, "CFM");
+    return (f->sealed.kind || !f->lock) && (!method.kind || name(method, "None"));
 }
 
 // One more filter around the data. The one named Crypt is nothing if it stands for no encryption.
 // In a protected file that has to be known before: lock_stream() looks for the name in the array.
 static bool wrap(File *f, Payload *s, Obj filter, Obj params)
 {
-    const bool here = filter.kind == NAME || !f->lock;
+    const bool here = filter.kind == NAME || !f || !f->lock;
     filter = resolve(f, filter);
     if (word(params, "null")) params = (Obj){0};
     if (params.kind && params.kind != DICT) return false;
     const int kind = wrap_kind(filter);
-    if (kind < 0) {
-        const Obj which = get(f, params, "Name");
-        return here && name(filter, "Crypt") && (!which.kind || name(which, "Identity"));
-    }
-    if (s->count == FILTERS) return false;
+    if (kind < 0) return here && name(filter, "Crypt") && no_cipher(f, get(f, params, "Name"));
+    // Nobody knows how many follow. What there is no room for has to come off before, if the data are here.
+    if (s->count == FILTERS && (!s->data.data || !stream_strip(f, s, 0, MAX_FRONT))) return false;
     s->filter[s->count++] = (Wrap){kind, params};
     return true;
 }
 
 // Parameters belong to the filter in the same place of the array. One filter can have them
 // in an array of one, and one in an array can do without.
-static bool wraps(File *f, Obj v, Payload *s)
+static bool wraps(File *f, Obj filter, Obj params, Payload *s)
 {
-    const Obj filter = get(f, v, "Filter");
-    Obj params = get(f, v, "DecodeParms");
-    s->count = 0;
-    if (!filter.kind || word(filter, "null")) return true;
+    if (missing(filter)) return true;
     Lexer names = elements(filter), args = elements(params);
     if (filter.kind != ARRAY) {
         if (params.kind == ARRAY) {
@@ -1732,11 +1830,22 @@ static bool wraps(File *f, Obj v, Payload *s)
     return true;
 }
 
+bool payload_open(File *f, Bytes data, Obj filter, Obj params, Payload *s)
+{
+    *s = (Payload){.data = data};
+    if (wraps(f, filter, params, s)) return true;
+    stream_close(s);
+    return false;
+}
+
+static bool unwrapped(File *f, Obj dict, Bytes raw, Payload *s)
+{ return payload_open(f, raw, get(f, dict, "Filter"), get(f, dict, "DecodeParms"), s); }
+
 bool stream_open(File *f, Obj v, Payload *s)
 {
-    *s = (Payload){0};
+    Bytes raw;
     v = resolve(f, v);
-    return stream_payload(f, v, &s->data) && wraps(f, v, s);
+    return stream_payload(f, v, &raw) && unwrapped(f, v, raw, s);
 }
 
 void stream_close(Payload *s)
@@ -1749,7 +1858,7 @@ bool stream_strip(File *f, Payload *s, int left, size_t limit)
 {
     while (s->count > left) {
         Buffer next = {0};
-        const bool ok = undo(f, s->filter, s->data, &next, limit);
+        const bool ok = undo_front(f, s, &next, limit, s->count == left + 1 ? s->enough : 0);
         if (ok) mem_past(s->data.data, s->data.len);
         discard(&s->own);
         s->own = next;
@@ -1788,37 +1897,51 @@ size_t stream_peek(const Payload *s, Byte *text, size_t cap)
     return n;
 }
 
-static bool decode_payload(File *f, Obj v, Bytes raw, Buffer *out, size_t limit, size_t *left)
+// budget: what all streams together may still decode, or NULL.
+static bool take_all(File *f, Payload *s, int left, Buffer *out, size_t limit, size_t *budget)
 {
-    Payload s = {.data = raw};
-    bool ok = wraps(f, v, &s);
-    if (ok && !s.count) return append(out, raw.data, raw.len, limit);
+    const size_t enough = s->enough;
+    bool ok = true;
+    s->enough = 0;
     // Intermediate data can be larger than the final stream. Bound
     // it independently and keep at most two decoded stages alive.
-    while (ok && s.count > 1) {
-        size_t cap = limit < MAX_OBJECT ? MAX_OBJECT : limit;
-        if (left && cap > *left) cap = *left;
-        ok = stream_strip(f, &s, s.count - 1, cap);
-        if (!ok || !left) continue;
-        *left -= s.data.len;
-        if (limit > *left) limit = *left;
+    const size_t stage = budget ? MAX_STAGE : MAX_FRONT;
+    while (ok && s->count > left + 1) {
+        size_t cap = limit < stage ? stage : limit;
+        if (budget && cap > *budget) cap = *budget;
+        ok = stream_strip(f, s, s->count - 1, cap);
+        if (!ok || !budget) continue;
+        *budget -= s->data.len;
+        if (limit > *budget) limit = *budget;
     }
-    ok = ok && undo(f, s.filter, s.data, out, limit);
-    stream_close(&s);
+    if (enough && s->count == left && s->data.len > enough) s->data.len = enough;
+    ok = ok && (s->count > left ? undo_front(f, s, out, limit, enough)
+                                : append(out, s->data.data, s->data.len, limit));
+    stream_close(s);
     return ok;
 }
 
+bool stream_take(File *f, Payload *s, int left, Buffer *out, size_t limit)
+{ return take_all(f, s, left, out, limit, NULL); }
+
 bool decode_stream(File *f, Obj v, Buffer *out, size_t limit)
 {
-    Bytes raw;
-    v = resolve(f, v);
-    return !out->len && payload(f, v, &raw) && decode_payload(f, v, raw, out, limit, NULL);
+    Payload s;
+    return !out->len && stream_open(f, v, &s) && stream_take(f, &s, 0, out, limit);
+}
+
+bool decode_front(File *f, Obj v, Buffer *out, size_t enough)
+{
+    Payload s;
+    if (out->len || !stream_open(f, v, &s)) return false;
+    s.enough = enough;
+    return stream_take(f, &s, 0, out, enough < MAX_STAGE ? MAX_STAGE : enough);
 }
 
 static void *noted(File *f, Places *among, Obj v, void *note)
 {
     v = resolve(f, v);
-    if (v.kind != DICT || !v.raw.data) return NULL;
+    if ((v.kind != DICT && v.kind != ARRAY) || !v.raw.data) return NULL;
     const bool shared = gate_in(f);
     Place *p = place(among, (uintptr_t)v.raw.data, note);
     if (p && note) p->is.at = note;
@@ -1839,46 +1962,70 @@ enum { COMMON = 1 << 20 };  // unless it gets larger than this
 // What all streams together may hold: text that has been read, and room kept for
 // it, of which little is used where a page needs an object out of each of a thousand.
 enum { HELD_TEXT, HELD_ROOM };
-static const size_t held_most[] = {[HELD_TEXT] = 1u << 28, [HELD_ROOM] = 1u << 30};
+static const size_t held_most[] = {[HELD_TEXT] = 1u << 29, [HELD_ROOM] = 1u << 30};
 #define LAST UINT32_MAX  // the last object reaches to the end
 
-static bool blob_reach(Blob *b, size_t need)
+static size_t blob_begin(const Blob *b) { return b->parts ? b->begin[b->parts - 1] : 0; }
+
+// Reads up to the place need. If much is held already, what lies far before the object at
+// from is passed over, and only a window with the last bytes moves on.
+static bool blob_reach(Blob *b, size_t from, size_t need)
 {
-    while (b->text.len < need && b->z) {
+    enum { HISTORY = 32768, STEP = 32768 };
+    const size_t most_text = held_most[HELD_TEXT];
+    bool window = false;
+    size_t end;
+    while ((end = blob_begin(b) + b->text.len) < need && b->z) {
         Buffer *p = b->part + b->parts - 1;
-        if (p->cap - p->len <= SLACK) {
+        const bool pass = from > end + STEP && (window || b->held[HELD_TEXT] + from - end > most_text / 4 * 3);
+        if (pass && window) {
+            const size_t gone = p->len - HISTORY;
+            memmove(p->data, p->data + gone, p->len = HISTORY);
+            b->begin[b->parts - 1] += gone;
+            b->held[HELD_TEXT] -= gone;
+        } else if (pass || p->cap - p->len <= SLACK) {
             Buffer q = {0};
-            if (b->parts == PARTS || p->cap >= MAX_OBJECT || b->held[HELD_ROOM] > held_most[HELD_ROOM] ||
-                !reserve(&q, 2 * p->cap, 2 * (size_t)MAX_OBJECT))
+            const size_t keep = pass && p->len > HISTORY ? HISTORY : p->len;
+            // No byte of the input can become more than that.
+            const size_t most = end + 1032 * (size_t)(b->z->end - b->z->in);
+            const size_t aim = (need < most ? need : most) - blob_begin(b);
+            const size_t room = pass ? HISTORY + STEP + 2 * SLACK : 2 * p->cap > aim ? 2 * p->cap : aim;
+            if (b->parts == PARTS || (!pass && p->cap >= MAX_PACKED) || b->held[HELD_ROOM] > held_most[HELD_ROOM] ||
+                !reserve(&q, room, 2 * (size_t)MAX_PACKED))
                 return false;
             b->held[HELD_ROOM] += q.cap;
-            memcpy(q.data, p->data, p->len);
-            b->held[HELD_TEXT] += q.len = p->len;
+            memcpy(q.data, p->data + p->len - keep, keep);
+            b->held[HELD_TEXT] += q.len = keep;
             *++p = q;
-            ++b->parts;
+            b->begin[b->parts++] = end - keep;
+            window = pass;
         }
-        if (b->held[HELD_TEXT] > held_most[HELD_TEXT]) return false;
+        if (b->held[HELD_TEXT] > most_text) return false;
         // Objects are small and come in groups.
-        size_t before = p->len;
-        bool ok = unfold(&b->z) && inflate_more(b->z, p, need < MAX_OBJECT ? need + 16384 : need);
+        const size_t before = p->len, want = need - blob_begin(b);
+        bool ok = unfold(&b->z) &&
+                  inflate_more(b->z, p, pass ? before + STEP : want < MAX_PACKED ? want + 16384 : want);
         b->held[HELD_TEXT] += p->len - before;
         b->text = bytes(p);
         if (!ok || b->z->phase == Z_DONE) {
             mem_free(b->z);
             b->z = NULL;
-        } else fold(&b->z);
+        }
     }
-    return need <= b->text.len;
+    if (b->z) fold(&b->z);
+    return need <= end;
 }
 
-// The numbers and places of n objects at the front of an object stream.
+// The numbers and places of up to n objects at the front of an object stream. How many are
+// there, and does each lie behind the one before?
 // Eight bytes beyond the text can be read. Plain spelling has a quick way.
-static bool blob_index(Bytes text, size_t first, size_t n, size_t size, uint32_t *id, uint32_t *at)
+static size_t blob_index(Bytes text, size_t first, size_t n, size_t size, uint32_t *id, uint32_t *at, bool *ordered)
 {
-    if (first > text.len) return false;
     const Byte *p = text.data, *end = p + first;
-    size_t last = 0;
-    for (size_t i = 0; i < n; ++i) {
+    size_t last = 0, i = 0;
+    *ordered = true;
+    if (first > text.len) return 0;
+    for (; i < n; ++i) {
         size_t v[2];
         for (int j = 0; j < 2; ++j) {
             while (p < end && (*p == ' ' || *p == '\n')) ++p;
@@ -1891,22 +2038,17 @@ static bool blob_index(Bytes text, size_t first, size_t n, size_t size, uint32_t
                 p -= k;
             }
             Lexer s = {p, end};
-            if (!natural(token(&s), MAX_OBJECT, v + j)) return false;
+            if (!natural(token(&s), MAX_PACKED, v + j)) goto done;
             p = s.p;
         }
-        if (!v[0] || v[0] >= size || (i && v[1] <= last)) return false;
-        id[i] = (uint32_t)v[0];
+        *ordered &= !i || v[1] > last;
+        id[i] = v[0] < size ? (uint32_t)v[0] : 0;
         at[i] = (uint32_t)(first + v[1]);
         last = v[1];
     }
-    at[n] = LAST;
-    return true;
-}
-
-static bool payload_flate(File *f, Obj dict)
-{
-    Payload s;
-    return wraps(f, dict, &s) && stream_flate(&s);
+done:
+    at[i] = LAST;
+    return i;
 }
 
 static bool blob_open(File *f, Blob *b)
@@ -1916,35 +2058,48 @@ static bool blob_open(File *f, Blob *b)
     Obj dict = resolve(f, (Obj){.kind = REF, .id = b->number, .generation = e.gen});
     // Extends groups streams into a collection. The cross-reference
     // entry still selects a single container and a local object index.
-    size_t n, first;
+    // It says that this is an object stream, and its front how many are in it.
+    size_t first;
     Bytes raw;
-    if (dict.kind != DICT || !name(field(dict, "Type"), "ObjStm") || !natural(field(dict, "N"), 1000000, &n) || !n ||
-        !natural(field(dict, "First"), MAX_OBJECT, &first))
-        return false;
+    Payload s;
+    if (dict.kind != DICT || !natural(get(f, dict, "First"), MAX_PACKED, &first) || !first) return false;
     // Resolving /Length may load another, independent object stream.
-    if (!payload(f, dict, &raw)) return false;
-    bool flate = payload_flate(f, dict);
-    if (!get(f, dict, "Filter").kind && !get(f, dict, "DecodeParms").kind) b->text = raw;
-    else if ((!flate || raw.len <= WHOLE) && decode_payload(f, dict, raw, b->part, flate ? COMMON : MAX_OBJECT, NULL)) {
+    if (!payload(f, dict, &raw) || !unwrapped(f, dict, raw, &s)) return false;
+    const bool flate = stream_flate(&s) && !s.own.data;
+    if (!flate) s.enough = MAX_PACKED;
+    if (stream_plain(&s)) b->text = raw;
+    else if ((!flate || raw.len <= WHOLE) && stream_take(f, &s, 0, b->part, flate ? COMMON : MAX_PACKED)) {
         b->parts = 1;
         b->text = bytes(b->part);
         b->held[HELD_TEXT] += b->part->len;
-    } else if (!flate || (raw.len <= WHOLE && b->part->cap < COMMON)) return false;
+    } else if (!flate) return false;
     else {
+        // It is large, or damaged somewhere. What comes before counts.
         size_t room = 4 * raw.len + first + SLACK;
         discard(b->part);
         *b->part = (Buffer){0};
         b->z = mem_new(1, sizeof *b->z);
-        if (!b->z || !inflate_start(b->z, raw) || !reserve(b->part, room < MAX_OBJECT ? room : MAX_OBJECT, MAX_OBJECT))
+        // The checksum can be missing. Nobody asks for it here, and there is more behind the data.
+        raw.len += 4;
+        if (!b->z || !inflate_start(b->z, raw) || !reserve(b->part, room < MAX_PACKED ? room : MAX_PACKED, MAX_PACKED))
             return false;
         b->parts = 1;
     }
     // Two digits and two separators are the least for an object.
-    if (n > first / 4 + 1 || !blob_reach(b, first + 1)) return false;
-    b->id = mem_new(n, sizeof *b->id);
-    b->at = mem_new(n + 1, sizeof *b->at);
-    b->count = n;
-    return b->id && b->at && blob_index(b->text, first, n, f->size, b->id, b->at);
+    const size_t most = first / 4 + 1 < MAX_MEMBERS ? first / 4 + 1 : MAX_MEMBERS;
+    if (!blob_reach(b, 0, first + 1)) return false;
+    b->id = mem_new(most, sizeof *b->id);
+    b->at = mem_new(most + 1, sizeof *b->at);
+    if (!b->id || !b->at) return false;
+    b->count = blob_index(b->text, first, most, f->size, b->id, b->at, &b->ordered);
+    return b->count;
+}
+
+static Blob **blob_slot(const File *f, int number)
+{
+    size_t k = (unsigned)number * 2654435761u & f->blob_mask;
+    while (f->blobs[k] && f->blobs[k]->number != number) k = (k + 1) & f->blob_mask;
+    return f->blobs + k;
 }
 
 static Blob *blob_find(File *f, int number)
@@ -1963,15 +2118,14 @@ static Blob *blob_find(File *f, int number)
         f->blobs = t;
         f->blob_mask = mask;
     }
-    size_t k = (unsigned)number * 2654435761u & f->blob_mask;
-    while (f->blobs[k] && f->blobs[k]->number != number) k = (k + 1) & f->blob_mask;
-    if (f->blobs[k]) return f->blobs[k];
+    Blob **slot = blob_slot(f, number);
+    if (*slot) return *slot;
     // It is entered before it is read, and not ready until then. So one
     // that needs itself, or cannot be read, fails now and later.
     Blob *b = mem_zero(1, sizeof *b);
     if (!b) return NULL;
     b->number = number;
-    f->blobs[k] = b;
+    *slot = b;
     ++f->blob_count;
     b->held = f->blob_held;
     b->ready = b->held[HELD_TEXT] <= held_most[HELD_TEXT] && b->held[HELD_ROOM] <= held_most[HELD_ROOM] &&
@@ -1984,25 +2138,28 @@ static bool packed(File *f, Entry e, int id, Bytes *text)
 {
     Blob *b = blob_find(f, (int)e.off);
     if (!b || !b->ready || e.index >= b->count || b->id[e.index] != (uint32_t)id) return false;
-    size_t from = b->at[e.index], to = b->at[e.index + 1];
+    size_t from = b->at[e.index], to = b->ordered ? b->at[e.index + 1] : LAST;
     // The last object needs no more than its closing bracket. There can be
     // megabytes of nothing behind it, in each of a hundred streams.
     for (size_t room = 4096; to == LAST; room *= 4) {
-        if (!blob_reach(b, from + room) || !b->z) {
-            if (b->z) return false;
-            to = b->text.len;
-        } else {
-            Lexer s = {b->text.data + from, b->text.data + from + room};
-            Obj v = object(&s);
-            if (v.kind == DICT || v.kind == ARRAY) to = (size_t)(s.p - b->text.data);
+        const bool more = blob_reach(b, from, from + room) && b->z;
+        const size_t begin = blob_begin(b);
+        if (from < begin || (!more && b->z)) return false;
+        if (!more) {
+            to = begin + b->text.len;
+            break;
         }
+        const Byte *p = b->text.data + (from - begin);
+        Lexer s = {p, p + room};
+        Obj v = object(&s);
+        if (v.kind == DICT || v.kind == ARRAY) to = from + (size_t)(s.p - p);
     }
-    if (from >= to || !blob_reach(b, to)) return false;
-    const Byte *base = b->text.data;
+    if (from >= to || !blob_reach(b, from, to)) return false;
+    const Byte *p = b->parts ? NULL : b->text.data + from;
     for (int i = b->parts; i-- > 0;)
-        if (to <= b->part[i].len) base = b->part[i].data;
-    *text = (Bytes){base + from, to - from};
-    return true;
+        if (b->begin[i] <= from && to <= b->begin[i] + b->part[i].len) p = b->part[i].data + (from - b->begin[i]);
+    *text = (Bytes){p, to - from};
+    return p;
 }
 
 static void blob_drop(Blob *b)
@@ -2017,15 +2174,14 @@ static void blob_drop(Blob *b)
 
 // --------------------------------------------------- cross-reference tables
 typedef struct {
-    size_t input, rows, decoded;
-    size_t offsets[MAX_SECTIONS];
-    int count;
+    size_t input, rows, decoded, last;
+    Places seen;  // the sections by their offset
     bool dense;
 } XRefs;
 
 static bool grow_table(File *f, size_t size, bool complete)
 {
-    if (!size || size > MAX_XREF || size > f->data.len) return false;
+    if (!size || size > MAX_XREF || (size > f->data.len && size > MAX_SPARSE)) return false;
     if (size <= f->size) return true;
     Entry *e = mem_resize(f->xref, size, sizeof *e);
     if (!e) return false;
@@ -2041,26 +2197,41 @@ static bool grow_table(File *f, size_t size, bool complete)
 static bool add_span(File *f, Span s)
 {
     enum { MANY = 64 };
-    if (s.first > MAX_XREF - s.count || s.first + s.count > f->data.len || f->span_count == MANY) return false;
+    if (s.first > MAX_XREF - s.count || f->span_count == MANY) return false;
     if (!f->spans && !(f->spans = mem_new(MANY, sizeof *f->spans))) return false;
     f->spans[f->span_count++] = s;
     if (f->size < s.first + s.count) f->size = s.first + s.count;
     return true;
 }
 
-// Pass over a subsection with regular rows. Both ends are looked at now,
-// the others when they are used.
+// Is there an object of this number, whether it can be one or not?
+static bool numbered(const File *f, size_t off, size_t number)
+{
+    if (off >= f->data.len) return false;
+    size_t left = f->data.len - off, n;
+    Lexer s = {f->data.data + off, f->data.data + off + (left < 128 ? left : 128)};
+    return natural(token(&s), SIZE_MAX, &n) && n == number;
+}
+
+// Pass over a subsection with regular rows. They have 20 bytes, or as many as the first one in a
+// file that somebody has changed the line ends of. Both ends are looked at now, the others when
+// they are used. Nobody can ask for objects beyond our numbers, but these can be a slip.
 static bool regular_rows(File *f, Lexer *s, size_t start, size_t count)
 {
+    enum { ROW = 18, USUAL = 20, MOST = 24 };
     while (s->p < s->end && white(*s->p)) ++s->p;
     size_t off, gen;
     const Byte *text = s->p;
-    if ((size_t)(s->end - text) / 20 < count || !text_row(text, &off, &gen) ||
-        !text_row(text + 20 * (count - 1), &off, &gen) ||
-        !add_span(f, (Span){.first = start, .count = count, .text = text}))
+    if (s->end - text < 2 * MOST || !text_row(text, &off, &gen)) return false;
+    unsigned stride = ROW;
+    while (stride < MOST && white(text[stride])) ++stride;
+    if (count == 1 || !digit(text[stride])) stride = USUAL;
+    if ((size_t)(s->end - text) / stride < count) return false;
+    const bool high = start > MAX_XREF - count;
+    if (high ? !numbered(f, off, start) : !add_span(f, (Span){start, count, .text = text, .stride = stride}))
         return false;
-    s->p = text + 20 * count - 1;
-    return true;
+    s->p = text + stride * count - 1;
+    return text_row(text + stride * (count - 1), &off, &gen);
 }
 
 static Obj classic(File *f, Lexer s, XRefs *walk)
@@ -2112,7 +2283,7 @@ static Obj classic(File *f, Lexer s, XRefs *walk)
     size_t size;
     // Some writers emit the number of objects for /Size in sparse
     // tables. The entries actually read bound every subsequent lookup.
-    if (t.kind != DICT || !natural(field(t, "Size"), MAX_XREF, &size) || !size || !f->size) return bad;
+    if (t.kind != DICT || !natural(field(t, "Size"), SIZE_MAX, &size) || !size || !f->size) return bad;
     return t;
 }
 
@@ -2151,9 +2322,11 @@ static bool spread_rows(File *f, File *input, Obj dict, Bytes raw, const size_t 
         spaces(&ranges);
     } while (ranges.p != ranges.end);
     if (f->size < size) f->size = size;
-    if (raw.len > WHOLE && payload_flate(input, dict)) {
+    Payload s;
+    if (!unwrapped(input, dict, raw, &s)) return false;
+    if (raw.len > WHOLE && stream_flate(&s) && !s.own.data) {
         if (r->need > limit || !reserve(&r->own, r->need + SLACK, SIZE_MAX)) return false;
-        if (!f->table) f->table = walk->offsets[walk->count - 1];
+        if (!f->table) f->table = walk->last;
         if (!marks_find(&r->marks, raw, r->own.data, r->need, f->pool)) {
             if (!(r->z = mem_new(1, sizeof *r->z)) || !inflate_start(r->z, raw)) return false;
             mem_dense(r->own.data);
@@ -2163,12 +2336,12 @@ static bool spread_rows(File *f, File *input, Obj dict, Bytes raw, const size_t 
         walk->decoded -= r->need;
         return true;
     }
-    if (!get(input, dict, "Filter").kind && !get(input, dict, "DecodeParms").kind) {
+    if (stream_plain(&s)) {
         r->data = raw.data;
         r->len = raw.len;
         return r->len == r->need;
     }
-    if (!decode_payload(input, dict, raw, &r->own, limit, &walk->decoded) || r->own.len > walk->decoded ||
+    if (!take_all(input, &s, 0, &r->own, limit, &walk->decoded) || r->own.len > walk->decoded ||
         r->own.len != r->need || !reserve(&r->own, r->own.len + 8, SIZE_MAX))
         return false;
     walk->decoded -= r->own.len;
@@ -2180,8 +2353,7 @@ static bool spread_rows(File *f, File *input, Obj dict, Bytes raw, const size_t 
 static bool index_table(File *f, Lexer *s, Obj dict, XRefs *walk)
 {
     size_t size;
-    if (!name(field(dict, "Type"), "XRef") || !natural(field(dict, "Size"), MAX_XREF, &size) || size > f->data.len ||
-        (size_t)dict.id >= size)
+    if (!name(field(dict, "Type"), "XRef") || !natural(field(dict, "Size"), MAX_XREF, &size) || (size_t)dict.id >= size)
         return false;
     Lexer widths = elements(field(dict, "W"));
     size_t w[3];
@@ -2200,7 +2372,9 @@ static bool index_table(File *f, Lexer *s, Obj dict, XRefs *walk)
     s->p = end;
     if (!walk->dense) return spread_rows(f, &input, dict, raw, w, size, limit, walk);
     Buffer data = {0};
-    bool ok = decode_payload(&input, dict, raw, &data, limit, &walk->decoded) && data.len <= walk->decoded;
+    Payload packed;
+    bool ok = unwrapped(&input, dict, raw, &packed) &&
+              take_all(&input, &packed, 0, &data, limit, &walk->decoded) && data.len <= walk->decoded;
     if (ok) walk->decoded -= data.len;
     Obj index = field(dict, "Index");
     if (index.kind && index.kind != ARRAY) ok = false;
@@ -2239,13 +2413,18 @@ static bool index_table(File *f, Lexer *s, Obj dict, XRefs *walk)
 // the main section. Actual revisits, not offset order, detect cycles.
 static Obj section(File *f, size_t offset, XRefs *walk, bool supplement)
 {
-    if (!offset || offset >= f->data.len || walk->count == MAX_SECTIONS) return bad;
-    for (int i = 0; i < walk->count; ++i)
-        if (walk->offsets[i] == offset) return bad;
-    walk->offsets[walk->count++] = offset;
+    const size_t before = walk->seen.count;
+    if (!offset || offset >= f->data.len || before == MAX_SECTIONS || !place(&walk->seen, offset, true) ||
+        walk->seen.count == before)
+        return bad;
+    walk->last = offset;
     const Byte *start = f->data.data + offset;
     size_t len = f->data.len - offset;
     if (len > walk->input) len = walk->input;
+    // Where there are only blanks a part of the file is missing.
+    Lexer near = {start, start + (len < 1u << 16 ? len : 1u << 16)};
+    spaces(&near);
+    if (near.p == near.end) return bad;
     Lexer s = {start, start + len};
     Lexer head = s;
     Obj dict;
@@ -2271,15 +2450,16 @@ static Obj section(File *f, size_t offset, XRefs *walk, bool supplement)
     return dict;
 }
 
-static Obj catalog_ref(File *f, bool dense)
+static Obj follow_tables(File *f, XRefs *walk)
 {
     const Byte *p = f->data.data;
-    size_t n = f->data.len;
-    if (n < 20 || memcmp(p, "%PDF-", 5)) return bad;
+    size_t n = f->data.len, end = n;
     // One that is further from the end belongs to an older revision, and the
-    // file breaks off in the middle of a newer one.
-    size_t left = n > 1024 ? n - 1024 : 0;
-    size_t i = n - 9;
+    // file breaks off in the middle of a newer one. Padding does not count.
+    while (end && white(p[end - 1])) --end;
+    if (end < 20) return bad;
+    size_t left = end > 1024 ? end - 1024 : 0;
+    size_t i = end - 9;
     while (i > left && memcmp(p + i, "startxref", 9)) --i;
     if (i == left) return bad;
     Lexer s = {p + i + 9, p + n};
@@ -2287,17 +2467,16 @@ static Obj catalog_ref(File *f, bool dense)
     if (!natural(token(&s), n - 1, &offset)) return bad;
     // Newest first. In a hybrid revision consult the table, then its
     // companion stream, before following the table trailer's Prev.
-    XRefs walk = {.input = 1u << 30, .rows = 2 * MAX_XREF, .decoded = 512u << 20, .dense = dense};
     Obj root = {0};
     for (;;) {
-        Obj t = section(f, offset, &walk, false);
+        Obj t = section(f, offset, walk, false);
         if (t.kind != DICT) return bad;
         if (!root.kind) root = field(t, "Root");
         Obj extra = field(t, "XRefStm");
         if (extra.kind) {
             size_t companion;
             if (!natural(extra, n - 1, &companion)) return bad;
-            Obj stream = section(f, companion, &walk, true);
+            Obj stream = section(f, companion, walk, true);
             if (stream.kind != DICT) return bad;
             if (!root.kind) root = field(stream, "Root");
         }
@@ -2307,18 +2486,28 @@ static Obj catalog_ref(File *f, bool dense)
     }
 }
 
+static Obj catalog_ref(File *f, bool dense)
+{
+    XRefs walk = {.input = 1u << 30, .rows = 2 * MAX_XREF, .decoded = 512u << 20, .dense = dense};
+    const Obj root = follow_tables(f, &walk);
+    mem_free(walk.seen.place);
+    return root;
+}
+
 static Obj seen(void *file, Obj v) { return resolve(file, v); }
 
 // False if it takes a password to read this file.
 static bool open_file_lock(File *f)
 {
     if (!f->sealed.kind || word(f->sealed, "null")) return true;
+    if (f->sealed.kind == REF && absent(f, f->sealed.id)) return true;
     Lock lock = {0};
     if (!lock_open(&lock, f->sealed, f->trailer, seen, f) || !(f->lock = mem_new(1, sizeof lock))) return false;
     *f->lock = lock;
     return true;
 }
 
+static int count_tree(File *f);
 static File *open_tables(Bytes data, Pool *pool, bool dense, const Anew *anew, bool *hopeless)
 {
     File *f = mem_zero(1, sizeof *f);
@@ -2355,13 +2544,8 @@ static File *open_tables(Bytes data, Pool *pool, bool dense, const Anew *anew, b
     Obj root = catalog_ref(f, dense);
     *hopeless = root.kind > INVALID && !open_file_lock(f);
     if (!*hopeless) f->root = resolve(f, root);
-    size_t n;
-    if (name(field(f->root, "Type"), "Catalog")) {
-        f->pages = get(f, f->root, "Pages");
-        if (name(field(f->pages, "Type"), "Page")) f->count = 1;
-        else if (name(field(f->pages, "Type"), "Pages") && natural(get(f, f->pages, "Count"), MAX_XREF, &n))
-            f->count = (int)n;
-    }
+    f->pages = get(f, f->root, "Pages");
+    f->count = count_tree(f);
     if (f->count) return f;
     file_close(f);
     return NULL;
@@ -2421,6 +2605,7 @@ static bool inspect(Obj dict, Node *node)
         if (key.kind == END) return true;
         Obj v = object(&s);
         if (key.kind != NAME || v.kind <= INVALID) return false;
+        if (word(v, "null")) continue;
         if (name(key, "Type")) node->type = v;
         else if (name(key, "Count")) node->count = v;
         else if (name(key, "Kids")) node->kids = v;
@@ -2444,6 +2629,7 @@ enum { HAS_MEDIA = 1, HAS_CROP = 2, HAS_ROTATE = 4, HAS_RESOURCES = 8, KEYS = 4 
 typedef enum { OTHER, LEAF, FORK, UNSURE } Twig;
 typedef struct {
     uint32_t kid[2], count, keys, kids, kids_end, len;
+    bool strange;  // certainly neither a page nor a node, nor an object stream
 } Fork;
 #define TAG(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
 
@@ -2451,7 +2637,7 @@ static inline const Byte *plain_number(const Byte *p, uint32_t *v)
 {
     uint64_t w = load64(p);
     unsigned k = digits(&w);
-    if (!k || k == 8 || !delim(p[k])) return NULL;
+    if (!k || !delim(p[k])) return NULL;
     *v = decimal8(w, k);
     return p + k;
 }
@@ -2464,14 +2650,16 @@ static inline const Byte *plain_ref(const Byte *p, uint32_t *id)
 
 // Recognize a page, or a node with two children, in plain spelling. The
 // object ends before end, and sixteen more bytes must be readable. Any
-// other result only means that it needs the ordinary reader.
+// other result only means that it needs the ordinary reader. The count of
+// a node is zero if there is none, or an odd one.
 static Twig read_twig(const Byte *p, const Byte *end, Fork *t)
 {
     enum { TYPE = 1, COUNT = 2, KIDS = 4 };
     const Byte *text = p;
     unsigned seen = 0;
     Twig kind = OTHER;
-    t->keys = 0;
+    t->keys = t->count = 0;
+    t->strange = false;
     while (p < end && white(*p)) ++p;
     if (end - p < 4 || p[0] != '<' || p[1] != '<') return OTHER;
     p += 2;
@@ -2481,7 +2669,9 @@ static Twig read_twig(const Byte *p, const Byte *end, Fork *t)
         if (*p == '>') {
             if (p + 1 >= end || p[1] != '>') return OTHER;
             t->len = (uint32_t)(p + 2 - text);
-            return kind == FORK && (seen != (TYPE | COUNT | KIDS) || !t->count) ? OTHER : kind;
+            t->strange = !seen;
+            if (kind == LEAF) return seen & KIDS ? OTHER : LEAF;
+            return (seen | COUNT) != (TYPE | COUNT | KIDS) ? OTHER : kind;
         }
         if (*p++ != '/') return OTHER;
         unsigned key = 0, inherited = 0;
@@ -2519,16 +2709,26 @@ static Twig read_twig(const Byte *p, const Byte *end, Fork *t)
         for (; p < end && !delim(*p); ++p)
             if (*p == '#') return OTHER;
         while (p < end && white(*p)) ++p;
+        if (key == COUNT) {
+            const Byte *q = plain_number(p, &t->count);
+            while (q && q < end && white(*q)) ++q;
+            // Another number would make it a reference.
+            if (q && q < end && (*q == '/' || *q == '>') && t->count <= MAX_XREF) {
+                p = q;
+                continue;
+            }
+            t->count = 0;
+        }
         if (key == TYPE) {
-            if (memcmp(p, "/Page", 5)) return OTHER;
+            if (memcmp(p, "/Page", 5)) {
+                const Byte *q = p + 1;
+                while (q < end && !delim(*q) && *q != '#') ++q;
+                t->strange = *p == '/' && q < end && *q != '#' && memcmp(p, "/ObjStm", 7);
+                return OTHER;
+            }
             kind = p[5] == 's' ? FORK : LEAF;
             p += kind == FORK ? 6 : 5;
             if (!delim(*p)) return OTHER;
-        } else if (key == COUNT) {
-            if (!(p = plain_number(p, &t->count)) || t->count > MAX_XREF) return OTHER;
-            while (p < end && white(*p)) ++p;
-            // Another number would make it a reference.
-            if (p >= end || (*p != '/' && *p != '>')) return OTHER;
         } else if (key == KIDS) {
             t->kids = (uint32_t)(p - text);
             if (*p++ != '[') return OTHER;
@@ -2544,7 +2744,8 @@ static Twig read_twig(const Byte *p, const Byte *end, Fork *t)
             const Byte *q = plain_ref(p, &skip);
             if (!q) {
                 Lexer s = {p, end};
-                if (p >= end || object(&s).kind <= INVALID) return OTHER;
+                const Obj v = p < end ? object(&s) : bad;
+                if (v.kind <= INVALID || (inherited && word(v, "null"))) return OTHER;
                 q = s.p;
             }
             p = q;
@@ -2562,12 +2763,13 @@ static Twig glance(File *f, Obj ref, size_t *left, Obj *v, Node *node, Fork *t)
     Lexer s;
     const Byte *start = source(f, ref, &s);
     if (!start) return OTHER;
+    while (s.p < s.end && white(*s.p)) ++s.p;
     size_t n = s.end - s.p < SIZE ? (size_t)(s.end - s.p) : SIZE;
     memcpy(copy, s.p, n);
     memset(copy + n, 0, ROOM);
     Twig kind = read_twig(copy, copy + n, t);
     size_t used = (size_t)(s.p - start) + t->len;
-    if (kind == OTHER || used > *left) return OTHER;
+    if (kind == OTHER || (kind == FORK && t->count < 2) || used > *left) return OTHER;
     *left -= used;
     if (kind == FORK) {
         *v = (Obj){.kind = DICT, .id = ref.id, .generation = ref.generation, .raw = {s.p, t->len}};
@@ -2591,7 +2793,7 @@ static Twig glance(File *f, Obj ref, size_t *left, Obj *v, Node *node, Fork *t)
 // with the cross-reference entry of every node on it. The other child has
 // the one page that is left between two counts. Where a link is missing the
 // descent goes on one step at a time, as in any tree.
-#define ID_MASK UINT64_C(0xffffff)  // numbers of objects are below MAX_XREF
+#define ID_MASK UINT64_C(0xffffff)  // only used in files with fewer objects
 enum { FAR = 1024, STRETCH = 65536 };
 struct Spine {
     // Two words for each count: number and second kid, with the keys
@@ -2673,9 +2875,9 @@ static inline unsigned take_number(const Byte *p, unsigned at, uint32_t *v, unsi
     at += p[at] == ' ';
     uint64_t w = load64(p + at);
     unsigned k = digits(&w);
-    *wrong |= k - 1 > 6;
+    *wrong |= !k;
     *used += k;
-    *v = decimal8(w, k & 7);
+    *v = decimal8(w, k);
     return at + k;
 }
 
@@ -2693,7 +2895,7 @@ static inline unsigned pass_ref(const Byte *p, unsigned at, unsigned *used, bool
     at += p[at] == ' ';
     uint64_t w = load64(p + at);
     const unsigned k = digits(&w);
-    *wrong |= k - 1 > 6 || !((w & UINT64_C(0x0f0f0f0f0f0f0f0f)) << (32 - 4 * (k & 7)) << (32 - 4 * (k & 7)));
+    *wrong |= !((w & UINT64_C(0x0f0f0f0f0f0f0f0f)) << (32 - 4 * k) << (32 - 4 * k));
     at += k;
     *wrong |= memcmp(p + at, " 0 R", 4) != 0;
     *used += k + 2;
@@ -2735,7 +2937,8 @@ static inline Twig quick_twig(const Byte *p, size_t n, Fork *t)
     type += p[type] == ' ';
     if (!page) return OTHER;
     if (type != page - 5) return UNSURE;
-    if (p[page] != 's') return LEAF;  // nobody asks for more
+    t->kids = at[AT_KIDS] | wrong;
+    if (p[page] != 's') return LEAF;  // without kids, if that is zero
     if (wrong) return UNSURE;
     t->keys = 0;
     // Each name ends where its value begins, with a space or without.
@@ -2749,7 +2952,7 @@ static inline Twig quick_twig(const Byte *p, size_t n, Fork *t)
     wrong |= p[kids] != ' ';
     kids = take_ref(p, kids, t->kid + 1, &used, &wrong);
     kids += p[kids] == ' ';
-    wrong |= (p[kids] != ']') | !t->count;
+    wrong |= p[kids] != ']';
     return wrong || used + 3 != solid ? UNSURE : FORK;
 }
 
@@ -2787,8 +2990,11 @@ typedef struct {
     size_t size;         // numbers of objects are below that
     size_t goal[2];      // where a chain that goes on in the first or the second kid is left
     bool all;            // read every stream to its end
+    Census *census;      // and take down what all objects in it say
     atomic_size_t work;  // bytes left to read
 } Crop;
+static void note_members(const File *f, Census *c, size_t number, const Reaper *r, Bytes text, size_t from, size_t to,
+                         size_t count, Buffer *nodes);
 
 // Numbers without order, one for each x, so that a sum of them stands for a set.
 static inline uint64_t stir(uint64_t x)
@@ -2798,7 +3004,7 @@ static inline uint64_t stir(uint64_t x)
     return x ^ x >> 32;
 }
 static inline uint64_t node_sign(size_t count, uint32_t id) { return stir((uint64_t)count << 24 | id); }
-static inline uint64_t place_sign(uint64_t stream, uint64_t index) { return stir(stream << 20 | index); }
+static inline uint64_t place_sign(uint64_t stream, uint64_t index) { return stir(stream << 24 | index); }
 
 // A node adds itself, and takes away the one that has to follow.
 static inline void add_node(Tally *all, const Crop *crop, const Fork *t, uint32_t id)
@@ -2843,7 +3049,7 @@ static const Byte *plain_payload(Bytes data, Obj dict, Bytes *raw)
 {
     const Byte *end = data.data + data.len;
     size_t n;
-    if (dict.kind != DICT || field(dict, "F").kind) return NULL;
+    if (dict.kind != DICT || !missing(field(dict, "F"))) return NULL;
     Lexer s = glimpse(data, dict.raw.data + dict.raw.len, GLIMPSE);
     if (!word(token(&s), "stream") || end - s.p < 2) return NULL;
     s.p += *s.p == '\r';
@@ -2874,7 +3080,7 @@ static unsigned judge(const Crop *crop, Reaper *r, Bytes text, size_t from, size
         const Byte *p = text.data + r->at[i], *end = text.data + (i + 1 < count ? r->at[i + 1] : text.len);
         Twig kind = quick_twig(p, (size_t)(end - p), &t);
         if (kind == UNSURE) kind = read_twig(p, end, &t);
-        if (kind == OTHER || (kind == FORK && (t.count < crop->low || t.count > crop->top))) continue;
+        if (kind == OTHER || (kind == FORK && (!t.count || t.count < crop->low || t.count > crop->top))) continue;
         found |= kind;
         if (kind == LEAF) continue;
         if (crop->goal[0]) add_node(&r->tally, crop, &t, r->id[i]);
@@ -2896,15 +3102,16 @@ static void mow(File *f, size_t number, int gen, Obj dict, Bytes raw, Crop *crop
 {
     enum { STEP = 8192, ROOM = 160 };
     Obj filter = field(dict, "Filter");
+    if (filter.kind == ARRAY && !item(filter, 1).kind) filter = item(filter, 0);
     bool more = name(filter, "FlateDecode");
     size_t n, first;
-    if ((filter.kind && !more) || field(dict, "DecodeParms").kind || !natural(field(dict, "N"), 1000000, &n) || !n ||
-        !natural(field(dict, "First"), MAX_OBJECT, &first) || n > first / 4 + 1)
+    if ((filter.kind && !more) || field(dict, "DecodeParms").kind || !natural(field(dict, "N"), 1u << 20, &n) || !n ||
+        !natural(field(dict, "First"), MAX_SHARE, &first) || n > first / 4 + 1)
         return;
     if (f->lock && f->lock->streams != OPEN_DATA) {
         r->clear.len = 0;
         if (!more || !spend(crop, raw.len) ||
-            !lock_undo(f->lock, f->lock->streams, (int)number, gen, raw, &r->clear, MAX_OBJECT))
+            !lock_undo(f->lock, f->lock->streams, (int)number, gen, raw, &r->clear, MAX_SHARE))
             return;
         raw = bytes(&r->clear);
     }
@@ -2925,7 +3132,7 @@ static void mow(File *f, size_t number, int gen, Obj dict, Bytes raw, Crop *crop
     for (size_t want = first + STEP;; want += STEP) {
         if (more) {
             size_t before = r->text.len;
-            if (want > MAX_OBJECT || !reserve(&r->text, want + SLACK + ROOM, 2 * (size_t)MAX_OBJECT) ||
+            if (want > MAX_SHARE || !reserve(&r->text, want + SLACK + ROOM, 2 * (size_t)MAX_SHARE) ||
                 !inflate_more(&r->z, &r->text, want))
                 break;
             text = bytes(&r->text);
@@ -2933,7 +3140,9 @@ static void mow(File *f, size_t number, int gen, Obj dict, Bytes raw, Crop *crop
             if (!spend(crop, text.len - before)) break;
         }
         if (want == first + STEP) {
-            if (text.len <= first || !blob_index(text, first, n, crop->size, r->id, r->at)) break;
+            bool ordered;
+            if (text.len <= first || blob_index(text, first, n, crop->size, r->id, r->at, &ordered) != n || !ordered)
+                break;
             if (crop->goal[0]) {
                 r->tally.packed += n;
                 for (size_t i = 0; i < n; ++i) r->tally.places += r->id[i] * place_sign(number, i);
@@ -2941,7 +3150,9 @@ static void mow(File *f, size_t number, int gen, Obj dict, Bytes raw, Crop *crop
         }
         size_t to = seen;
         while (to < n && r->at[to] <= text.len && (to + 1 < n ? r->at[to + 1] <= text.len : !more)) ++to;
-        unsigned now = judge(crop, r, text, seen, to, n, words);
+        unsigned now = LEAF | FORK;
+        if (crop->census) note_members(f, crop->census, number, r, text, seen, to, n, words);
+        else now = judge(crop, r, text, seen, to, n, words);
         // Writers keep the objects in some order. When a stretch has no
         // more nodes, or no pages either, the rest waits until it is missed.
         bool dull = now < (found & FORK ? FORK : LEAF) && (to > seen || text.len > first + 16 * STEP);
@@ -2957,7 +3168,7 @@ static inline const Byte *entry_place(const File *f, size_t id)
     for (int i = 0; i < f->span_count; ++i) {
         const Span *s = f->spans + i;
         size_t k = id - s->first;
-        if (k < s->count) return s->rows ? s->rows->data + s->skip + k * s->rows->stride : s->text + 20 * k;
+        if (k < s->count) return s->rows ? s->rows->data + s->skip + k * s->rows->stride : s->text + s->stride * k;
     }
     return NULL;
 }
@@ -3204,7 +3415,8 @@ static bool scouts_send(File *f, size_t wanted)
     enum { ENOUGH = 100, DEEP = 4 * FAR };
     int slots = pool_threads(f->pool);
     size_t end = f->table;
-    if (wanted <= DEEP || f->scouts || f->spine || f->anew || slots < 2 || end < TRACT) return false;
+    if (wanted <= DEEP || f->scouts || f->spine || f->anew || slots < 2 || end < TRACT || f->size > ID_MASK)
+        return false;
     f->table = 0;
     int count = (int)(end / TRACT < 4096 ? end / TRACT : 4096);
     Scouts *all = mem_zero(1, sizeof *all + (size_t)count * sizeof *all->part);
@@ -3212,8 +3424,8 @@ static bool scouts_send(File *f, size_t wanted)
     all->file.data = f->data;
     all->file.lock = f->lock;
     all->end = end;
-    all->crop.top = SIZE_MAX;
-    all->crop.size = MAX_XREF;
+    all->crop.top = ID_MASK;
+    all->crop.size = f->size;
     atomic_init(&all->crop.work, (size_t)1 << 31);
     atomic_init(&all->room, (size_t)64 << 20);
     atomic_init(&all->last, -1);
@@ -3522,6 +3734,126 @@ static bool spine_skip(File *f, Obj *v, int *number, size_t *count, Node *found)
 }
 #endif
 
+// How many references an array has that holds nothing else, or SIZE_MAX.
+static size_t references(Bytes a)
+{
+    typedef Byte Row __attribute__((vector_size(32)));
+    size_t marks = 0, numbers = 0, i = 1;
+    bool odd = false;
+    while (a.len > i && a.len - i >= sizeof(Row)) {
+        // The bytes of a sum can hold 255 rows.
+        const size_t rows = (a.len - i) / sizeof(Row), stop = i + (rows < 255 ? rows : 255) * sizeof(Row);
+        Row r = {0}, n = {0}, other = {0};
+        for (; i < stop; i += sizeof(Row)) {
+            Row now, last;
+            memcpy(&now, a.data + i, sizeof now);
+            memcpy(&last, a.data + i - 1, sizeof last);
+            const Row figure = (Row)((Row)(now - '0') < 10);
+            r -= (Row)(now == 'R');
+            n -= figure & ~(Row)((Row)(last - '0') < 10);
+            other |= ~(figure | (Row)(now == 'R') | (Row)(now <= ' '));
+        }
+        for (size_t j = 0; j < sizeof(Row); ++j) {
+            marks += r[j];
+            numbers += n[j];
+            odd |= other[j] != 0;
+        }
+    }
+    for (; i < a.len; ++i) {
+        const Byte c = a.data[i];
+        marks += c == 'R';
+        numbers += digit(c) && !digit(a.data[i - 1]);
+        odd |= !digit(c) && c != 'R' && c > ' ';
+    }
+    if (!odd) return numbers == 2 * marks ? marks : SIZE_MAX;
+    // There can be remarks between them.
+    Lexer s = lexer((Bytes){a.data + 1, a.len - 1});
+    Obj v;
+    for (marks = 0; (v = object(&s)).kind == REF; ++marks) {}
+    return v.kind == END ? marks : SIZE_MAX;
+}
+
+// Without the brackets, but with the first one for references().
+static Bytes inner(Obj array) { return (Bytes){array.raw.data, array.raw.len - 1}; }
+
+// How many pages does a kid have? A node with more kids than pages is wrong, whatever else there is.
+// The dictionary and what matters in it are only read to the end if one of the next "wanted" pages is
+// there. False for everything out of the ordinary, which list_to() is for.
+static bool weigh(File *f, Obj ref, size_t wanted, size_t *left, Obj *v, Node *node, size_t *count)
+{
+    Fork fork;
+    if (ref.kind != REF) return false;
+    const Twig kind = glance(f, ref, left, v, node, &fork);
+    *count = kind == FORK ? fork.count : 1;
+    if (kind != OTHER && (wanted > *count || (kind == FORK && !fork.keys))) return true;
+    *v = lookup(f, ref, left);
+    if (!inspect(*v, node)) return false;
+    *count = 1;
+    if (!name(node->type, "Pages")) return name(node->type, "Page") && !node->kids.kind;
+    if (!natural(lookup(f, node->count, left), INT_MAX, count)) return false;
+    const Obj kids = lookup(f, node->kids, left);
+    return kids.kind == ARRAY && references(inner(kids)) <= *count;
+}
+
+// The pages of the kids that are left have to be those that are left of the node. Where there are as
+// many kids as pages they are pages, and a long list is believed.
+static bool adds_up(File *f, Lexer s, size_t pages, size_t *left)
+{
+    enum { FEW = 32 };
+    size_t kids = references((Bytes){s.p - 1, (size_t)(s.end - s.p) + 1});
+    if (kids >= pages || !kids) return kids == pages;
+    if (kids > FEW) return true;
+    while (kids--) {
+        Obj v;
+        Node node;
+        size_t count;
+        if (!weigh(f, object(&s), SIZE_MAX, left, &v, &node, &count) || count > pages) return false;
+        pages -= count;
+    }
+    return !pages;
+}
+
+// Every count has to be the sum of those one level below. For small trees all of them are looked at
+// before the first page is searched, in large ones only the upper levels, and an object stream
+// that nobody has opened yet costs as much as up to 32 nodes, by its length.
+static int audit(File *f, size_t *left)
+{
+    enum { MOST = 256, STREAM = 32, TEXT = 512 };
+    struct {
+        Obj kids;
+        size_t count;
+    } open[MOST + 1];
+    Node node;
+    if (!inspect(f->pages, &node)) return WRONG;
+    if (!node.kids.kind) return PROVEN;
+    open[0].kids = lookup(f, node.kids, left);
+    if (open[0].kids.kind != ARRAY || !natural(lookup(f, node.count, left), INT_MAX, &open[0].count)) return WRONG;
+    for (int n = 1, i = 0, work = 0; i < n; ++i) {
+        size_t sum = 0, own = references(inner(open[i].kids));
+        if (own == open[i].count) continue;
+        if (own > open[i].count) return WRONG;
+        Lexer s = elements(open[i].kids);
+        for (; own; --own) {
+            const Obj ref = object(&s);
+            const Entry e = ref.id > 0 && (size_t)ref.id < f->size ? entry(f, (size_t)ref.id) : (Entry){0};
+            const bool closed = e.kind == PACKED && (!f->blobs || !*blob_slot(f, (int)e.off));
+            if (++work > MOST) return LIKELY;
+            Obj v;
+            size_t count;
+            if (!weigh(f, ref, 0, left, &v, &node, &count)) return WRONG;
+            const Blob *now = closed && f->blobs ? *blob_slot(f, (int)e.off) : NULL;
+            const size_t cost = now ? (blob_begin(now) + now->text.len) / TEXT : 0;
+            work += cost < STREAM ? (int)cost : STREAM;
+            sum += count;
+            if (!node.kids.kind) continue;
+            open[n].kids = lookup(f, node.kids, left);
+            open[n++].count = count;
+        }
+        if (sum != open[i].count) return WRONG;
+    }
+    return PROVEN;
+}
+
 // The path from the root down, to notice when it comes back to a node.
 typedef struct {
     int near[32];
@@ -3569,27 +3901,28 @@ static bool passed_over(const File *f, const Trail *t, int id, size_t count)
 }
 #endif
 
-// Walk down to a page. found collects the keys that it inherits.
-static bool walk_down(File *f, int number, Trail *t, size_t *bytes_left, Obj *page, Node *found)
+// Walk down to a page, in so many steps at most. found collects the keys that it inherits.
+static bool walk_down(File *f, int number, Trail *t, size_t *steps, size_t *bytes_left, Obj *page, Node *found)
 {
     Obj v = f->pages;
     Node node;
     if (!inspect(v, &node)) return false;
-    size_t budget = MAX_NODES;
+    size_t pages = (size_t)f->count;
 #ifndef EMIPDF_NO_SPINE
-    size_t pages = (size_t)f->count, depth = 0;
+    size_t depth = 0;
     bool passed = false;  // a page, in the last step
 #endif
     for (;;) {
         if (!v.id || (size_t)v.id >= f->size || !first_visit(t, v.id, f->size)) return false;
         inherit(found, &node);
-        if (name(node.type, "Page")) break;
+        if (name(node.type, "Page") && !node.kids.kind) break;
         if (!name(node.type, "Pages")) return false;
 #ifndef EMIPDF_NO_SPINE
         if (passed_over(f, t, v.id, pages) || (t->bottom && pages >= t->bottom)) return false;
         // Every level had one page, and there are many more to go.
         size_t far = passed ? (size_t)number - 1 : pages - (size_t)number;
         if (depth >= 4 && far > FAR && depth + pages == (size_t)f->count && f->harvests < 2 && !f->anew &&
+            f->count <= (int)ID_MASK && f->size <= ID_MASK &&
             (!f->spine || pages <= f->spine->low || t->missed > FAR / 4) && entry(f, (size_t)v.id).kind == PACKED) {
             if (f->scouts && leap(f, &v, &number, &pages, found)) {
                 size_t held;
@@ -3617,45 +3950,544 @@ static bool walk_down(File *f, int number, Trail *t, size_t *bytes_left, Obj *pa
                 depth += top - pages;
             } else ++t->missed;
         }
-        passed = false;
+        far = passed ? (size_t)number - 1 : pages - (size_t)number;
+        if (depth >= 4 && far > *steps && depth + pages == (size_t)f->count) *steps = 0;
         ++depth;
+        passed = false;
 #endif
         Obj kids = lookup(f, node.kids, bytes_left);
         if (kids.kind != ARRAY) return false;
         Lexer s = elements(kids);
-        for (;;) {
-            if (!budget--) return false;
-            Obj ref = object(&s);
-            if (ref.kind != REF) return false;
-            Fork fork;
-            Twig kind = glance(f, ref, bytes_left, &v, &node, &fork);
-            size_t count = kind == FORK ? fork.count : 1;
-            // Keys to hand down need the ordinary reader, and so does a page
-            // that is wanted, not passed over.
-            if (kind == OTHER || ((size_t)number <= count && (kind == LEAF || fork.keys))) {
-                v = lookup(f, ref, bytes_left);
-                if (!inspect(v, &node)) return false;
-                if (!name(node.type, "Pages")) {
-                    if (!name(node.type, "Page")) return false;
-                    count = 1;
-                } else if (!natural(lookup(f, node.count, bytes_left), MAX_XREF, &count)) return false;
-                else if (!count) {
-                    // A branch without pages is passed over if it is empty indeed.
-                    Obj none = lookup(f, node.kids, bytes_left);
-                    Lexer first = elements(none);
-                    if (none.kind != ARRAY || token(&first).kind != END) return false;
-                }
+        // With as many kids as pages it is known how many steps there are.
+        if ((size_t)number > *steps && kids.raw.len > *steps && references(inner(kids)) == pages) *steps = 0;
+        int last = 0;
+        for (size_t count = 0;;) {
+            if (!*steps) return false;
+            --*steps;
+            const Obj ref = object(&s);
+            // The same page many times is read once.
+            if (ref.kind != REF || ref.id != last || (size_t)number <= count) {
+                if (!weigh(f, ref, (size_t)number, bytes_left, &v, &node, &count)) return false;
+                last = ref.id;
             }
-#ifndef EMIPDF_NO_SPINE
-            pages = count;
-            passed |= count && (size_t)number > count;
-#endif
-            if ((size_t)number <= count) break;
+            if (count > pages) return false;
+            if ((size_t)number <= count) {
+                if (f->counts != PROVEN && !adds_up(f, s, pages - count, bytes_left)) return false;
+                pages = count;
+                break;
+            }
+            pages -= count;
             number -= (int)count;
+#ifndef EMIPDF_NO_SPINE
+            passed |= count != 0;
+#endif
         }
     }
     *page = v;
     return number == 1;
+}
+
+// ---- All pages in the order of a walk through the tree, for one with wrong counts or anything else
+// out of the ordinary in it. What has /Kids is a node, whatever it says it is. Everything else
+// in a list of kids has the place of a page, also if there is nothing. The walk goes on when a later page is
+// wanted.
+enum { DIRECT = 1u << 31, OWN_NUMBER = MAX_XREF - 1, KEYS_AT = 27 };
+typedef struct {
+    uint32_t is;     // number of the object, zero for none, or DIRECT and a place among those without one;
+                     // with the keys that a node hands down
+    uint32_t above;  // the node that holds it, from one on
+} Branch;
+typedef struct {
+    Lexer kids;
+    uint32_t node;
+} Level;
+struct Listing {
+    Buffer page, node, level, direct;  // of Branch, Branch, Level, Obj
+    uint64_t *open;                    // by number, the nodes from the root to this place
+    size_t steps, left;
+};
+
+static void listing_drop(Listing *l)
+{
+    if (!l) return;
+    discard(&l->page);
+    discard(&l->node);
+    discard(&l->level);
+    discard(&l->direct);
+    mem_free(l->open);
+    mem_free(l);
+}
+
+static size_t branches(const Buffer *b) { return b->len / sizeof(Branch); }
+static Branch branch(const Buffer *b, size_t i) { return ((const Branch *)(const void *)b->data)[i]; }
+
+// Its dictionary.
+static Obj branch_value(File *f, Branch b)
+{
+    const uint32_t id = b.is & OWN_NUMBER;
+    if (b.is & DIRECT) return ((const Obj *)(const void *)f->listing->direct.data)[id];
+    return id ? resolve(f, (Obj){.kind = REF, .id = (int)id, .generation = entry(f, id).gen}) : (Obj){0};
+}
+
+static unsigned keys_of(const Node *n)
+{
+    return (n->media.kind ? HAS_MEDIA : 0) | (n->crop.kind ? HAS_CROP : 0) | (n->rotate.kind ? HAS_ROTATE : 0) |
+           (n->resources.kind ? HAS_RESOURCES : 0);
+}
+
+static bool list_kid(File *f, Listing *l, Obj v, uint32_t above)
+{
+    // An old generation is gone. One that never was is a slip.
+    if (v.kind == REF && (size_t)v.id < f->size && entry(f, (size_t)v.id).gen < v.generation)
+        v.generation = entry(f, (size_t)v.id).gen;
+    v = lookup(f, v, &l->left);
+    Node node = {0};
+    if (v.kind == DICT) (void)inspect(v, &node);
+    // An only kid can stand there without its brackets.
+    const Obj kids = lookup(f, node.kids, &l->left);
+    const bool fork = kids.kind == ARRAY || kids.kind == DICT;
+    Branch b = {v.kind == DICT ? (uint32_t)v.id : 0, above};
+    size_t count;
+    if (!fork && name(node.type, "Pages") && natural(lookup(f, node.count, &l->left), 0, &count)) return true;
+    if (v.kind == DICT && !v.id) {
+        b.is = DIRECT | (uint32_t)(l->direct.len / sizeof v);
+        if (l->direct.len / sizeof v > OWN_NUMBER || !append(&l->direct, &v, sizeof v, SIZE_MAX)) return false;
+    }
+    if (!fork) return append(&l->page, &b, sizeof b, SIZE_MAX);
+    if (v.id) {
+        const uint64_t bit = UINT64_C(1) << (v.id % 64);
+        if (l->open[v.id / 64] & bit) return true;  // inside of itself
+        l->open[v.id / 64] |= bit;
+    }
+    b.is |= keys_of(&node) << KEYS_AT;
+    const Level next = {kids.kind == ARRAY ? elements(kids) : lexer(node.kids.raw), (uint32_t)branches(&l->node) + 1};
+    return append(&l->node, &b, sizeof b, SIZE_MAX) && append(&l->level, &next, sizeof next, SIZE_MAX);
+}
+
+// Go on until there are n pages.
+static bool list_to(File *f, size_t n)
+{
+    Listing *l = f->listing;
+    if (!l) {
+        if (!(l = f->listing = mem_zero(1, sizeof *l))) return false;
+        // A kid is an object of its own or stands in the text of the file, unless nodes come again and again.
+        l->steps = 2 * f->size + f->data.len / 4 + 4096;
+        if (l->steps > MAX_NODES) l->steps = MAX_NODES;
+        l->left = MAX_TREE;
+        if (!(l->open = mem_zero(f->size / 64 + 1, sizeof *l->open)) || !list_kid(f, l, f->pages, 0)) return false;
+    }
+    while (branches(&l->page) < n && l->level.len) {
+        Level *top = (Level *)(void *)(l->level.data + l->level.len) - 1;
+        const uint32_t node = top->node;
+        const Obj kid = object(&top->kids);
+        if (kid.kind == END) {
+            const uint32_t id = branch(&l->node, node - 1).is;
+            if (!(id & DIRECT)) l->open[(id & OWN_NUMBER) / 64] &= ~(UINT64_C(1) << (id % 64));
+            l->level.len -= sizeof *top;
+        } else if (!l->steps-- || !l->left || (kid.kind > INVALID && !list_kid(f, l, kid, node))) {
+            l->level.len = 0;
+        }
+    }
+    return branches(&l->page) >= n;
+}
+
+// Null is the same as no value, also behind a reference.
+static bool nothing(File *f, Obj v)
+{
+    v = resolve(f, v);
+    return v.kind <= INVALID || word(v, "null");
+}
+
+static void take_key(File *f, Obj *to, Obj from)
+{
+    if (!to->kind && from.kind && !nothing(f, from)) *to = from;
+}
+
+// All that a node or page says and that is not known from below.
+static void take_keys(File *f, Node *found, Obj v)
+{
+    Node node;
+    (void)inspect(v, &node);
+    take_key(f, &found->media, node.media);
+    take_key(f, &found->crop, node.crop);
+    take_key(f, &found->rotate, node.rotate);
+    take_key(f, &found->resources, node.resources);
+}
+
+static bool listed_page(File *f, int number, Obj *page, Node *found)
+{
+    if (!list_to(f, (size_t)number)) return false;
+    const Listing *l = f->listing;
+    Branch b = branch(&l->page, (size_t)number - 1);
+    *found = (Node){0};
+    *page = branch_value(f, b);
+    if (page->kind != DICT) return false;
+    for (Obj v = *page;; v = branch_value(f, b)) {
+        take_keys(f, found, v);
+        do {
+            if (!b.above) return true;
+            b = branch(&l->node, b.above - 1);
+        } while (!(b.is >> KEYS_AT & ~keys_of(found) & 15));
+    }
+}
+
+#ifndef EMIPDF_NO_SPINE
+// ---- What all objects say about the tree
+// One step at a time takes long in a long list of kids, in a tree with many levels, or where the counts are wrong.
+// Then all threads read all objects once, in the order of the file, and this is kept of them, by number: that
+// it is a page, or where the list of its kids is. From that come the true counts. What the threads leave out,
+// because it is not plainly written or damaged, is looked up when its turn comes.
+enum { UNKNOWN, PAGE, KNOT };  // or, from there on, the place of a node
+enum { FLAT = 1 << KEYS, KIDS_AT = KEYS + 1 };
+typedef struct {
+    uint32_t id, kids;  // how many, above the keys that it hands down and FLAT, if all of them are pages
+    uint32_t pages, next;
+    uint32_t above, giver;  // the node that it is in, and the next one above that hands down a key
+} Knot;                     // followed by the numbers of the kids
+struct Census {
+    _Atomic uint32_t *is;
+    Buffer nodes;
+    uint32_t root;
+    size_t left;  // bytes to look up
+};
+
+static Knot *knot(const Census *c, uint32_t at)
+{ return (Knot *)(void *)(c->nodes.data + sizeof(uint32_t) * (size_t)(at - KNOT)); }
+static uint32_t *kids_of(Knot *k) { return (uint32_t *)(void *)(k + 1); }
+static size_t knot_size(const Knot *k) { return sizeof *k + sizeof(uint32_t) * (size_t)(k->kids >> KIDS_AT); }
+
+// Room for n kids, which the caller fills in.
+static uint32_t *new_knot(Buffer *nodes, uint32_t id, unsigned keys, size_t n)
+{
+    if (n >> (32 - KIDS_AT) || !reserve(nodes, nodes->len + sizeof(Knot) + n * sizeof(uint32_t), SIZE_MAX)) return NULL;
+    Knot *k = (Knot *)(void *)(nodes->data + nodes->len);
+    *k = (Knot){.id = id, .kids = (uint32_t)n << KIDS_AT | keys};
+    nodes->len += knot_size(k);
+    return kids_of(k);
+}
+
+// A node whose kids are references and nothing else.
+static bool list_kids(Buffer *nodes, uint32_t id, const Node *node)
+{
+    const size_t before = nodes->len, n = node->kids.kind ? references(inner(node->kids)) : 0;
+    uint32_t *kid = new_knot(nodes, id, keys_of(node), n);
+    Lexer s = elements(node->kids);
+    for (size_t i = 0; kid && i < n; ++i) {
+        while (s.p < s.end && white(*s.p)) ++s.p;
+        const Byte *after = s.end - s.p >= 32 ? plain_ref(s.p, kid + i) : NULL;
+        if (after) {
+            s.p = after;
+            continue;
+        }
+        const Obj v = object(&s);
+        kid[i] = (uint32_t)v.id;
+        if (v.kind != REF || v.generation) kid = NULL;
+    }
+    if (!kid) nodes->len = before;
+    return kid;
+}
+
+// Take down what a dictionary says: a page or a node in the plainest spelling, or any other with its keys.
+static void note(Census *c, Buffer *nodes, uint32_t id, Twig kind, const Fork *t, const Node *node)
+{
+    if (kind == FORK) {
+        uint32_t *kid = new_knot(nodes, id, t->keys, 2);
+        if (kid) memcpy(kid, t->kid, sizeof t->kid);
+    } else if (kind == LEAF || (!node->kids.kind && !name(node->type, "Pages")))
+        atomic_store_explicit(c->is + id, PAGE, memory_order_relaxed);
+    else if (node->kids.kind == ARRAY) (void)list_kids(nodes, id, node);
+}
+
+// Whether a page, a node or an object stream may be here. What is not, is only looked up if the tree names it.
+static bool has_twig(const Byte *p, const Byte *end)
+{
+    if (p < end && memchr(p, '#', (size_t)(end - p))) return true;  // The names can be written in another way.
+    for (; end - p > 7 && (p = memchr(p, '/', (size_t)(end - p) - 7)); ++p)
+        if (!memcmp(p, "/Kids", 5) || !memcmp(p, "/Page", 5) || !memcmp(p, "/ObjStm", 7)) return true;
+    return false;
+}
+
+// Objects from..to of a stream.
+static void note_members(const File *f, Census *c, size_t number, const Reaper *r, Bytes text, size_t from, size_t to,
+                         size_t count, Buffer *nodes)
+{
+    enum { AHEAD = 16 };
+    for (size_t i = from; i < to; ++i) {
+        if (i + AHEAD < count) {
+            __builtin_prefetch(entry_place(f, r->id[i + AHEAD]));
+            __builtin_prefetch((const void *)(c->is + r->id[i + AHEAD]), 1);
+        }
+        const Entry e = entry(f, r->id[i]);
+        if (e.kind != PACKED || e.off != number || e.index != i) continue;
+        const Byte *p = text.data + r->at[i], *end = text.data + (i + 1 < count ? r->at[i + 1] : text.len);
+        Fork t = {0};
+        Twig kind = quick_twig(p, (size_t)(end - p), &t);
+        if (kind == UNSURE || (kind == LEAF && t.kids)) kind = read_twig(p, end, &t);
+        Node node;
+        if (kind == OTHER) {
+            if (!has_twig(p, end)) continue;
+            while (end > p && white(end[-1])) --end;
+            while (p < end && white(*p)) ++p;
+            if (end - p < 4 || memcmp(p, "<<", 2) || memcmp(end - 2, ">>", 2) ||
+                !inspect((Obj){.kind = DICT, .raw = {p, (size_t)(end - p)}}, &node))
+                continue;
+        }
+        note(c, nodes, r->id[i], kind, &t, &node);
+    }
+}
+
+typedef struct {
+    File *f;
+    Census *c;
+    Crop crop;
+    Reaper *slots;
+    Buffer *nodes;  // of each thread
+    size_t *place;  // of these in the end
+} Round;
+enum { VISITS = 64 };
+static bool go_round(void *context, int task, int slot)
+{
+    Round *r = context;
+    File *f = r->f;
+    const Byte *end = f->data.data + f->data.len;
+    const size_t from = (size_t)task * VISITS, to = f->size - from < VISITS ? f->size : from + VISITS;
+    bool any = f->xref;
+    for (int i = 0; !any && i < f->span_count; ++i)
+        any = f->spans[i].first < to && f->spans[i].first + f->spans[i].count > from;
+    enum { LINE = 64 };
+    if (!any || atomic_load_explicit(&r->crop.work, memory_order_relaxed) < LINE) return true;
+    Entry all[VISITS];
+    size_t many = 0;
+    for (size_t id = from; id < to; ++id) {
+        const Entry e = all[id - from] = entry(f, id);
+        if (e.kind != OFFSET) continue;
+        __builtin_prefetch(f->data.data + e.off);
+        __builtin_prefetch(f->data.data + e.off + LINE);
+        ++many;
+    }
+    if (!many || !spend(&r->crop, many * LINE)) return true;
+    Worn worn = {0};
+    for (size_t id = from; id < to; ++id) {
+        const Entry e = all[id - from];
+        if (e.kind != OFFSET || e.gen) continue;
+        Lexer s = glimpse(f->data, f->data.data + e.off, GLIMPSE);
+        wear(&worn, s.p, 1);
+        int number, gen;
+        const Byte *after = s.end - s.p >= 16 ? plain_header(s.p, (uint32_t)id) : NULL;
+        if (after) s.p = after;
+        else if (!object_header(&s, &number, &gen) || (size_t)number != id || gen) continue;
+        while (s.p < s.end && white(*s.p)) ++s.p;
+        if (s.p == s.end || *s.p != '<') continue;
+        Fork t = {0};
+        const Twig kind = end - s.end > VISITS ? read_twig(s.p, s.end, &t) : OTHER;
+        if (t.strange || (kind == OTHER && !has_twig(s.p, s.end))) continue;
+        Node node;
+        if (kind == OTHER) {
+            const Lexer start = s;
+            Obj v = object(&s);
+            if (v.kind == INVALID) {  // A long list of kids goes on.
+                s = glimpse(f->data, start.p, MAX_OBJECT);
+                v = object(&s);
+                if (!spend(&r->crop, (size_t)(s.p - start.p))) continue;
+            }
+            if (!inspect(v, &node)) continue;
+            if (name(node.type, "ObjStm")) {
+                Bytes raw;
+                if (!plain_payload(f->data, v, &raw)) continue;
+                mow(f, id, 0, v, raw, &r->crop, r->slots + slot, r->nodes + slot);
+                wear(&worn, raw.data, raw.len);
+                continue;
+            }
+        }
+        note(r->c, r->nodes + slot, (uint32_t)id, kind, &t, &node);
+    }
+    give_back(&worn);
+    return true;
+}
+
+// Put the nodes that each thread has found one behind the other.
+static bool gather(void *context, int task, int slot)
+{
+    (void)slot;
+    const Round *r = context;
+    Buffer *own = r->nodes + task;
+    if (own->len) memcpy(r->c->nodes.data + r->place[task], own->data, own->len);
+    for (size_t at = 0; at < own->len;) {
+        const Knot *k = (const Knot *)(const void *)(own->data + at);
+        const uint32_t place = (uint32_t)((r->place[task] + at) / sizeof(uint32_t)) + KNOT;
+        atomic_store_explicit(r->c->is + k->id, place, memory_order_relaxed);
+        at += knot_size(k);
+    }
+    discard(own);
+    return true;
+}
+
+static uint32_t known(const File *f, const Census *c, uint32_t id)
+{ return id && id < f->size ? atomic_load_explicit(c->is + id, memory_order_relaxed) : PAGE; }
+
+// An object that the threads have left out. In a list of kids all that is no node has the place of a page.
+static bool ask(File *f, Census *c, uint32_t id)
+{
+    const Obj v = lookup(f, (Obj){.kind = REF, .id = (int)id}, &c->left);
+    Node node = {0};
+    if (v.kind == DICT) (void)inspect(v, &node);
+    node.kids = lookup(f, node.kids, &c->left);
+    size_t none;
+    const bool empty = name(node.type, "Pages") && natural(lookup(f, node.count, &c->left), 0, &none);
+    uint32_t is = PAGE;
+    if (node.kids.kind == DICT) return false;
+    if (node.kids.kind == ARRAY || empty) {
+        if (node.kids.kind != ARRAY) node.kids = (Obj){0};
+        is = (uint32_t)(c->nodes.len / sizeof is) + KNOT;
+        if (c->nodes.len / sizeof is > UINT32_MAX / 2 || !list_kids(&c->nodes, id, &node)) return false;
+    }
+    atomic_store_explicit(c->is + id, is, memory_order_relaxed);
+    return c->left;
+}
+
+// Go to all nodes from the root on, to each before its kids, and add up their pages on the way back. In a tree
+// nobody is in two places.
+static bool add_up(File *f, Census *c)
+{
+    const uint32_t root = (uint32_t)f->pages.id;
+    if (!root || (known(f, c, root) == UNKNOWN && !ask(f, c, root)) || known(f, c, root) < KNOT) return false;
+    c->root = known(f, c, root);
+    knot(c, c->root)->above = knot(c, c->root)->giver = PAGE;
+    uint32_t todo = c->root, done = 0;
+    while (todo) {
+        const uint32_t at = todo;
+        Knot *k = knot(c, at);
+        todo = k->next;
+        k->next = done;
+        done = at;
+        k->kids |= FLAT;
+        for (uint32_t i = 0; i < k->kids >> KIDS_AT; ++i) {
+            const uint32_t id = kids_of(k)[i];
+            if (known(f, c, id) == UNKNOWN) {
+                if (!ask(f, c, id)) return false;
+                k = knot(c, at);
+            }
+            const uint32_t is = known(f, c, id);
+            if (is == PAGE) {
+                ++k->pages;
+                continue;
+            }
+            Knot *kid = knot(c, is);
+            if (kid->above) return false;
+            kid->above = at;
+            kid->giver = k->kids & (FLAT - 1) ? at : k->giver;
+            kid->next = todo;
+            todo = is;
+            k->kids &= ~(uint32_t)FLAT;
+        }
+    }
+    for (; done != c->root; done = knot(c, done)->next) knot(c, knot(c, done)->above)->pages += knot(c, done)->pages;
+    return true;
+}
+
+static void census_drop(Census *c)
+{
+    if (!c) return;
+    mem_free((void *)c->is);
+    discard(&c->nodes);
+    mem_free(c);
+}
+
+static Census *take_census(File *f)
+{
+    if (f->taken) return f->census;
+    f->taken = true;
+    const int slots = pool_threads(f->pool);
+    Census *c = mem_zero(1, sizeof *c);
+    Round r = {.f = f, .c = c, .crop = {.size = f->size, .all = true, .census = c}};
+    // A small file can have a table with a hundred million rows, but not as many objects.
+    const size_t most = (size_t)1 << 32, work = ((size_t)64 << 20) + f->data.len * 256;
+    atomic_init(&r.crop.work, work < most ? work : most);
+    r.slots = mem_zero((size_t)slots, sizeof *r.slots);
+    r.nodes = mem_zero((size_t)slots, sizeof *r.nodes);
+    r.place = mem_new((size_t)slots, sizeof *r.place);
+    bool ok = c && r.slots && r.nodes && r.place && (c->is = mem_zero(f->size, sizeof *c->is));
+    for (Rows *row = f->rows; ok && row; row = row->next) ok = rows_complete(row, f->pool, false);
+    ok = ok && parallel(f->pool, (int)((f->size + VISITS - 1) / VISITS), go_round, &r);
+    if (ok) {
+        size_t all = 0;
+        for (int i = 0; i < slots; all += r.nodes[i++].len) r.place[i] = all;
+        c->left = MAX_TREE;
+        ok = all / sizeof(uint32_t) < UINT32_MAX / 2 && (c->nodes.data = mem_new(all + 1, 1));
+        if (ok) c->nodes.len = c->nodes.cap = all;
+        ok = ok && parallel(f->pool, slots, gather, &r) && add_up(f, c);
+    }
+    for (int i = 0; r.nodes && i < slots; ++i) discard(r.nodes + i);
+    reapers_drop(r.slots, slots);
+    mem_free(r.nodes);
+    mem_free(r.place);
+    if (ok) return f->census = c;
+    census_drop(c);
+    return NULL;
+}
+
+static bool counted_page(File *f, int number, Obj *page, Node *found)
+{
+    const Census *c = f->census;
+    uint32_t at = c->root, left = (uint32_t)number, id;
+    if (left > knot(c, at)->pages) return false;
+    for (;;) {
+        Knot *k = knot(c, at);
+        const uint32_t *kid = kids_of(k);
+        uint32_t is = PAGE;
+        if (k->kids & FLAT) kid += left - 1;
+        else
+            for (;; ++kid) {
+                is = known(f, c, *kid);
+                const uint32_t pages = is == PAGE ? 1 : knot(c, is)->pages;
+                if (left <= pages) break;
+                left -= pages;
+            }
+        id = *kid;
+        if (is == PAGE) break;
+        at = is;
+    }
+    *found = (Node){0};
+    *page = resolve(f, (Obj){.kind = REF, .id = (int)id});
+    if (page->kind != DICT) return false;
+    for (Obj v = *page;;) {
+        take_keys(f, found, v);
+        while (at != PAGE && !(knot(c, at)->kids & ~keys_of(found) & (FLAT - 1))) at = knot(c, at)->giver;
+        if (at == PAGE) return true;
+        v = resolve(f, (Obj){.kind = REF, .id = (int)knot(c, at)->id});
+        at = knot(c, at)->giver;
+    }
+}
+#endif
+
+// A file with so many objects is worth waking all threads for.
+enum { SMALL = 4096 };
+
+// The number of pages, counted one by one if nobody can say it. More than hardly any file has objects for
+// need a tree that comes back to its nodes, and have to be right.
+static int count_tree(File *f)
+{
+    enum { MANY_PAGES = 1 << 24 };
+    Node top = {0};
+    size_t n, left = MAX_TREE;
+    if (f->pages.kind != DICT) return 0;
+    (void)inspect(f->pages, &top);
+    if (!top.kids.kind) return !name(top.type, "Pages");
+    if (natural(resolve(f, top.count), INT_MAX, &n) && n) {
+        if (n > MANY_PAGES) f->counts = audit(f, &left);
+        if (f->counts != WRONG) return (int)n;
+    }
+    f->counts = WRONG;
+#ifndef EMIPDF_NO_SPINE
+    if (f->size > SMALL && take_census(f)) n = knot(f->census, f->census->root)->pages;
+    else
+#endif
+    {
+        (void)list_to(f, SIZE_MAX);
+        n = f->listing ? branches(&f->listing->page) : 0;
+    }
+    // Something may not be where the table says. Then the file is put together anew.
+    return f->damaged || f->broken || n > INT_MAX ? 0 : (int)n;
 }
 
 // The last page stays found. So a page can be looked for before it is drawn.
@@ -3665,21 +4497,45 @@ static bool find_page(File *f, int number)
     if (f->found.number == number) return true;
     f->found.number = 0;
     f->found.keys = (Node){0};
-    // A wide tree can revisit the same padded child or Count millions
-    // of times without exceeding the node limit. Allow a full 512 MiB
-    // of indirect reads, including large flat lists of distinct pages.
-    f->found.left = MAX_NODES * 128u;
-    Trail trail = {0};
+    f->found.left = MAX_TREE;
+    bool ok = false;
+    size_t steps = MAX_NODES;
 #ifndef EMIPDF_NO_SPINE
-    if (scouts_send(f, (size_t)number))
-        for (Rows *r = f->rows; r; r = r->next) (void)rows_complete(r, f->pool, true);
+    if (!f->taken) steps = SMALL + f->size / 64;
+    if (f->counts != WRONG && !f->census) {
+#else
+    if (f->counts != WRONG) {
 #endif
-    bool ok = walk_down(f, number, &trail, &f->found.left, &f->found.page, &f->found.keys);
+        Trail trail = {0};
 #ifndef EMIPDF_NO_SPINE
-    scouts_drop(f);
+        if (scouts_send(f, (size_t)number))
+            for (Rows *r = f->rows; r; r = r->next) (void)rows_complete(r, f->pool, true);
 #endif
-    mem_free(trail.seen);
-    mem_free(trail.passed);
+        if (f->counts == UNCHECKED) f->counts = audit(f, &f->found.left);
+        ok = f->counts != WRONG && walk_down(f, number, &trail, &steps, &f->found.left, &f->found.page, &f->found.keys);
+#ifndef EMIPDF_NO_SPINE
+        scouts_drop(f);
+#endif
+        mem_free(trail.seen);
+        mem_free(trail.passed);
+        const Obj keys[] = {f->found.keys.media, f->found.keys.crop, f->found.keys.rotate, f->found.keys.resources};
+        for (int i = 0; ok && i < KEYS; ++i) ok = !keys[i].kind || !nothing(f, keys[i]);
+    }
+    // What is damaged is put together anew first, see file_damaged().
+#ifndef EMIPDF_NO_SPINE
+    if (!ok && !f->damaged && !f->broken && (f->census || f->size > SMALL || !steps)) {
+        const bool first = !f->taken;
+        if (take_census(f)) ok = counted_page(f, number, &f->found.page, &f->found.keys);
+        else if (first && !steps) return find_page(f, number);
+    }
+    if (!ok && !f->damaged && !f->broken && !f->census) {
+#else
+    if (!ok && !f->damaged && !f->broken) {
+#endif
+        f->counts = WRONG;
+        f->found.left = MAX_TREE;
+        ok = listed_page(f, number, &f->found.page, &f->found.keys);
+    }
     if (ok) f->found.number = number;
     return ok;
 }
@@ -3689,6 +4545,7 @@ static bool find_page(File *f, int number)
 static File *open_either(Bytes data, const Anew *anew, Pool *pool, int *pages)
 {
     bool hopeless = false;
+    if (data.len < 5 || memcmp(data.data, "%PDF-", 5)) return NULL;
     File *f = NULL;
 #ifndef EMIPDF_NO_XREF_VIEW
     f = open_tables(data, pool, false, anew, &hopeless);
@@ -3699,7 +4556,14 @@ static File *open_either(Bytes data, const Anew *anew, Pool *pool, int *pages)
     return f;
 }
 
-File *file_open(Bytes data, Pool *pool, int *pages) { return open_either(data, NULL, pool, pages); }
+// Something else can stand in front of the file, a kilobyte of it at most. Places are counted from
+// the beginning of the file proper.
+File *file_open(Bytes data, Pool *pool, int *pages)
+{
+    size_t skip = 0;
+    while (skip < 1024 && data.len - skip > 5 && memcmp(data.data + skip, "%PDF-", 5)) ++skip;
+    return open_either((Bytes){data.data + skip, data.len - skip}, NULL, pool, pages);
+}
 File *file_open_anew(const Anew *copy, Pool *pool, int *pages)
 { return open_either(bytes(&copy->text), copy, pool, pages); }
 
@@ -3717,12 +4581,14 @@ void file_close(File *f)
     }
     mem_free(f->opened.place);
     mem_free(f->ends.place);
+    mem_free(f->changed.place);
     mem_free(f->lock);
     reset(&f->clear);
     discard(&f->scratch);
     mem_free(f->known.place);
     mem_free(f->names.place);
     mem_free(f->extents.place);
+    mem_free(f->spelled.place);
     mem_free(f->direct_fonts.place);
     mem_free(f->notes.place);
     mem_free(f->profiles.place);
@@ -3739,7 +4605,9 @@ void file_close(File *f)
 #ifndef EMIPDF_NO_SPINE
     scouts_drop(f);
     spine_drop(f->spine);
+    census_drop(f->census);
 #endif
+    listing_drop(f->listing);
     mem_free(f->blobs);
     mem_free(f->spans);
     mem_free(f->xref);
@@ -3753,8 +4621,6 @@ bool file_page(File *f, int number, int side, Page *page, Frame *im)
     Obj v = f->found.page;
     Node found = f->found.keys;
     size_t bytes_left = f->found.left;
-    Obj group = get(f, v, "Group");
-    if (group.kind && (!name(field(group, "S"), "Transparency") || word(get(f, group, "K"), "true"))) return false;
     // What is no box, no angle or no unit counts as missing, as in most viewers;
     // so does a CropBox beside the page. repair_frame() tells the library.
     Box box, clip;
@@ -3763,10 +4629,10 @@ bool file_page(File *f, int number, int side, Page *page, Frame *im)
     if (!media) box = (Box){0, 0, 612, 792};
     if (crop && nonempty(intersect(box, clip))) box = intersect(box, clip);
     Obj r = lookup(f, found.rotate, &bytes_left), u = lookup(f, field(v, "UserUnit"), &bytes_left);
-    if (r.kind == INVALID || u.kind == INVALID || u.num > 75000) return false;
-    double unit = u.kind == NUMBER && u.num > 0 ? u.num : 1;
-    bool turned = r.kind == NUMBER && fabs(r.num) <= 1e8 && !fmod(r.num, 90);
-    int angle = turned ? ((int)r.num % 360 + 360) % 360 : 0;
+    if (r.kind == INVALID || u.kind == INVALID) return false;
+    double unit = u.kind == NUMBER && u.num > 1e-9 && u.num < 1e9 ? u.num : 1;
+    bool turned = r.kind == NUMBER && fabs(r.num) <= 1e15 && !fmod(r.num, 90);
+    int angle = turned ? ((int)fmod(r.num, 360) + 360) % 360 : 0;
     double w = (box.x1 - box.x0) * unit, h = (box.y1 - box.y0) * unit;
     if (angle % 180) {
         double t = w;
@@ -3782,6 +4648,9 @@ bool file_page(File *f, int number, int side, Page *page, Frame *im)
     case 270: m = (Matrix){0, -y, -x, 0, x * box.y1, y * box.x1}; break;
     default: m = (Matrix){x, 0, 0, -y, -x * box.x0, y * box.y1}; break;
     }
+    // Transforms are compared bit by bit, and a zero with a sign does not last: what is in a form has another one.
+    m.e += 0;
+    m.f += 0;
     Obj contents = lookup(f, field(v, "Contents"), &bytes_left);
     f->found.ctm = m;
     f->found.box = box;

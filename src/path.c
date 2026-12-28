@@ -17,6 +17,7 @@ typedef struct {
     Point inside;
     int first;
     bool fill;
+    const Box *seen;  // where the path has to be exact, or NULL
 } Bend;
 
 static bool chord(Bend *z, Point a, Point b, Point c, Point d)
@@ -36,8 +37,16 @@ static bool chord(Bend *z, Point a, Point b, Point c, Point d)
     return vertex(z->out, LINE, d.x, d.y);
 }
 
+// A piece beside what is seen counts there only by the heights of its ends.
+static bool beside(const Box *s, Point a, Point b, Point c, Point d)
+{
+    return fmax(fmax(a.y, b.y), fmax(c.y, d.y)) <= s->y0 || fmin(fmin(a.y, b.y), fmin(c.y, d.y)) >= s->y1 ||
+           fmax(fmax(a.x, b.x), fmax(c.x, d.x)) <= s->x0 || fmin(fmin(a.x, b.x), fmin(c.x, d.x)) >= s->x1;
+}
+
 static bool curve(Bend *z, Point a, Point b, Point c, Point d, int level)
 {
+    if (z->seen && beside(z->seen, a, b, c, d)) return chord(z, a, a, d, d);
     // Bound the cubic's distance from the linear parameterization of its chord
     // using the two interior controls of their difference curve.
     double x = 3 * b.x - 2 * a.x - d.x, y = 3 * b.y - 2 * a.y - d.y;
@@ -132,7 +141,8 @@ static bool pen_curve(Pencil *s, const Point v[4], int level, int ends)
            pen_curve(s, (Point[]){j, i, g, v[3]}, level + 1, ends & (LAST | CORNER_LAST));
 }
 
-static bool convert(Builder *out, Path path, Matrix m, double tolerance, bool fill, double leg, bool round)
+static bool convert(Builder *out, Path path, Matrix m, double tolerance, bool fill, double leg, bool round,
+                    const Box *seen)
 {
     out->n = 0;
     for (int i = 0; i < path.n; ++i) {
@@ -145,7 +155,7 @@ static bool convert(Builder *out, Path path, Matrix m, double tolerance, bool fi
         if (!out->n || i + 2 >= path.n || v[1].verb != CONTROL || v[2].verb != CURVE) return false;
         Point c = map(m, v[1].p.x, v[1].p.y), d = map(m, v[2].p.x, v[2].p.y);
         Point a = out->v[out->n - 1].p;
-        Bend bend = {.out = out, .tol2 = 16 * tolerance * tolerance, .first = out->n, .fill = fill};
+        Bend bend = {.out = out, .tol2 = 16 * tolerance * tolerance, .first = out->n, .fill = fill, .seen = seen};
         if (leg > 0) {
             // Ends of a subpath count as smooth.
             int from = out->n, ends = FIRST | LAST, next = i + 3;
@@ -163,13 +173,16 @@ static bool convert(Builder *out, Path path, Matrix m, double tolerance, bool fi
 }
 
 bool flatten(Builder *out, Path path, Matrix m, double tolerance)
-{ return convert(out, path, m, tolerance, false, 0, false); }
+{ return convert(out, path, m, tolerance, false, 0, false, NULL); }
 
 bool flatten_pen(Builder *out, Path path, Matrix m, double tolerance, double leg, bool round, bool dashed)
-{ return convert(out, path, m, tolerance, !dashed, leg, round); }
+{ return convert(out, path, m, tolerance, !dashed, leg, round, NULL); }
 
 bool flatten_fill(Builder *out, Path path, Matrix m, double tolerance)
-{ return convert(out, path, m, tolerance, true, 0, false); }
+{ return convert(out, path, m, tolerance, true, 0, false, NULL); }
+
+bool flatten_seen(Builder *out, Path path, Matrix m, double tolerance, Box seen)
+{ return convert(out, path, m, tolerance, true, 0, false, &seen); }
 
 // ---- Long paths ----
 // A path of millions of vertices is read in pieces side by side. A piece
@@ -300,6 +313,28 @@ void path_read(Lexer *s, Builder *b, int most)
     }
 }
 
+Linework lines_ahead(Lexer s)
+{
+    enum { SOME = 4096 };
+    Builder b = {0};
+    Linework all = NO_LINES;
+    for (int kept = 0;;) {
+        path_read(&s, &b, SOME);
+        if (b.n == kept) break;
+        const int from = kept ? kept - 1 : 0;
+        all = joined(all, lines_of((Path){b.v + from, b.n - from}));
+        // Go on from the last point, and with the first one of its line for the end of that.
+        const Vertex first = b.v[b.first], last = b.v[b.n - 1];
+        kept = b.first < b.n - 1 ? 2 : 1;
+        b.v[0] = first;
+        b.v[kept - 1] = last;
+        b.n = kept;
+        b.first = 0;
+    }
+    clear_path(&b);
+    return all;
+}
+
 static bool read_piece(void *arg, int job, int slot)
 {
     (void)slot;
@@ -312,8 +347,8 @@ static bool read_piece(void *arg, int job, int slot)
         const Byte *start = s.p;
         double a[6];
         int n = 0, op = operation(&s, a, &n), before = b.n, first = b.first;
-        // A curve behind such an end would begin at a point unknown here.
-        bool lost = opens && !first && b.v[b.n - 1].verb == CLOSE && (op == 'c' || op == 'v' || op == 'y');
+        // What goes on behind such an end would begin at a point unknown here.
+        bool lost = opens && !first && b.v[b.n - 1].verb == CLOSE && (op == 'l' || op == 'c' || op == 'v' || op == 'y');
         if (lost || !construct(&b, op, a, n)) {
             b.n = before;
             b.first = first;

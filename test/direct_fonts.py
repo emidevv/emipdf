@@ -30,6 +30,10 @@ if __name__ == "__main__":
                 wanted = render(work, sys.argv[1], fixture(False, indexed, repeat), 192)
                 assert wanted
                 assert render(work, sys.argv[1], fixture(True, indexed, repeat), 192) == wanted
-        bad = document("BT /F 12 Tf (Hi) Tj ET", resources="/Font << /F << /Subtype /Bad >> >>")
-        assert render(work, sys.argv[1], bad, 96) is None
-        print("Four direct and indirect nested resources identical, invalid direct font declined")
+        pages = (
+            document("BT /F 12 Tf 8 30 Td (Hi) Tj ET", resources=f"/Font << {font} >>")
+            for font in ("/F << /Subtype /Bad >>", "/Other << /Subtype /Type1 /BaseFont /Courier >>")
+        )
+        bad, missing = (render(work, sys.argv[1], page, 96) for page in pages)
+        assert bad == missing is not None
+        print("Four direct and indirect nested resources identical, an invalid direct font like a missing one")

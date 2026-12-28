@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Parse PDF functions into immutable programs and evaluate batches of inputs.
 #include "func.h"
+#include "calculator.h"
 #include <string.h>
 #include <limits.h>
 #include <stdio.h>
@@ -87,8 +88,6 @@ typedef enum {
     TRUE_,
     FALSE_,
     BAD,
-    JFALSE,
-    JUMP,
     CVI,
     SCALED_MUL,
     UMUL_ADD,
@@ -149,16 +148,17 @@ enum { PROOF_SLOTS = 128 };
 typedef struct {
     int budget, key[PROOF_SLOTS];
     Interval span[PROOF_SLOTS];
+    bool moving;  // it has looked through a select from before this block
 } Bounds;
 
 typedef struct Memo Memo;
 typedef struct {
     Memo *memo;
     Bounds proof;
-    int base;
+    int base, first;  // of the selects that move with a repeated block, and of the block
     bool external;
     Expr *e;
-    int n, cap, limit, guard;
+    int n, cap, limit;
     int inputs, prefix, next;
     int literals[33];
     bool dynamic, ordered;
@@ -169,9 +169,8 @@ typedef struct {
 } Stack;
 typedef struct Chain Chain;
 typedef struct Loop Loop;
-typedef struct Step Step;
 typedef struct {
-    uint8_t op, d, a, b, c, guarded, shift, consumed;
+    uint8_t op, d, a, b, c, shift, consumed;
     union {
         double num;
         struct {
@@ -183,8 +182,7 @@ typedef struct {
 } Instruction;
 struct Function {
     Instruction *code;
-    int inputs, outputs, count, length, regs, out[CHANNELS];
-    double domain[2 * CHANNELS], range[2 * CHANNELS];
+    int inputs, outputs, count, length, regs;
     Loop *loops;
     Chain *chains;
     int scratch, programs;
@@ -195,10 +193,12 @@ struct Function {
     struct Function **children;
     int pieces;
     double *bounds, *encode;
-    double power, c0[CHANNELS], c1[CHANNELS];
+    double power;
     Buffer samples;
-    int bits, order, size[CHANNELS];
-    double decode[2 * CHANNELS];
+    int bits, order;
+    double *domain, *range, *decode, *c0, *c1;  // in numbers
+    int *size, *out;                            // behind them
+    double numbers[];
 };
 typedef union {
     double f[FUNC_LANES];
@@ -229,9 +229,6 @@ static bool grow_graph(Compiler *c, int add)
 
 static int node(Compiler *c, Expr v)
 {
-    // Integer operators can fault for data in an unselected arm. Keep
-    // the arm predicate alive through the last such operator.
-    if (v.op == CVI || v.op == IDIV || v.op == REM || (v.op >= IAND && v.op <= SHIFT)) v.c = c->guard;
     // A branch test and its body often need the same squares or
     // transcendental functions. Search a small live window so reuse
     // doesn't arbitrarily extend a register's lifetime.
@@ -285,7 +282,7 @@ static int real(Compiler *c, int id)
 // Bound the input of cvi through monotone arithmetic. The domain
 // already clips the inputs. Evaluate the same rounded operations on
 // endpoints, and abandon the proof on overflow or a large dependency
-// graph. A failed proof leaves the checked per-lane conversion intact.
+// graph. Without a proof the integer stays in a real lane.
 static bool limits(const Compiler *c, int id, Interval *out, Bounds *proof)
 {
     // Repeated stack references can form a diamond at every select.
@@ -310,6 +307,7 @@ static bool limits(const Compiler *c, int id, Interval *out, Bounds *proof)
         *out = (Interval){v->num, v->num};
         return isfinite(v->num);
     }
+    proof->moving |= v->op == CHOOSE && id < c->first;
     if (v->a < 0 || !limits(c, v->a, &a, proof)) return false;
     switch (v->op) {
     case TO_REAL: *out = a; break;
@@ -321,7 +319,8 @@ static bool limits(const Compiler *c, int id, Interval *out, Bounds *proof)
         if (a.lo < 0) return false;
         *out = (Interval){sqrt(a.lo), sqrt(a.hi)};
         break;
-    case TRUNC: *out = (Interval){trunc(a.lo), trunc(a.hi)}; break;
+    case TRUNC:
+    case CVI: *out = (Interval){trunc(a.lo), trunc(a.hi)}; break;
     case ADDC: *out = (Interval){a.lo + v->num, a.hi + v->num}; break;
     case MULC:
     case DIVC: {
@@ -333,10 +332,9 @@ static bool limits(const Compiler *c, int id, Interval *out, Bounds *proof)
     }
     case IDIV:
     case REM: {
-        // The checked evaluator requires a nonzero integer divisor
-        // on active lanes and writes zero elsewhere. Neither result
-        // can exceed the dividend in magnitude. A remainder keeps
-        // the sign of the dividend.
+        // Division by zero gives zero. Neither result can exceed the
+        // dividend in magnitude. A remainder keeps the sign of the
+        // dividend.
         double lo = fmin(a.lo, 0), hi = fmax(a.hi, 0);
         if (v->op == REM) *out = (Interval){lo, hi};
         else {
@@ -378,8 +376,7 @@ static int unary(Compiler *c, Code op, int a)
     if (a < 0) return -1;
     Expr x = c->e[a];
     if (op == NOT && !x.boolean) op = INOT;
-    if ((op == NOT) != x.boolean) return -1;
-    if (op == NEG && x.op == NEG) return x.a;
+    if (op == NEG && x.op == NEG && !c->e[x.a].boolean) return x.a;
     if (op == NEG && x.op == SUB) return node(c, expression(SUB, x.b, x.a, -1, 0, NO_BOUND, false));
     if (op == NOT && x.op >= EQ && x.op <= GE) {
         static const Code opposite[] = {NE, EQ, GE, GT, LE, LT};
@@ -394,10 +391,12 @@ static int unary(Compiler *c, Code op, int a)
         // repeated-block compiler rewrites nodes. In that case do
         // not use any bounds left by a previous conversion.
         c->proof.budget = 64;
+        c->proof.moving = false;
         if (c->memo) memset(c->proof.key, 0, sizeof c->proof.key);
-        if (limits(c, i, &span, &c->proof) && span.lo >= 0 && span.hi <= INT32_MAX)
+        if (limits(c, i, &span, &c->proof) && span.lo >= 0 && span.hi <= INT32_MAX) {
+            c->external |= c->proof.moving;
             return node(c, expression(op, i, -1, -1, 0, (uint32_t)span.hi, false));
-        // Check the truncation and signed range on the active lanes.
+        }
         op = CVI;
     }
     a = real(c, a);
@@ -430,17 +429,10 @@ static int binary(Compiler *c, Code op, int a, int b)
 {
     if (a < 0 || b < 0) return -1;
     Expr x = c->e[a], y = c->e[b];
-    if (x.boolean || y.boolean) {
-        if (!x.boolean || !y.boolean) return op == EQ || op == NE ? scalar(c, op == NE, true) : -1;
-        switch (op) {
-        case UAND: op = BAND; break;
-        case UOR: op = BOR; break;
-        case UXOR: op = BXOR; break;
-        case EQ:
-        case NE: break;
-        default: return -1;
-        }
-        return node(c, expression(op, a, b, -1, 0, NO_BOUND, true));
+    if (x.boolean != y.boolean && (op == EQ || op == NE)) return scalar(c, op == NE, true);
+    if (x.boolean && y.boolean) {
+        Code logic = op == UAND ? BAND : op == UOR ? BOR : op == UXOR ? BXOR : op == EQ || op == NE ? op : BAD;
+        if (logic != BAD) return node(c, expression(logic, a, b, -1, 0, NO_BOUND, true));
     }
     // A negated addend and subtraction have the same IEEE operation,
     // including the sign of a cancellation. Expose both spellings.
@@ -451,7 +443,6 @@ static int binary(Compiler *c, Code op, int a, int b)
         return node(c, expression(SUB, p, q, -1, 0, NO_BOUND, false));
     }
     if (op == POWER && y.op == NUM && y.num == 2) return binary(c, MUL, a, a);
-    if ((op == UREM || op == IDIV) && y.op == NUM && !y.num && c->guard < 0) return -1;
     // Canonicalize operand order, including reversed comparisons. Repeated
     // calculations can use different stack shuffles to supply the operands.
     bool swap = x.op == NUM || (y.op != NUM && a > b);
@@ -722,132 +713,55 @@ static bool rotated(Compiler *c, Stack *s)
 
 static bool compile_block(Compiler *c, Lexer *lex, Stack *s, int depth);
 
+// A number in the place of a condition is true unless it is zero.
+static int truth(Compiler *c, int id)
+{ return id < 0 || c->e[id].boolean ? id : binary(c, NE, id, scalar(c, 0, false)); }
+
 static bool conditional(Compiler *c, Lexer *lex, Stack *s, int depth)
 {
-    int test = pop(s);
-    if (test < 0 || !c->e[test].boolean) return false;
+    int test = truth(c, pop(s));
+    if (test < 0) return false;
     Stack yes = *s, no = *s;
-    int guard = c->guard;
-    c->guard = guard < 0 ? test : binary(c, UAND, guard, test);
-    if (c->guard < 0 || !compile_block(c, lex, &yes, depth + 1)) return false;
+    if (!compile_block(c, lex, &yes, depth + 1)) return false;
     Obj next = token(lex);
     if (next.kind == PROC) {
-        int inv = unary(c, NOT, test);
-        c->guard = guard < 0 ? inv : binary(c, UAND, guard, inv);
-        if (c->guard < 0 || !compile_block(c, lex, &no, depth + 1) || !word(token(lex), "ifelse")) return false;
+        if (!compile_block(c, lex, &no, depth + 1) || !word(token(lex), "ifelse")) return false;
     } else if (!word(next, "if")) return false;
-    c->guard = guard;
     if (c->e[test].op == NUM) {
         *s = c->e[test].num ? yes : no;
         return true;
     }
     if (yes.n != no.n) {
-        // Only another branch or a data-dependent copy can reconcile
-        // different heights. A fixed suffix cannot fix this underflow.
-        Lexer suffix = *lex;
-        Obj t;
-        while ((t = token(&suffix)).kind > INVALID)
-            if (t.kind == PROC || word(t, "copy")) {
-                c->dynamic = true;
-                break;
-            }
+        c->dynamic = true;
         return false;
     }
     return merge_stack(c, s, test, &yes, &no);
 }
 
-// Lookup by leading letter, comparing the entire keyword in each case.
-static Code lookup(Obj v)
+static Code code_of(unsigned word)
 {
-#define KEY(s, code) \
-    if (v.raw.len == sizeof(s) - 1 && !memcmp(v.raw.data, s, sizeof(s) - 1)) return code
-    if (v.kind != KEYWORD || !v.raw.len) return BAD;
-    switch (v.raw.data[0]) {
-    case 'a':
-        KEY("add", ADD);
-        KEY("abs", ABS);
-        KEY("and", UAND);
-        KEY("atan", ATAN);
-        break;
-    case 'b': KEY("bitshift", SHIFT); break;
-    case 'c':
-        KEY("copy", COPY);
-        KEY("cvi", TO_UINT);
-        KEY("cvr", TO_REAL);
-        KEY("cos", COS);
-        KEY("ceiling", CEIL);
-        break;
-    case 'd':
-        KEY("dup", DUP);
-        KEY("div", DIV);
-        break;
-    case 'e':
-        KEY("exch", EXCH);
-        KEY("eq", EQ);
-        KEY("exp", POWER);
-        break;
-    case 'f':
-        KEY("false", FALSE_);
-        KEY("floor", FLOOR);
-        break;
-    case 'g':
-        KEY("ge", GE);
-        KEY("gt", GT);
-        break;
-    case 'i':
-        KEY("index", INDEX);
-        KEY("idiv", IDIV);
-        break;
-    case 'l':
-        KEY("lt", LT);
-        KEY("le", LE);
-        KEY("ln", LN);
-        KEY("log", LOG10);
-        break;
-    case 'm':
-        KEY("mul", MUL);
-        KEY("mod", UREM);
-        break;
-    case 'n':
-        KEY("neg", NEG);
-        KEY("not", NOT);
-        KEY("ne", NE);
-        break;
-    case 'o': KEY("or", UOR); break;
-    case 'p': KEY("pop", POP); break;
-    case 'r':
-        KEY("roll", ROLL);
-        KEY("round", ROUND);
-        break;
-    case 's':
-        KEY("sub", SUB);
-        KEY("sin", SIN);
-        KEY("sqrt", SQRT);
-        break;
-    case 't':
-        KEY("true", TRUE_);
-        KEY("truncate", TRUNC);
-        break;
-    case 'x': KEY("xor", UXOR); break;
-    }
-    return BAD;
-#undef KEY
+    static const uint8_t code[PS_WORDS] = {
+        [PS_BAD] = BAD,         [PS_NUMBER] = NUM,    [PS_UNLESS] = BAD,  [PS_JUMP] = BAD,    [PS_ABS] = ABS,
+        [PS_ADD] = ADD,         [PS_AND] = UAND,      [PS_ATAN] = ATAN,   [PS_BITSHIFT] = SHIFT, [PS_CEILING] = CEIL,
+        [PS_COPY] = COPY,       [PS_COS] = COS,       [PS_CVI] = TO_UINT, [PS_CVR] = TO_REAL, [PS_DIV] = DIV,
+        [PS_DUP] = DUP,         [PS_EQ] = EQ,         [PS_EXCH] = EXCH,   [PS_EXP] = POWER,   [PS_FALSE] = FALSE_,
+        [PS_FLOOR] = FLOOR,     [PS_GE] = GE,         [PS_GT] = GT,       [PS_IDIV] = IDIV,   [PS_INDEX] = INDEX,
+        [PS_LE] = LE,           [PS_LN] = LN,         [PS_LOG] = LOG10,   [PS_LT] = LT,       [PS_MOD] = UREM,
+        [PS_MUL] = MUL,         [PS_NE] = NE,         [PS_NEG] = NEG,     [PS_NOT] = NOT,     [PS_OR] = UOR,
+        [PS_POP] = POP,         [PS_ROLL] = ROLL,     [PS_ROUND] = ROUND, [PS_SIN] = SIN,     [PS_SQRT] = SQRT,
+        [PS_SUB] = SUB,         [PS_TRUE] = TRUE_,    [PS_TRUNCATE] = TRUNC, [PS_XOR] = UXOR};
+    return code[word];
 }
 
 static bool one_operand(Code op)
 { return (op >= NEG && op <= ROUND) || op == LN || op == LOG10 || op == NOT || op == TO_UINT || op == TO_REAL; }
 
-typedef enum { REAL_VALUE, INT_VALUE, BOOL_VALUE } Type;
 typedef struct {
     double n;
-    Type type;
+    bool boolean;
 } Value;
 
 static bool apply(Code op, Value a, Value b, Value *out);
-static bool integer(double x);
-
-static Value literal(const Expr *v)
-{ return (Value){v->num, v->boolean ? BOOL_VALUE : integer(v->num) ? INT_VALUE : REAL_VALUE}; }
 
 static bool operator_(Compiler *c, Stack *s, Code op)
 {
@@ -881,14 +795,15 @@ static bool operator_(Compiler *c, Stack *s, Code op)
     if (s->n >= arity) {
         const Expr *b = c->e + s->v[s->n - 1], *a = c->e + s->v[s->n - arity];
         Value value;
-        if (a->op == NUM && b->op == NUM && apply(op, literal(a), literal(b), &value)) {
+        if (a->op == NUM && b->op == NUM &&
+            apply(op, (Value){a->num, a->boolean}, (Value){b->num, b->boolean}, &value)) {
             s->n -= arity;
-            return push(s, scalar(c, value.n, value.type == BOOL_VALUE));
+            return push(s, scalar(c, value.n, value.boolean));
         }
     }
     if (op == SHIFT) {
         int value = pop(s), src = pop(s);
-        if (src < 0 || value < 0 || c->e[src].boolean || c->e[value].boolean) return false;
+        if (src < 0 || value < 0) return false;
         Expr amount = c->e[value];
         if (amount.op == NUM && amount.num == trunc(amount.num) && fabs(amount.num) <= 31 &&
             c->e[src].upper != NO_BOUND) {
@@ -903,7 +818,7 @@ static bool operator_(Compiler *c, Stack *s, Code op)
     }
     int b = pop(s);
     if (b < 0) return false;
-    if (op == TO_REAL) return !c->e[b].boolean && push(s, real(c, b));
+    if (op == TO_REAL) return push(s, real(c, b));
     int id = one_operand(op) ? unary(c, op, b) : binary(c, op, pop(s), b);
     return push(s, id);
 }
@@ -912,8 +827,8 @@ static bool operator_(Compiler *c, Stack *s, Code op)
 // single program. A new copy must have identical bytes (including
 // internal token boundaries). The stack can change only by translating
 // a trailing group of selects. Earlier values must be the same graph
-// nodes. A select's type and bound, but never its operands, are
-// consulted when compiling a use of it.
+// nodes. A select's type and bound are consulted when compiling a use of
+// it. If its operands were, then the block is not taken for a copy.
 enum { BLOCK_STACK = 24, BLOCK_CACHE = 128 };
 typedef struct {
     Bytes text;
@@ -1059,6 +974,7 @@ static bool checkpoint(Compiler *c, Stack *s, Lexer *lex)
     p->base = p->first = c->n;
     while (p->base > c->inputs && c->n - p->base < BLOCK_STACK && c->e[p->base - 1].op == CHOOSE) --p->base;
     c->base = p->base;
+    c->first = p->first;
     c->external = false;
     return true;
 }
@@ -1120,8 +1036,7 @@ static bool compile_block(Compiler *c, Lexer *lex, Stack *s, int depth)
             while (q != end && ((unsigned)(*q - 'a') < 26 || digit(*q))) ++q;
             if (q != end && !delim(*q)) return false;
             lex->p = q;
-            Obj v = {.kind = KEYWORD, .raw = {p, (size_t)(q - p)}};
-            if (!operator_(c, s, lookup(v))) return false;
+            if (!operator_(c, s, code_of(calc_operator((Bytes){p, (size_t)(q - p)})))) return false;
             if (previous >= 0) consume_literal(c, s, previous);
         } else if (ch == '}') {
             ++lex->p;
@@ -1278,7 +1193,6 @@ static bool repeated(Loop *l, Expr *e, const int *ids, int start, int n, int p, 
         // A sentinel for unused operands keeps the counter-use test exact.
         l->body[j] = (Instruction){.op = x->op,
                                    .d = PARAMS + j,
-                                   .guarded = x->c >= 0,
                                    .a = x->a < 0 ? 255 : a,
                                    .b = x->b < 0 ? 255 : b,
                                    .c = x->c < 0 ? 255 : c,
@@ -1652,7 +1566,7 @@ static bool schedule(Compiler *c, Stack *s, Function *f)
     if (c->ordered && (!c->memo || !c->memo->gaps)) resolve_choices(c, s);
     for (int i = 0; i < f->outputs; ++i) {
         int id = real(c, s->v[i]);
-        if (id < 0 || c->e[id].boolean) return false;
+        if (id < 0) return false;
         c->e[id].last = INT_MAX;
         s->v[i] = id;
     }
@@ -1699,7 +1613,7 @@ static bool schedule(Compiler *c, Stack *s, Function *f)
         if (skip) --skip;
         else {
             op = f->code + f->length++;
-            *op = (Instruction){.op = (uint8_t)x->op, .d = (uint8_t)x->slot, .guarded = x->c >= 0, .imm.num = x->num};
+            *op = (Instruction){.op = (uint8_t)x->op, .d = (uint8_t)x->slot, .imm.num = x->num};
             if (x->op == UADD_MASK || x->op == UXOR_MASK || x->op == UADD_REM || x->op == UADD_REM32 ||
                 x->op == UADD_REDUCE)
                 op->consumed = c->e[x->a].last == i && c->e[x->b].last == i;
@@ -2205,7 +2119,7 @@ static void combine_passes(Instruction *p, int n, bool live[256])
             if (t->op == NUM) continue;
             live[t->a] = true;
             if (t->b || !one_source((Code)t->op)) live[t->b] = true;
-            if (t->guarded || t->op == CHOOSE || t->op == UCHOOSE) live[t->c] = true;
+            if (t->op == CHOOSE || t->op == UCHOOSE) live[t->c] = true;
         }
         if (count) {
             merged.consumed = (uint8_t)(count - 1);
@@ -2298,7 +2212,7 @@ static bool intervals(const double *v, int n)
     return true;
 }
 
-static bool dynamic_program(Function *f, const Bytes *code, int count);
+static bool dynamic_program(Function **program, const Bytes *code, int count);
 
 #ifndef EMIPDF_NO_FUNCTION_PREFIX
 // Literal operands of roll, copy and index do not survive into the
@@ -2335,16 +2249,30 @@ static void share_live_prefix(Compiler *c, Stack *s, int count, const int *start
 }
 #endif
 
+static Function *function_new(int m, int n)
+{
+    Function *f = mem_zero(1, sizeof *f + (size_t)(2 * m + 6 * n) * sizeof(double) + (size_t)(m + n) * sizeof(int));
+    if (!f) return NULL;
+    f->inputs = m;
+    f->outputs = n;
+    f->domain = f->numbers;
+    f->range = f->domain + 2 * m;
+    f->decode = f->range + 2 * n;
+    f->c0 = f->decode + 2 * n;
+    f->c1 = f->c0 + n;
+    f->size = (int *)(f->c1 + n);
+    f->out = f->size + m;
+    return f;
+}
+
 static Function *compile_pass(const Bytes *code, int count, int inputs, int outputs, const double *domain,
                               const double *range, bool reuse)
 {
     if (!intervals(domain, inputs) || !intervals(range, outputs)) return NULL;
-    Compiler c = {.inputs = inputs, .domain = domain, .limit = MAX_EXPR * (count > 3 ? 3 : count), .guard = -1};
+    Compiler c = {.inputs = inputs, .domain = domain, .limit = MAX_EXPR * (count > 3 ? 3 : count)};
     Stack s = {0};
-    Function *f = mem_zero(1, sizeof *f);
+    Function *f = function_new(inputs, outputs);
     if (!f) return NULL;
-    f->inputs = inputs;
-    f->outputs = outputs;
     memcpy(f->domain, domain, 2 * inputs * sizeof(double));
     memcpy(f->range, range, 2 * outputs * sizeof(double));
     if (reuse && count == 1 && code->len >= 16384) {
@@ -2366,9 +2294,9 @@ static Function *compile_pass(const Bytes *code, int count, int inputs, int outp
         Lexer lex = lexer(code[i]);
         Stack t = {.n = inputs};
         for (int j = 0; j < inputs; ++j) t.v[j] = j;
-        ok = token(&lex).kind == PROC && compile_block(&c, &lex, &t, 0) && token(&lex).kind == END &&
-             t.n == outputs / count;
-        for (int j = 0; ok && j < t.n; ++j) ok = push(&s, t.v[j]);
+        int parts = outputs / count;
+        ok = token(&lex).kind == PROC && compile_block(&c, &lex, &t, 0) && t.n >= parts;
+        for (int j = 0; ok && j < parts; ++j) ok = push(&s, t.v[t.n - parts + j]);
 #ifndef EMIPDF_NO_FUNCTION_PREFIX
         matched[i] = c.next;
 #endif
@@ -2377,7 +2305,7 @@ static Function *compile_pass(const Bytes *code, int count, int inputs, int outp
     if (ok && count > 1) share_live_prefix(&c, &s, count, start, matched);
 #endif
     if (ok) ok = schedule(&c, &s, f);
-    else if (c.dynamic) ok = dynamic_program(f, code, count);
+    else if (c.dynamic) ok = dynamic_program(&f, code, count);
     if (c.memo && c.memo->gaps) {
         if (!ok || !c.memo->verified || c.n > c.limit - c.memo->omitted) {
             mem_free(c.memo);
@@ -2400,19 +2328,24 @@ static Function *compile_pass(const Bytes *code, int count, int inputs, int outp
     return f;
 }
 
-static Function *function_compile_n(Bytes code, int m, int n, const double *domain, const double *range)
+Function *function_compile_parts(const Bytes *code, int count, int m, int n, const double *domain, const double *range)
 {
-    if (m < 1 || m > CHANNELS || n < 1 || n > CHANNELS || !domain || !range || !code.data || code.len > (32u << 20))
-        return NULL;
-    return compile_pass(&code, 1, m, n, domain, range, true);
+    if (m < 1 || m > CHANNELS || n < 1 || n > CHANNELS || count < 1 || n % count || !domain || !range) return NULL;
+    for (int i = 0; i < count; ++i)
+        if (!code[i].data || code[i].len > (32u << 20)) return NULL;
+    return compile_pass(code, count, m, n, domain, range, true);
 }
+
+Function *function_compile_n(Bytes code, int m, int n, const double *domain, const double *range)
+{ return function_compile_parts(&code, 1, m, n, domain, range); }
 
 Function *function_compile(Bytes code, const double domain[4], const double range[6])
 { return function_compile_n(code, 2, 3, domain, range); }
 
+enum { MOST_BYTES = 256 << 20 };  // of the samples and programs of a function
 typedef struct {
     File *file;
-    int nodes, instructions;
+    int nodes, instructions;  // that may still be read. A piece counts as a node.
     size_t bytes;
 } Loader;
 
@@ -2428,11 +2361,9 @@ static bool read_values(File *file, Obj a, double *out, int count)
     return token(&s).kind == END;
 }
 
-static bool load_data(Loader *l, Obj dict, Buffer *data)
+static bool load_data(Loader *l, Obj dict, Buffer *data, size_t enough)
 {
-    size_t max = 32u << 20;
-    if (max > l->bytes) max = l->bytes;
-    if (!max || !decode_stream(l->file, dict, data, max)) return false;
+    if (!enough || enough > l->bytes || !decode_front(l->file, dict, data, enough)) return false;
     l->bytes -= data->len;
     return true;
 }
@@ -2453,7 +2384,7 @@ static Function *calculators(Loader *l, const Obj *dict, int parts, int m, int n
         else if (memcmp(domain, d, 2 * m * sizeof(double))) return NULL;
     }
     for (int i = 0; i < parts; ++i) {
-        if (!load_data(l, dict[i], data + i)) goto done;
+        if (!load_data(l, dict[i], data + i, l->bytes < (32u << 20) ? l->bytes : 32u << 20)) goto done;
         code[i] = bytes(data + i);
     }
     f = compile_pass(code, parts, m, n, domain, range, true);
@@ -2482,11 +2413,9 @@ static size_t sample_layout(Function *f, double bits, double order, const double
     size_t total = n * f->bits;
     int work = n;
     for (int i = 0; i < m; ++i) {
-        if (sizes[i] < 1 || sizes[i] > INT32_MAX || sizes[i] != trunc(sizes[i]) ||
-            f->domain[2 * i] >= f->domain[2 * i + 1])
-            return 0;
+        if (sizes[i] < 1 || sizes[i] > INT32_MAX || sizes[i] != trunc(sizes[i])) return 0;
         int k = f->size[i] = (int)sizes[i];
-        if (total > (32u << 23) / (size_t)k) return 0;
+        if (total > 8 * (size_t)MOST_BYTES / (size_t)k) return 0;
         total *= k;
         f->encode[2 * i + 1] = k - 1;
         if (k > 1) work *= f->order == 3 && k > 2 ? 4 : 2;
@@ -2512,7 +2441,7 @@ static bool sampled(Loader *l, Function *f, Obj dict)
     if (dec.kind) {
         if (!read_values(file, dec, f->decode, 2 * n)) return false;
     } else memcpy(f->decode, f->range, 2 * n * sizeof(double));
-    return load_data(l, dict, &f->samples) && f->samples.len >= need;
+    return load_data(l, dict, &f->samples, need) && f->samples.len >= need;
 }
 
 static bool set_power(Function *f, double power)
@@ -2564,7 +2493,8 @@ static bool stitching(Loader *l, Function *f, Obj dict, int depth)
     for (;;) {
         Obj piece = object(&s);
         if (!piece.kind) break;
-        if (piece.kind == INVALID || ++k > l->nodes) return false;
+        if (piece.kind == INVALID || --l->nodes < 0) return false;
+        ++k;
     }
     if (!k) return false;
     f->children = mem_zero(k, sizeof *f->children);
@@ -2578,7 +2508,7 @@ static bool stitching(Loader *l, Function *f, Obj dict, int depth)
     f->bounds[k] = f->domain[1];
     s = elements(pieces);
     for (int i = 0; i < k; ++i) {
-        if (!(f->bounds[i] < f->bounds[i + 1]) || !child(l, f, resolve(l->file, object(&s)), f->outputs, depth + 1))
+        if (f->bounds[i] > f->bounds[i + 1] || !child(l, f, resolve(l->file, object(&s)), f->outputs, depth + 1))
             return false;
     }
     return true;
@@ -2592,10 +2522,8 @@ static Function *load_single(Loader *l, Obj dict, int m, int n, int depth)
     if (type.kind != NUMBER) return NULL;
     if (type.num == 4) return calculators(l, &dict, 1, m, n);
 
-    Function *f = mem_zero(1, sizeof *f);
+    Function *f = function_new(m, n);
     if (!f) return NULL;
-    f->inputs = m;
-    f->outputs = n;
     f->regs = 1;
     Obj range = get(file, dict, "Range");
     if (!read_values(file, get(file, dict, "Domain"), f->domain, 2 * m) || !intervals(f->domain, m)) goto fail;
@@ -2614,10 +2542,10 @@ fail:
     return NULL;
 }
 
-static Function *function_load_n(File *file, Obj fn, int m, int n)
+Function *function_load_n(File *file, Obj fn, int m, int n)
 {
     if (m < 1 || m > CHANNELS || n < 1 || n > CHANNELS) return NULL;
-    Loader l = {file, 1024, MAX_EXPR * 3, 128u << 20};
+    Loader l = {file, 1 << 21, MAX_EXPR * 3, MOST_BYTES};
     fn = resolve(file, fn);
     if (fn.kind != ARRAY) return load_single(&l, fn, m, n, 0);
 
@@ -2636,11 +2564,9 @@ static Function *function_load_n(File *file, Obj fn, int m, int n)
         Function *shared = calculators(&l, dict, n, m, n);
         if (shared) return shared;
     }
-    Function *f = mem_zero(1, sizeof *f);
+    Function *f = function_new(m, n);
     if (!f) return NULL;
     f->kind = COMPONENTS;
-    f->inputs = m;
-    f->outputs = n;
     f->children = mem_zero(n, sizeof *f->children);
     if (!f->children) {
         function_drop(f);
@@ -2684,24 +2610,33 @@ void function_drop(Function *f)
     mem_free(f);
 }
 
-Registers *registers_new(const Function *f)
+int function_slots(const Function *f)
 {
-    if (!f || f->regs < 0 || f->scratch < 0) return NULL;
-    size_t slots = (size_t)f->regs + f->scratch;
+    if (!f) return 0;
+    int slots = f->regs + f->scratch;
 #ifdef SHORT_CHAINS
     if (f->wide) slots *= STRIP_BANKS;
 #endif
+    return slots;
+}
+
+Registers *registers_make(int slots)
+{
     // Keep the native allocation budget. Store the displacement in the
     // byte just before the first full, vector-aligned register.
     enum { ALIGN = _Alignof(Registers) };
     _Static_assert(ALIGN <= 255, "register padding fits in a byte");
-    if (!slots || slots > (SIZE_MAX - ALIGN) / sizeof(Registers)) return NULL;
-    Byte *raw = mem_new(slots * sizeof(Registers) + ALIGN, 1);
+    if (slots < 1) return NULL;
+    Byte *raw = mem_new((size_t)slots * sizeof(Registers) + ALIGN, 1);
     if (!raw) return NULL;
     size_t offset = ALIGN - (uintptr_t)raw % ALIGN;
     raw[offset - 1] = (Byte)offset;
     return (Registers *)(void *)(raw + offset);
 }
+
+Registers *registers_new(const Function *f) { return registers_make(function_slots(f)); }
+
+double *registers_at(Registers *bank, int slot) { return bank[slot].data.f; }
 
 void registers_drop(Registers *bank)
 {
@@ -2710,40 +2645,13 @@ void registers_drop(Registers *bank)
 }
 int function_cost(const Function *f) { return f ? f->count : 0; }
 
-// Reduce in degrees before converting to radians. After reflection about 90
-// degrees the next omitted term of the sine series is below 3e-18. Use
-// exactly the same Horner evaluation for scalar, AVX2 and NEON batches.
-#define SINE_KERNEL(name, type)                                                    \
-    static inline type name(type angle)                                            \
-    {                                                                              \
-        type x = angle * 0.017453292519943295769236907684886;                      \
-        type q = x * x;                                                            \
-        type f = -1.0 / 121645100408832000.0 + q * (1.0 / 51090942171709440000.0); \
-        f = 1.0 / 355687428096000.0 + q * f;                                       \
-        f = -1.0 / 1307674368000.0 + q * f;                                        \
-        f = 1.0 / 6227020800.0 + q * f;                                            \
-        f = -1.0 / 39916800.0 + q * f;                                             \
-        f = 1.0 / 362880.0 + q * f;                                                \
-        f = -1.0 / 5040.0 + q * f;                                                 \
-        f = 1.0 / 120.0 + q * f;                                                   \
-        f = -1.0 / 6.0 + q * f;                                                    \
-        return x * (1.0 + q * f);                                                  \
-    }
-
-SINE_KERNEL(sine_scalar, double)
-
-// Preserve the quarter turn in cos even for huge arguments. The ordinary
-// reduction is exact in degrees while the multiples of 360 fit the mantissa.
-static inline double trig_scalar(double t, bool cosine)
+size_t function_bytes(const Function *f)
 {
-    if (fabs(t) > 0x1p48) t = fmod(t, 360.);
-    double v = t - floor(t / 360. + .5) * 360.;
-    double u = fabs(v);
-    double mag = u > 90 ? 180. - u : u;
-    double angle = cosine ? 90. - u : signbit(v) ? -mag : mag;
-    // Exact half values matter when followed by cvi, floor or a comparison.
-    if (fabs(angle) == 30.) return copysign(.5, angle);
-    return sine_scalar(angle);
+    size_t sum = sizeof *f + f->samples.len + (size_t)f->length * sizeof *f->code + (size_t)f->pieces * 4 * sizeof(double);
+    if (f->dynamic) sum += (size_t)f->count * sizeof *f->dynamic;
+    for (const Loop *l = f->loops; l; l = l->next) sum += sizeof *l;
+    for (int i = 0; i < f->pieces; ++i) sum += function_bytes(f->children[i]);
+    return sum;
 }
 
 #if defined(__AVX2__) && !defined(EMIPDF_SCALAR)
@@ -2783,72 +2691,32 @@ static inline bool trig_vector(Angles *out, Angles t, bool cosine)
     return true;
 }
 #endif
-#undef SINE_KERNEL
 
 #ifdef ANGLES
-// Write x = m * 2^e with 1/sqrt(2) <= m <= sqrt(2). The reduced
-// argument t then has |t| < .172 and the remainder after t^21 in
-// 2*atanh(t) is bounded by 2*.172^23/(23*(1-.172^2)) < 3e-19.
-// Evaluate the two halves in parallel. Split ln(2) so e*high is exact.
 typedef uint64_t WordLanes __attribute__((vector_size(sizeof(Angles))));
-static inline bool log_vector(Angles *out, const double *src)
-{
-    WordLanes bits;
-    memcpy(&bits, src, sizeof bits);
-    WordLanes exponent = bits >> 52;
-    // Leave subnormals, negative arguments, zero, infinities and
-    // NaNs to the scalar library, including inactive branch arms.
-    for (int i = 0; i < ANGLES; ++i)
-        if (exponent[i] - 1 >= 2046) return false;
-    WordLanes k = (bits + UINT64_C(0x95f619980c433)) >> 52;
-    WordLanes mantissa = bits - (k << 52) + UINT64_C(0x3ff0000000000000);
-    WordLanes encoded = k | UINT64_C(0x4330000000000000);
-    Angles m, e;
-    memcpy(&e, &encoded, sizeof e);
-    memcpy(&m, &mantissa, sizeof m);
-    e -= 0x1p52 + 1023.;
-    Angles t = (m - 1.) / (m + 1.);
-    Angles q = t * t, z = q * q;
-    Angles a = 1. / 17. + z * (1. / 21.);
-    Angles b = 1. / 15. + z * (1. / 19.);
-    a = 1. / 13. + z * a;
-    b = 1. / 11. + z * b;
-    a = 1. / 9. + z * a;
-    b = 1. / 7. + z * b;
-    a = 1. / 5. + z * a;
-    b = 1. / 3. + z * b;
-    Angles tail = e * 1.90821492927058770002e-10 + (2 * t * q) * (b + q * a);
-    *out = e * 0x1.62e42fee00000p-1 + (2 * t + tail);
-    return true;
-}
+LOG_KERNEL(log_vector, Angles, WordLanes)
 #endif
 
 static void logarithms(double *restrict dst, const double *src, int count)
 {
+    int i = 0;
 #ifdef ANGLES
-    for (int i = 0; i < count; i += ANGLES) {
+    for (; i + ANGLES <= count; i += ANGLES) {
+        WordLanes bits;
+        memcpy(&bits, src + i, sizeof bits);
+        // Leave subnormals, negative arguments, zero, infinities and NaNs
+        // to the scalar library, including inactive branch arms.
+        WordLanes odd = (WordLanes)((bits >> 52) - 1 >= 2046);
+        bool plain = true;
+        for (int j = 0; j < ANGLES; ++j) plain &= !odd[j];
         Angles v;
-        if (count - i >= ANGLES && log_vector(&v, src + i)) {
-            memcpy(dst + i, &v, sizeof v);
-            continue;
-        }
-        // Keep the result independent of lane grouping. Neither
-        // a tail nor an invalid argument in a different branch
-        // should change a positive normal input's rounding.
-        double x[ANGLES];
-        bool valid[ANGLES];
-        for (int j = 0; j < ANGLES; ++j) {
-            valid[j] = j < count - i && src[i + j] > 0 && isnormal(src[i + j]);
-            x[j] = valid[j] ? src[i + j] : 1;
-        }
-        if (!log_vector(&v, x)) {
-            for (int j = 0; j < ANGLES; ++j) v[j] = log(x[j]);
-        }
-        for (int j = 0; j < ANGLES && j < count - i; ++j) dst[i + j] = valid[j] ? v[j] : log(src[i + j]);
+        if (plain) v = log_vector(bits);
+        else
+            for (int j = 0; j < ANGLES; ++j) v[j] = calc_log(src[i + j]);
+        memcpy(dst + i, &v, sizeof v);
     }
-#else
-    for (int i = 0; i < count; ++i) dst[i] = log(src[i]);
 #endif
+    for (; i < count; ++i) dst[i] = calc_log(src[i]);
 }
 
 #if defined(__aarch64__) && defined(__clang__) && defined(ANGLES)
@@ -2883,10 +2751,10 @@ static void trig(double *restrict dst, const double *src, int count, bool cosine
         memcpy(&t, src + i, sizeof t);
         if (trig_vector(&t, t, cosine)) memcpy(dst + i, &t, sizeof t);
         else
-            for (int j = 0; j < ANGLES; ++j) dst[i + j] = trig_scalar(src[i + j], cosine);
+            for (int j = 0; j < ANGLES; ++j) dst[i + j] = calc_sine(src[i + j], cosine);
     }
 #endif
-    for (; i < count; ++i) dst[i] = trig_scalar(src[i], cosine);
+    for (; i < count; ++i) dst[i] = calc_sine(src[i], cosine);
 }
 
 #ifdef SHORT_CHAINS
@@ -3202,8 +3070,7 @@ static void chain_run(const Instruction *op, Registers *bank, int count, int str
 }
 #endif
 
-static inline double clamp(double a, const double *limits)
-{ return a < limits[0] ? limits[0] : a > limits[1] ? limits[1] : a; }
+static inline double clamp(double a, const double *limits) { return calc_limit(a, limits[0], limits[1]); }
 
 #define FLOAT_LOOP(expr)                                  \
     do {                                                  \
@@ -3217,10 +3084,6 @@ static inline double clamp(double a, const double *limits)
 #define B b->f[i]
 #define U a->u[i]
 #define V b->u[i]
-
-// All bit operations work on unsigned words, including right shifts.
-// Convert the resulting bit pattern back to a mathematical signed value.
-static double signed_word(uint32_t x) { return x <= INT32_MAX ? (double)x : (double)x - 4294967296.; }
 
 // For 2^s < k < 2^(s+1), use ceil(2^(32+s)/k). The positive
 // error after multiplication by x < 2^31 is below 1/2^(s+1), hence
@@ -3239,106 +3102,6 @@ static inline uint32_t residue32(uint32_t x, uint32_t k, uint32_t inv)
     return r >= k ? r - k : r;
 }
 
-static bool exact_integer(double x) { return fabs(x) < 0x1p53 && x == trunc(x); }
-
-static bool integer(double x) { return x >= INT32_MIN && x <= INT32_MAX && x == trunc(x); }
-
-static double ps_round(double x)
-{
-    double lo = floor(x);
-    return x - lo >= 0.5 ? lo + 1 : lo;
-}
-
-static bool int_result(Code op, double x, double y, double *out)
-{
-    // A real register can carry integer products exactly through
-    // 53 bits. Reject wider inputs before conversion, and retain
-    // signed 32-bit semantics for the PostScript word operators.
-    if (op == REM || op == UREM || op == IDIV) {
-        if (!exact_integer(x) || !exact_integer(y) || !y) return false;
-        int64_t a = (int64_t)x, b = (int64_t)y;
-        *out = (double)(op == IDIV ? a / b : a % b);
-        return true;
-    }
-    if (!integer(x) || !integer(y)) return false;
-    int32_t a = (int32_t)x, b = (int32_t)y;
-    uint32_t u = (uint32_t)a, v = (uint32_t)b;
-    switch (op) {
-    case UAND:
-    case IAND: u &= v; break;
-    case UOR:
-    case IOR: u |= v; break;
-    case UXOR:
-    case IXOR: u ^= v; break;
-    case NOT:
-    case INOT: u = ~u; break;
-    case SHIFT: u = b < -31 || b > 31 ? 0 : b < 0 ? u >> -b : u << b; break;
-    default: return false;
-    }
-    *out = signed_word(u);
-    return true;
-}
-
-static double ps_atan(double y, double x)
-{
-    double degrees = atan2(y, x) * (180. / 3.14159265358979323846);
-    if (degrees < 0) degrees += 360;
-    return degrees == 360 ? nextafter(360., 0.) : degrees;
-}
-
-// Some programs cannot be reduced to a fixed stack of references. For
-// computed stack indices and divergent types, lower the same vocabulary
-// to forward jumps and use a checked, tagged stack for each point.
-struct Step {
-    Code op;
-    int target;
-    double num;
-};
-typedef struct {
-    Step *v;
-    int n, cap;
-} Sequence;
-
-static int emit(Sequence *s, Step step)
-{
-    if (s->n == s->cap) {
-        if (s->cap == MAX_EXPR) return -1;
-        int n = s->cap ? 2 * s->cap : 64;
-        Step *v = mem_resize(s->v, (size_t)n, sizeof *v);
-        if (!v) return -1;
-        s->v = v;
-        s->cap = n;
-    }
-    s->v[s->n] = step;
-    return s->n++;
-}
-
-static bool branch_program(Sequence *s, Lexer *lex, int depth)
-{
-    if (depth > 48) return false;
-    for (;;) {
-        Obj v = token(lex);
-        if (v.kind == RPROC) return true;
-        if (v.kind == PROC) {
-            int cond = emit(s, (Step){.op = JFALSE});
-            if (cond < 0 || !branch_program(s, lex, depth + 1)) return false;
-            Obj t = token(lex);
-            if (t.kind == PROC) {
-                int skip = emit(s, (Step){.op = JUMP});
-                if (skip < 0) return false;
-                s->v[cond].target = s->n;
-                if (!branch_program(s, lex, depth + 1) || !word(token(lex), "ifelse")) return false;
-                s->v[skip].target = s->n;
-            } else {
-                if (!word(t, "if")) return false;
-                s->v[cond].target = s->n;
-            }
-        } else {
-            Code op = v.kind == NUMBER ? NUM : lookup(v);
-            if (op == BAD || emit(s, (Step){op, v.integer, v.num}) < 0) return false;
-        }
-    }
-}
 
 // Some programs keep several stack shapes between conditionals. Try
 // to carry those shapes separately through the continuation, merging
@@ -3354,34 +3117,15 @@ typedef struct {
     int visits;
 } Branches;
 
-// A checked instruction can be repeated under a narrower mask.
-// Discard a guard factor only if it is the active mask or an
-// enclosing conjunction, and compare the remaining predicates.
-static int under_mask(const Expr *e, int id, int mask)
-{
-    if (id < 0) return id;
-    for (int i = 0; mask >= 0 && i < PATH_DEPTH; ++i) {
-        if (id == mask) return -1;
-        if (e[id].op == BAND && e[id].a == mask) return e[id].b;
-        if (e[mask].op != BAND) break;
-        mask = e[mask].a;
-    }
-    return id;
-}
-
 // Only prune a branch when its predicate is the same expression as
-// an enclosing one on all currently active lanes. Two inputs with
-// equal bounds are still independent.
-static bool same_tree(const Expr *e, int a, int b, int mask, int *budget)
+// an enclosing one. Two inputs with equal bounds are still independent.
+static bool same_tree(const Expr *e, int a, int b, int *budget)
 {
     if (a == b) return true;
     if (a < 0 || b < 0 || --*budget < 0) return false;
     const Expr *x = e + a, *y = e + b;
-    if (x->op == INPUT || !same_op(x, y) || x->upper != y->upper || !same_tree(e, x->a, y->a, mask, budget) ||
-        !same_tree(e, x->b, y->b, mask, budget))
-        return false;
-    if (x->c == y->c) return true;
-    return same_tree(e, under_mask(e, x->c, mask), under_mask(e, y->c, mask), mask, budget);
+    return x->op != INPUT && same_op(x, y) && x->upper == y->upper && same_tree(e, x->a, y->a, budget) &&
+           same_tree(e, x->b, y->b, budget) && same_tree(e, x->c, y->c, budget);
 }
 
 static int known_value(const Compiler *c, const Branches *branches, int depth, int test)
@@ -3389,7 +3133,7 @@ static int known_value(const Compiler *c, const Branches *branches, int depth, i
     int budget = 32;
     for (int j = depth - 1; j >= 0; --j) {
         Fact f = branches->fact[j];
-        if (same_tree(c->e, test, f.test, c->guard, &budget)) return f.value;
+        if (same_tree(c->e, test, f.test, &budget)) return f.value;
     }
     return -1;
 }
@@ -3399,22 +3143,22 @@ static int known_value(const Compiler *c, const Branches *branches, int depth, i
 // never merge a path that jumped ahead with one still in its body.
 static int next_step(const Step *code, int pc)
 {
-    if (code[pc].op == JUMP) return code[pc].target;
-    if (code[pc].op != JFALSE) return pc + 1;
-    int join = code[pc].target;
-    return code[join - 1].op == JUMP ? code[join - 1].target : join;
+    if (code[pc].op == PS_JUMP) return code[pc].to;
+    if (code[pc].op != PS_UNLESS) return pc + 1;
+    int join = code[pc].to;
+    return code[join - 1].op == PS_JUMP ? code[join - 1].to : join;
 }
 
 typedef struct {
     Stack stack;
     Fact fact;
-    int test, start, guard;
+    int test, start;
 } Arm;
 
 static bool paths(Compiler *c, const Step *code, int pc, int end, Stack *s, Branches *branches, int depth);
 
 static bool stack_count(const Expr *v)
-{ return v->upper != NO_BOUND || (v->op == NUM && !v->boolean && integer(v->num)); }
+{ return v->upper != NO_BOUND || (v->op == NUM && !v->boolean && v->num == calc_signed(calc_bits(v->num))); }
 
 // Advance each arm to a common stack height and compatible types.
 // Keep a literal count separate from another possible stack count
@@ -3423,18 +3167,11 @@ static bool stack_count(const Expr *v)
 static int rejoin(Compiler *c, const Step *code, int pos, int end, Stack *out, Branches *branches, int depth, Arm *arm,
                   int n)
 {
-    int outer = c->guard;
-    for (int j = 0; j < n; ++j) {
-        int test = arm[j].test;
-        arm[j].guard = outer < 0 ? test : binary(c, UAND, outer, test);
-        if (arm[j].guard < 0) return -1;
-    }
     while (pos <= end) {
         bool compatible = true;
         for (int j = 0; j < n; ++j) {
             Arm *p = arm + j;
             branches->fact[depth] = p->fact;
-            c->guard = p->guard;
             if (!paths(c, code, p->start, pos, &p->stack, branches, depth + 1)) return -1;
             p->start = pos;
             if (p->stack.n != arm->stack.n) compatible = false;
@@ -3447,7 +3184,6 @@ static int rejoin(Compiler *c, const Step *code, int pos, int end, Stack *out, B
                     compatible = false;
             }
         }
-        c->guard = outer;
         if (compatible) {
             *out = arm->stack;
             for (int j = 1; j < n; ++j)
@@ -3465,15 +3201,15 @@ static bool paths(Compiler *c, const Step *code, int pc, int end, Stack *s, Bran
     while (pc < end) {
         if (--branches->visits < 0) return false;
         Step op = code[pc++];
-        if (op.op == JUMP) {
-            pc = op.target;
+        if (op.op == PS_JUMP) {
+            pc = op.to;
             continue;
         }
-        if (op.op == NUM) {
+        if (op.op == PS_NUMBER) {
             if (!push(s, scalar(c, op.num, false))) return false;
             continue;
         }
-        if (op.op == COPY && s->n && c->e[s->v[s->n - 1]].op != NUM) {
+        if (op.op == PS_COPY && s->n && c->e[s->v[s->n - 1]].op != NUM) {
             // An integer count can also determine which later branches
             // restore a common height. Specialize the continuation over
             // its proved range. Share the same path and visit limits.
@@ -3491,7 +3227,7 @@ static bool paths(Compiler *c, const Step *code, int pc, int end, Stack *s, Bran
                 int test = binary(c, EQ, width, scalar(c, k, false));
                 int count = scalar(c, k + base, false);
                 if (count < 0 || test < 0) return false;
-                choices[k] = (Arm){*s, {width, k}, test, pc, 0};
+                choices[k] = (Arm){*s, {width, k}, test, pc};
                 choices[k].stack.v[s->n - 1] = count;
                 if (!operator_(c, &choices[k].stack, COPY)) return false;
             }
@@ -3499,8 +3235,8 @@ static bool paths(Compiler *c, const Step *code, int pc, int end, Stack *s, Bran
             if (pc < 0) return false;
             continue;
         }
-        if (op.op != JFALSE) {
-            if (!operator_(c, s, op.op)) return false;
+        if (op.op != PS_UNLESS) {
+            if (!operator_(c, s, code_of(op.op))) return false;
             if (s->n && c->e[s->v[s->n - 1]].upper != NO_BOUND) {
                 int k = known_value(c, branches, depth, s->v[s->n - 1]);
                 if (k >= 0) {
@@ -3511,253 +3247,136 @@ static bool paths(Compiler *c, const Step *code, int pc, int end, Stack *s, Bran
             }
             continue;
         }
-        int test = pop(s);
-        if (test < 0 || !c->e[test].boolean) return false;
+        int test = truth(c, pop(s));
+        if (test < 0) return false;
         int known = c->e[test].op == NUM ? c->e[test].num != 0 : known_value(c, branches, depth, test);
         if (known >= 0) {
-            if (!known) pc = op.target;
+            if (!known) pc = op.to;
             continue;
         }
         if (depth == PATH_DEPTH) return false;
         int inv = node(c, expression(NOT, test, -1, -1, 0, NO_BOUND, true));
         if (inv < 0) return false;
-        Arm pair[2] = {{*s, {test, false}, inv, op.target, 0}, {*s, {test, true}, test, pc, 0}};
+        Arm pair[2] = {{*s, {test, false}, inv, op.to}, {*s, {test, true}, test, pc}};
         pc = rejoin(c, code, next_step(code, pc - 1), end, s, branches, depth, pair, 2);
         if (pc < 0) return false;
     }
     return pc == end;
 }
 
-static bool compile_paths(Function *f, const Sequence *seq, int count)
+// The same function as a tape, or NULL.
+static Function *compile_paths(const Function *f, const Step *code, int steps, int count)
 {
-    Function *trial = mem_new(1, sizeof *trial);
-    if (!trial) return false;
-    *trial = *f;
-    Compiler c = {.inputs = f->inputs, .domain = f->domain, .limit = MAX_EXPR, .guard = -1};
-    Branches branches = {.visits = 8 * seq->n};
+    Function *trial = function_new(f->inputs, f->outputs);
+    if (!trial) return NULL;
+    memcpy(trial->domain, f->domain, 2 * f->inputs * sizeof(double));
+    memcpy(trial->range, f->range, 2 * f->outputs * sizeof(double));
+    Compiler c = {.inputs = f->inputs, .domain = f->domain, .limit = MAX_EXPR};
+    Branches branches = {.visits = 8 * steps};
     Expr input = expression(INPUT, -1, -1, -1, 0, NO_BOUND, false);
     Stack outputs = {0};
     bool ok = true;
     for (int i = 0; i < f->inputs; ++i) ok = ok && node(&c, input) == i;
     for (int i = 0; ok && i < count; ++i) {
-        int end = i + 1 == count ? seq->n : f->out[i + 1];
+        int end = i + 1 == count ? steps : f->out[i + 1];
         Stack s = {.n = f->inputs};
         for (int j = 0; j < s.n; ++j) s.v[j] = j;
-        ok = paths(&c, seq->v, f->out[i], end, &s, &branches, 0) && s.n == f->outputs / count;
-        for (int j = 0; ok && j < s.n; ++j) ok = push(&outputs, s.v[j]);
+        int parts = f->outputs / count;
+        ok = paths(&c, code, f->out[i], end, &s, &branches, 0) && s.n >= parts;
+        for (int j = 0; ok && j < parts; ++j) ok = push(&outputs, s.v[s.n - parts + j]);
     }
     if (ok) ok = schedule(&c, &outputs, trial);
     mem_free(c.e);
-    if (!ok) {
-        function_drop(trial);
-        return false;
-    }
-    *f = *trial;
-    mem_free(trial);
-    return true;
+    if (ok) return trial;
+    function_drop(trial);
+    return NULL;
 }
 
-static bool dynamic_program(Function *f, const Bytes *code, int count)
+static bool dynamic_program(Function **program, const Bytes *code, int count)
 {
-    Sequence seq = {0};
+    Function *f = *program;
+    Buffer steps = {0};
     for (int i = 0; i < count; ++i) {
-        Lexer lex = lexer(code[i]);
-        f->out[i] = seq.n;
-        if (token(&lex).kind != PROC || !branch_program(&seq, &lex, 0) || token(&lex).kind != END) {
-            mem_free(seq.v);
+        f->out[i] = (int)(steps.len / sizeof(Step));
+        if (!calc_parse(&steps, code[i])) {
+            discard(&steps);
             return false;
         }
     }
-    if (compile_paths(f, &seq, count)) {
-        mem_free(seq.v);
+    Step *step = (Step *)(void *)steps.data;
+    int length = (int)(steps.len / sizeof *step);
+    Function *tape = compile_paths(f, step, length, count);
+    if (tape) {
+        discard(&steps);
+        function_drop(f);
+        *program = tape;
         return true;
     }
-    f->dynamic = seq.v;
+    f->dynamic = step;
+    f->count = length;
     f->programs = count;
     f->kind = DYNAMIC;
     f->regs = f->inputs;
-    f->count = seq.n;
     return true;
 }
 
 static bool apply(Code op, Value a, Value b, Value *out)
 {
-    double x = a.n, y = b.n, z;
-    Type type = REAL_VALUE;
-    if (op == EQ || op == NE) {
-        bool equal = (a.type == BOOL_VALUE) == (b.type == BOOL_VALUE) && x == y;
-        *out = (Value){equal == (op == EQ), BOOL_VALUE};
-        return true;
-    }
-    if (a.type == BOOL_VALUE || b.type == BOOL_VALUE) {
-        if (a.type != b.type) return false;
-        if (op == NOT) z = !x;
-        else if (op == UAND) z = x && y;
-        else if (op == UOR) z = x || y;
-        else if (op == UXOR) z = x != y;
-        else return false;
-        *out = (Value){z, BOOL_VALUE};
-        return true;
-    }
-
+    const double x = a.n, y = b.n;
+    const bool both = a.boolean && b.boolean;
+    double z;
+    bool boolean = false;
     switch (op) {
-    case ADD:
-    case SUB:
-    case MUL:
-        z = op == ADD ? x + y : op == SUB ? x - y : x * y;
-        if (a.type == INT_VALUE && b.type == INT_VALUE && exact_integer(z)) type = INT_VALUE;
-        break;
-    case DIV:
-        if (y == 0) return false;
-        z = x / y;
-        break;
-    case POWER: z = pow(x, y); break;
-    case ATAN: z = ps_atan(x, y); break;
-    case IDIV:
-    case UREM:
-    case UAND:
-    case UOR:
-    case UXOR:
-    case NOT:
-    case SHIFT:
-        if (a.type != INT_VALUE || b.type != INT_VALUE || !int_result(op, x, y, &z)) return false;
-        type = INT_VALUE;
-        break;
-    case NEG:
-    case ABS:
-        z = op == NEG ? -x : fabs(x);
-        if (a.type == INT_VALUE && exact_integer(z)) type = INT_VALUE;
-        break;
-    case CEIL:
-        z = ceil(x);
-        type = a.type;
-        break;
-    case FLOOR:
-        z = floor(x);
-        type = a.type;
-        break;
-    case ROUND:
-        z = ps_round(x);
-        type = a.type;
-        break;
-    case TRUNC:
-        z = trunc(x);
-        type = a.type;
-        break;
+    case ADD: z = x + y; break;
+    case SUB: z = x - y; break;
+    case MUL: z = x * y; break;
+    case DIV: z = x / y; break;
+    case POWER: z = calc_power(x, y); break;
+    case ATAN: z = calc_atan(x, y); break;
+    case IDIV: z = calc_divide(x, y); break;
+    case UREM: z = calc_modulo(x, y); break;
+    case SHIFT: z = calc_shift(x, y); break;
+    case NEG: z = -x; break;
+    case ABS: z = fabs(x); break;
+    case CEIL: z = ceil(x); break;
+    case FLOOR: z = floor(x); break;
+    case ROUND: z = calc_round(x); break;
+    case TRUNC: z = trunc(x); break;
+    case TO_UINT: z = calc_whole(x); break;
     case SQRT: z = sqrt(x); break;
-    case LN: z = log(x); break;
+    case LN: z = calc_log(x); break;
     case LOG10: z = log10(x); break;
     case SIN:
-    case COS: z = trig_scalar(x, op == COS); break;
-    case TO_UINT:
-        z = trunc(x);
-        if (!integer(z)) return false;
-        type = INT_VALUE;
-        break;
-    case TO_REAL: z = x; break;
-    case LT:
-        z = x < y;
-        type = BOOL_VALUE;
-        break;
-    case LE:
-        z = x <= y;
-        type = BOOL_VALUE;
-        break;
-    case GT:
-        z = x > y;
-        type = BOOL_VALUE;
-        break;
-    case GE:
-        z = x >= y;
-        type = BOOL_VALUE;
-        break;
+    case COS: z = calc_sine(x, op == COS); break;
+    case TO_REAL: *out = a; return true;
+    case UAND: z = both ? x && y : calc_signed(calc_bits(x) & calc_bits(y)); break;
+    case UOR: z = both ? x || y : calc_signed(calc_bits(x) | calc_bits(y)); break;
+    case UXOR: z = both ? x != y : calc_signed(calc_bits(x) ^ calc_bits(y)); break;
+    case NOT: z = both ? !x : calc_signed(~calc_bits(x)); break;
+    case EQ: z = a.boolean == b.boolean && x == y; break;
+    case NE: z = a.boolean != b.boolean || x != y; break;
+    case LT: z = calc_less(x, y); break;
+    case LE: z = x <= y; break;
+    case GT: z = calc_less(y, x); break;
+    case GE: z = x >= y; break;
     default: return false;
     }
-    if (!isfinite(z)) return false;
-    *out = (Value){type == INT_VALUE && z == 0 ? 0 : z, type};
+    if (op == UAND || op == UOR || op == UXOR || op == NOT) boolean = both;
+    else if (op >= EQ && op <= GE) boolean = true;
+    *out = (Value){z, boolean};
     return true;
 }
 
 static bool interpret(const Function *f, Registers *bank, int lane, double *out)
 {
-    Value stack[STACK_LIMIT];
-    const Step *code = f->dynamic;
+    double in[CHANNELS];
     int m = f->outputs / f->programs;
-    for (int part = 0; part < f->programs; ++part) {
-        int n = f->inputs;
-        for (int k = 0; k < n; ++k) stack[k] = (Value){bank[k].data.f[lane], REAL_VALUE};
-        int pc = f->out[part], end = part + 1 == f->programs ? f->count : f->out[part + 1];
-        while (pc < end) {
-            Step s = code[pc++];
-            Code op = s.op;
-            if (op == JUMP) {
-                pc = s.target;
-                continue;
-            }
-            if (op == NUM || op == TRUE_ || op == FALSE_) {
-                if (n == STACK_LIMIT) return false;
-                stack[n++] = op == NUM ? (Value){s.num, s.target && integer(s.num) ? INT_VALUE : REAL_VALUE}
-                                       : (Value){op == TRUE_, BOOL_VALUE};
-                continue;
-            }
-            if (!n) return false;
-            Value b = stack[n - 1];
-            switch (op) {
-            case DUP:
-                if (n == STACK_LIMIT) return false;
-                stack[n++] = b;
-                break;
-            case EXCH:
-                if (n < 2) return false;
-                stack[n - 1] = stack[n - 2];
-                stack[n - 2] = b;
-                break;
-            case POP: --n; break;
-            case COPY:
-            case INDEX: {
-                --n;
-                if (b.type != INT_VALUE || b.n < 0 || b.n > n) return false;
-                int k = (int)b.n;
-                if (op == INDEX) {
-                    if (k == n) return false;
-                    stack[n] = stack[n - k - 1];
-                    ++n;
-                } else {
-                    if (k > STACK_LIMIT - n) return false;
-                    memcpy(stack + n, stack + n - k, (size_t)k * sizeof(Value));
-                    n += k;
-                }
-                break;
-            }
-            case ROLL: {
-                if (n < 2 || b.type != INT_VALUE || stack[n - 2].type != INT_VALUE) return false;
-                n -= 2;
-                if (stack[n].n < 0 || stack[n].n > n) return false;
-                int k = (int)stack[n].n;
-                if (k < 2) break;
-                int j = ((int)((int64_t)b.n % k) + k) % k;
-                Value tmp[STACK_LIMIT];
-                memcpy(tmp, stack + n - k, (size_t)k * sizeof(Value));
-                for (int h = 0; h < k; ++h) stack[n - k + (h + j) % k] = tmp[h];
-                break;
-            }
-            case JFALSE:
-                if (b.type != BOOL_VALUE) return false;
-                --n;
-                if (!b.n) pc = s.target;
-                break;
-            default:
-                n -= !one_operand(op);
-                if (n < 1 || !apply(op, stack[n - 1], b, stack + n - 1)) return false;
-            }
-        }
-        if (n != m) return false;
-        for (int k = 0; k < m; ++k) {
-            if (stack[k].type == BOOL_VALUE) return false;
-            int channel = part * m + k;
-            out[channel] = clamp(stack[k].n, f->range + 2 * channel);
-        }
+    for (int k = 0; k < f->inputs; ++k) in[k] = bank[k].data.f[lane];
+    for (int i = 0; i < f->programs; ++i) {
+        int end = i + 1 == f->programs ? f->count : f->out[i + 1];
+        if (!calc_run(f->dynamic, f->out[i], end, in, f->inputs, out + i * m, m)) return false;
     }
+    for (int k = 0; k < f->outputs; ++k) out[k] = clamp(out[k], f->range + 2 * k);
     return true;
 }
 
@@ -4163,7 +3782,7 @@ static bool misses(const Harmonics *h, double x, double y, double radius)
     double v = 1, err = 0;
     for (int i = 0; i < h->count; ++i) {
         double f = h->scale[i];
-        v *= trig_scalar((h->y[i] ? y : x) * f, h->cosine[i]);
+        v *= calc_sine((h->y[i] ? y : x) * f, h->cosine[i]);
         // |angle| <= 2^26 degrees. The slack covers rounding the
         // products and degree reduction, the polynomial and the test.
         err += .018 * fabs(f) * radius + 0x1p-22;
@@ -4348,8 +3967,8 @@ static void harmonic_events(const Harmonics *h, const Quadratic *q, Registers *v
         for (int j = 0; j < ANGLES && i + j < n; ++j) {
             if (gaps[j] < -.002) continue;
             if (gaps[j] <= .002) {
-                double z = trig_scalar(u[i + j] * h->scale[0], h->cosine[0]);
-                if (h->count == 2) z *= trig_scalar(w[i + j] * h->scale[1], h->cosine[1]);
+                double z = calc_sine(u[i + j] * h->scale[0], h->cosine[0]);
+                if (h->count == 2) z *= calc_sine(w[i + j] * h->scale[1], h->cosine[1]);
                 if (z == h->level ? !h->inclusive : (z < h->level) != h->below) continue;
             }
             stop_event(q, v, e, i + j);
@@ -4665,7 +4284,7 @@ static bool paired(const Instruction *op, int length, Registers *bank, Registers
             bool pass = x * x + y * y < r[lane];
             if (pass) {
                 double value = 1;
-                for (int k = 0; k < h.count; ++k) value *= trig_scalar((h.y[k] ? y : x) * h.scale[k], h.cosine[k]);
+                for (int k = 0; k < h.count; ++k) value *= calc_sine((h.y[k] ? y : x) * h.scale[k], h.cosine[k]);
                 pass = value == h.level ? !h.inclusive : (value < h.level) != h.below;
             }
             o.sx[lane] = dense[u.t].data.f[i];
@@ -4996,16 +4615,16 @@ static inline void increment(const Instruction *op, double *d, const double *x, 
             b = t;
         }
 #if defined(__AVX2__)
-        Angles selected = _mm256_blendv_pd(c, c + k, _mm256_cmp_pd(a, b, _CMP_LT_OQ));
+        Angles selected = _mm256_blendv_pd(c + k, c, _mm256_cmp_pd(a, b, _CMP_GE_OQ));
 #else
-        Angles selected = vbslq_f64(vcltq_f64(a, b), c + k, c);
+        Angles selected = vbslq_f64(vcgeq_f64(a, b), c, c + k);
 #endif
         memcpy(d + i, &selected, sizeof selected);
     }
 #endif
     for (; i < count; ++i) {
         double a = absolute ? fabs(x[i]) : x[i], b = fixed ? threshold : y[i];
-        d[i] = (op->shift ? a > b : a < b) ? z[i] + k : z[i];
+        d[i] = (op->shift ? calc_less(b, a) : calc_less(a, b)) ? z[i] + k : z[i];
     }
 }
 
@@ -5140,6 +4759,19 @@ static void real_pass(const Instruction *op, Registers *bank, int count)
 #undef EACH
 }
 
+// The quotient of integers below 2^52 keeps a distance from the next integer
+// that no rounding can cross, so its whole part is exact, and so is the rest.
+static void remainders(double *restrict d, const double *a, const double *b, int count)
+{
+    int large = 0;
+    for (int i = 0; i < count; ++i) {
+        double x = trunc(a[i]), y = trunc(b[i]);
+        d[i] = fabs(y) > 0 ? x - trunc(x / y) * y : 0;
+        large += !(fabs(x) < 0x1p52 && fabs(y) <= DBL_MAX);
+    }
+    for (int i = 0; large && i < count; ++i) d[i] = calc_modulo(a[i], b[i]);
+}
+
 static bool run(const Instruction *code, int length, Registers *bank, int count, Registers *scratch)
 {
     for (int pc = 0; pc < length; ++pc) {
@@ -5192,26 +4824,18 @@ static bool run(const Instruction *code, int length, Registers *bank, int count,
         case NEG: FLOAT_LOOP(-A); break;
         case ABS: FLOAT_LOOP(fabs(A)); break;
         case SQRT: FLOAT_LOOP(sqrt(A)); break;
-        case POWER: FLOAT_LOOP(pow(A, B)); break;
-        case ATAN: FLOAT_LOOP(ps_atan(A, B)); break;
+        case POWER: FLOAT_LOOP(calc_power(A, B)); break;
+        case ATAN: FLOAT_LOOP(calc_atan(A, B)); break;
         case BAND: FLOAT_LOOP(A != 0 && B != 0); break;
         case BOR: FLOAT_LOOP(A != 0 || B != 0); break;
         case BXOR: FLOAT_LOOP(A != B); break;
-        case IDIV:
-        case REM:
-        case IAND:
-        case IOR:
-        case IXOR:
-        case INOT:
-        case SHIFT:
-            for (int i = 0; i < count; ++i) {
-                if (op->guarded && !c->f[i]) {
-                    d->f[i] = 0;
-                    continue;
-                }
-                if (!int_result((Code)op->op, A, op->op == INOT ? 0 : B, d->f + i)) return false;
-            }
-            break;
+        case IDIV: FLOAT_LOOP(calc_divide(A, B)); break;
+        case REM: remainders(d->f, a->f, b->f, count); break;
+        case IAND: FLOAT_LOOP(calc_signed(calc_bits(A) & calc_bits(B))); break;
+        case IOR: FLOAT_LOOP(calc_signed(calc_bits(A) | calc_bits(B))); break;
+        case IXOR: FLOAT_LOOP(calc_signed(calc_bits(A) ^ calc_bits(B))); break;
+        case INOT: FLOAT_LOOP(calc_signed(~calc_bits(A))); break;
+        case SHIFT: FLOAT_LOOP(calc_shift(A, B)); break;
         case LN: logarithms(d->f, a->f, count); break;
         case LOG10: FLOAT_LOOP(log10(A)); break;
         case SIN: trig(d->f, a->f, count, false); break;
@@ -5219,22 +4843,13 @@ static bool run(const Instruction *code, int length, Registers *bank, int count,
         case FLOOR: FLOAT_LOOP(floor(A)); break;
         case CEIL: FLOAT_LOOP(ceil(A)); break;
         case TRUNC: FLOAT_LOOP(trunc(A)); break;
-        case CVI:
-            for (int i = 0; i < count; ++i) {
-                double val = trunc(A);
-                if (!(val >= INT32_MIN && val <= INT32_MAX)) {
-                    if (!op->guarded || c->f[i]) return false;
-                    val = 0;
-                }
-                d->f[i] = (int32_t)val;
-            }
-            break;
-        case ROUND: FLOAT_LOOP(ps_round(A)); break;
+        case CVI: FLOAT_LOOP(calc_whole(A)); break;
+        case ROUND: FLOAT_LOOP(calc_round(A)); break;
         case EQ: FLOAT_LOOP(A == B); break;
         case NE: FLOAT_LOOP(A != B); break;
-        case LT: FLOAT_LOOP(A < B); break;
+        case LT: FLOAT_LOOP(calc_less(A, B)); break;
         case LE: FLOAT_LOOP(A <= B); break;
-        case GT: FLOAT_LOOP(A > B); break;
+        case GT: FLOAT_LOOP(calc_less(B, A)); break;
         case GE: FLOAT_LOOP(A >= B); break;
         case NOT: FLOAT_LOOP(A == 0); break;
         case CHOOSE: FLOAT_LOOP(c->f[i] != 0 ? A : B); break;
@@ -5288,9 +4903,11 @@ static double lerp(const double *v, double t)
     return v[0] + (v[1] - v[0]) * t;
 }
 
+// Nothing of an interval without length.
 static double fraction(const double *v, double x)
 {
     double span = v[1] - v[0];
+    if (!(span > 0)) return 0;
     if (!isfinite(span)) return (x * .5 - v[0] * .5) / (v[1] * .5 - v[0] * .5);
     return (x - v[0]) / span;
 }
@@ -5400,7 +5017,6 @@ static bool sample_point(const Function *f, const double *const *in, int i, doub
         const double *dec = f->decode + 2 * j;
         double t = sums[j] / max;
         double val = t >= 0 && t <= 1 ? lerp(dec, t) : dec[0] + t * (dec[1] - dec[0]);
-        if (!isfinite(val)) return false;
         out[j] = clamp(val, f->range + 2 * j);
     }
     return true;
@@ -5475,7 +5091,6 @@ static bool batch(const Function *f, Registers *bank, const double *const *in, i
             double t = f->power == 1 ? x : pow(x, f->power);
             for (int j = 0; j < f->outputs; ++j) {
                 double y = f->c0[j] + t * (f->c1[j] - f->c0[j]);
-                if (!isfinite(y)) return false;
                 out[i * stride + j] = clamp(y, f->range + 2 * j);
             }
         }
@@ -5493,45 +5108,14 @@ static bool batch(const Function *f, Registers *bank, const double *const *in, i
     int map[FUNC_LANES], cut = count >= 16 ? f->cut : 0;
     int unique = tape_run(f, bank, count, cut, map);
     if (!unique) return false;
-    if (cut && f->outputs == 3 && stride == 3 && unique <= count / 2) {
-        // Clamp and validate each distinct projection only once.
-        double colors[FUNC_LANES][3];
-        for (int i = 0; i < unique; ++i) {
-            for (int j = 0; j < 3; ++j) {
-                double v = bank[f->out[j]].data.f[i];
-                if (!isfinite(v)) return false;
-                colors[i][j] = clamp(v, f->range + 2 * j);
-            }
-        }
-        for (int i = 0; i < count; ++i) memcpy(out + 3 * i, colors[map[i]], sizeof *colors);
-        return true;
+    for (int j = 0; j < f->outputs; ++j) {
+        const double *v = bank[f->out[j]].data.f, *range = f->range + 2 * j;
+        for (int i = 0; i < unique; ++i) out[i * stride + j] = clamp(v[i], range);
     }
-    for (int i = 0; i < count; ++i)
-        for (int j = 0; j < f->outputs; ++j) {
-            double v = bank[f->out[j]].data.f[cut ? map[i] : i];
-            if (!isfinite(v)) return false;
-            out[i * stride + j] = clamp(v, f->range + 2 * j);
-        }
+    // Spread the distinct results from the last one on. None moves down.
+    for (int i = count - 1; unique < count && i >= 0; --i)
+        for (int j = 0; j < f->outputs; ++j) out[i * stride + j] = out[map[i] * stride + j];
     return true;
-}
-
-static bool evaluate_n(const Function *f, Registers *bank, const double *const *in, int count, double *out)
-{
-    if (!f || !bank || count < 0 || count > FUNC_LANES) return false;
-    if (!count) return true;
-    if (!in || !out) return false;
-    for (int j = 0; j < f->inputs; ++j) {
-        if (!in[j]) return false;
-        for (int i = 0; i < count; ++i)
-            if (!isfinite(in[j][i])) return false;
-    }
-    return batch(f, bank, in, count, out, f->outputs);
-}
-
-bool evaluate(const Function *f, Registers *bank, const double *x, const double *y, int count, double (*rgb)[3])
-{
-    const double *in[] = {x, y};
-    return f && f->inputs <= 2 && f->outputs == 3 && evaluate_n(f, bank, in, count, (double *)rgb);
 }
 
 #ifdef SHORT_CHAINS
@@ -5539,14 +5123,12 @@ bool evaluate(const Function *f, Registers *bank, const double *x, const double 
 // packet boundary. Dispatch the expensive masked rounds once across
 // the whole row fragment. Ordinary operators, including odd reductions,
 // keep their original group size, register layout and evaluation order.
-static bool strip(const Function *f, Registers *bank, const double *x, const double *y, int n, float (*out)[4])
+static bool strip(const Function *f, Registers *bank, const double *const *in, int n, double *out, int stride)
 {
     int groups = (n + FUNC_LANES - 1) / FUNC_LANES;
-    for (int i = 0; i < n; ++i) {
-        Registers *r = bank + (i / FUNC_LANES) * f->regs;
-        r[0].data.f[i % FUNC_LANES] = clamp(x[i], f->domain);
-        r[1].data.f[i % FUNC_LANES] = clamp(y[i], f->domain + 2);
-    }
+    for (int k = 0; k < f->inputs; ++k)
+        for (int i = 0; i < n; ++i)
+            bank[i / FUNC_LANES * f->regs + k].data.f[i % FUNC_LANES] = clamp(in[k][i], f->domain + 2 * k);
     for (int pc = 0; pc < f->length;) {
         int start = pc;
         while (pc < f->length && (f->code[pc].op != CHAIN || f->code[pc].imm.chain->arithmetic != MASKED)) ++pc;
@@ -5559,71 +5141,54 @@ static bool strip(const Function *f, Registers *bank, const double *x, const dou
         }
         if (pc < f->length) chain_run(f->code + pc++, bank, n, f->regs);
     }
-    for (int i = 0; i < n; ++i) {
-        Registers *r = bank + (i / FUNC_LANES) * f->regs;
-        for (int j = 0; j < 3; ++j) {
-            double v = r[f->out[j]].data.f[i % FUNC_LANES];
-            if (!isfinite(v)) return false;
-            out[i][j] = (float)clamp(v, f->range + 2 * j);
-        }
-        out[i][3] = 1;
-    }
+    for (int j = 0; j < f->outputs; ++j)
+        for (int i = 0; i < n; ++i)
+            out[i * stride + j] =
+                clamp(bank[i / FUNC_LANES * f->regs + f->out[j]].data.f[i % FUNC_LANES], f->range + 2 * j);
     return true;
 }
 #endif
+
+bool evaluate_n(const Function *f, Registers *bank, const double *const *in, int count, double *out, int stride)
+{
+    if (!f || !bank) return false;
+    const double *part[CHANNELS];
+    for (int i = 0, n; i < count; i += n) {
+        n = count - i;
+        for (int k = 0; k < f->inputs; ++k) part[k] = in[k] + i;
+#ifdef SHORT_CHAINS
+        if (f->wide && n > FUNC_LANES) {
+            if (n > STRIP_BANKS * FUNC_LANES) n = STRIP_BANKS * FUNC_LANES;
+            if (!strip(f, bank, part, n, out + (size_t)i * stride, stride)) return false;
+            continue;
+        }
+#endif
+        if (n > FUNC_LANES) n = FUNC_LANES;
+        if (!batch(f, bank, part, n, out + (size_t)i * stride, stride)) return false;
+    }
+    return true;
+}
+
+bool evaluate(const Function *f, Registers *bank, const double *x, const double *y, int count, double (*rgb)[3])
+{
+    const double *in[] = {x, y};
+    return f && f->inputs <= 2 && f->outputs == 3 && evaluate_n(f, bank, in, count, (double *)rgb, 3);
+}
 
 // Only the shading caller knows the device and local transforms. Use
 // its final, rounded coordinates directly, including in wide batches.
 bool function_row(const Function *f, Registers *bank, const double *u, const double *v, int count, float (*out)[4])
 {
-    if (!f || f->inputs != 2 || f->outputs != 3 || !bank || !out || !u || !v || count <= 0) return false;
-    if (f->kind != TAPE) {
-        double rgb[FUNC_LANES][3];
-        for (int i = 0; i < count;) {
-            int n = count - i < FUNC_LANES ? count - i : FUNC_LANES;
-            const double *in[] = {u + i, v + i};
-            if (!batch(f, bank, in, n, (double *)rgb, 3)) return false;
-            for (int j = 0; j < n; ++j) {
-                for (int k = 0; k < 3; ++k) out[i + j][k] = (float)clamp(rgb[j][k], (double[]){0, 1});
-                out[i + j][3] = 1;
-            }
-            i += n;
+    enum { CHUNK = 4 * FUNC_LANES };
+    double rgb[CHUNK][3];
+    if (!f || f->inputs != 2 || f->outputs != 3) return false;
+    for (int i = 0, n; i < count; i += n) {
+        n = count - i < CHUNK ? count - i : CHUNK;
+        if (!evaluate_n(f, bank, (const double *[]){u + i, v + i}, n, rgb[0], 3)) return false;
+        for (int j = 0; j < n; ++j) {
+            for (int k = 0; k < 3; ++k) out[i + j][k] = (float)calc_limit(rgb[j][k], 0, 1);
+            out[i + j][3] = 1;
         }
-        return true;
-    }
-    for (int j = 0; j < 3; ++j)
-        if (f->range[2 * j] < 0 || f->range[2 * j + 1] > 1) return false;
-#ifdef SHORT_CHAINS
-    if (f->wide && count > FUNC_LANES && count <= STRIP_BANKS * FUNC_LANES) return strip(f, bank, u, v, count, out);
-#endif
-    double *sx = bank[0].data.f, *sy = bank[1].data.f;
-    while (count > 0) {
-        int n = count < FUNC_LANES ? count : FUNC_LANES;
-        for (int i = 0; i < n; ++i) {
-            sx[i] = clamp(u[i], f->domain);
-            sy[i] = clamp(v[i], f->domain + 2);
-        }
-        // Convert once per distinct result, directly to the compositor's
-        // four-float pixel. Only the repeated palette needs a copy.
-        int index[FUNC_LANES], cut = n >= 16 ? f->cut : 0;
-        int unique = tape_run(f, bank, n, cut, index);
-        if (!unique) return false;
-        float palette[FUNC_LANES][4];
-        float (*dst)[4] = unique < n ? palette : out;
-        for (int i = 0; i < unique; ++i) {
-            for (int j = 0; j < 3; ++j) {
-                double z = bank[f->out[j]].data.f[i];
-                if (!isfinite(z)) return false;
-                dst[i][j] = (float)clamp(z, f->range + 2 * j);
-            }
-            dst[i][3] = 1;
-        }
-        if (unique < n)
-            for (int i = 0; i < n; ++i) memcpy(out + i, palette + index[i], sizeof *out);
-        out += n;
-        u += n;
-        v += n;
-        count -= n;
     }
     return true;
 }

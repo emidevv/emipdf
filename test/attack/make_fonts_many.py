@@ -1,8 +1,8 @@
-"""4,000 fonts, each with an encoding of its own, 20 times one letter of each."""
+"""20,000 fonts, each with an encoding of its own, 20 times one letter of each."""
 
 from pdf import *
 
-N = 4000
+N = 20000
 text = b"".join(b"/F%d 5 Tf (%d) Tj %s" % (k, k, b"0 -6 Td " if k % 40 == 39 else b"") for k in range(N))
 o = page(
     b"BT 14 TL 10 490 Td " + text * 20 + b" ET",

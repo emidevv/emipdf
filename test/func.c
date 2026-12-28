@@ -47,6 +47,7 @@ static int check_function(const char *s, int mode)
             break;
         case 3: CHECK(r[0] == a && r[1] == (b > 90000 ? b - 1 : b) && r[2] == 1); break;
         case 5: CHECK(r[0] == a * a && r[1] == (int)(b + 1) / 7 && r[2] == u % (v + 1)); break;
+        case 41: CHECK(r[0] == 0 && r[1] == 0 && r[2] == 1e20); break;
         case 6: CHECK(r[0] == 270 && r[1] == -4 && r[2] == 1); break;
         case 7: CHECK(r[0] == 0 && r[1] == 0 && r[2] == -2147483648.); break;
         case 8: CHECK(r[0] == -3 && r[1] == 8 && r[2] == 8); break;
@@ -366,7 +367,8 @@ static int check_quadratic(void)
 }
 
 // Identical tests can safely resume at the same stack height. Two
-// different coordinates or thresholds must still be checked separately.
+// different coordinates or thresholds must still be checked separately:
+// a point can leave one more value then, below the results.
 static int check_paths(void)
 {
     static const char *program[] = {"{ dup .5 ge {2} {1} ifelse copy dup .5 ge {mul} if }",
@@ -386,11 +388,17 @@ static int check_paths(void)
         Registers *bank = registers_new(f);
         CHECK(bank && evaluate(f, bank, x, y, 2, out));
         CHECK(out[0][2] == (j == 3 ? 1 : y[0]) && out[1][2] == (j == 3 ? 1 : x[1] * y[1]));
-        if (j == 1 || j == 2 || j == 5 || j == 6) CHECK(!evaluate(f, bank, x, y, 4, out));
-        else CHECK(evaluate(f, bank, x, y, 4, out));
+        CHECK(evaluate(f, bank, x, y, 4, out));
+        CHECK(j == 3 || (out[2][2] == y[2] && out[3][2] == y[3]));
         registers_drop(bank);
         function_drop(f);
     }
+    // Two results where there should be three, but not for the first point.
+    Function *f = compile("{ 1 index .5 ge {pop} if dup }");
+    Registers *bank = registers_new(f);
+    CHECK(bank && evaluate(f, bank, x, y, 1, out) && out[0][2] == y[0] && !evaluate(f, bank, x, y, 4, out));
+    registers_drop(bank);
+    function_drop(f);
     return 0;
 }
 
@@ -507,16 +515,9 @@ int main(void)
                           "dup cvi 11 mod 5 sub dup 0 ne {23 exch mod} {pop 0} ifelse "
                           "abs cvi 2 mod 1 eq {add .5 mul} if exch pop 2 copy sub abs}",
                           40));
-    Function *bad = compile("{pop cvi dup 0 eq {4 exch idiv} if 1 2}");
-    CHECK(bad);
-    Registers *reg = registers_new(bad);
-    double x = 0, rgb[1][3];
-    CHECK(reg && !evaluate(bad, reg, &x, &x, 1, rgb));
-    registers_drop(reg);
-    function_drop(bad);
+    // Dividing by zero gives zero, and what follows the program is not read.
+    CHECK(!check_function("{0 1 index mul mod exch 0 mul cvi 4 exch idiv 7 0 div} 1 pop", 41));
     CHECK(!compile("{pop pop pop}"));
-    CHECK(!compile("{2 copy gt { pop } if 0}"));
-    CHECK(!compile("{cvi 0 mod 1}"));
     CHECK(!compile("{3 -5 roll 0}"));
     CHECK(!mem_used());
     puts("Calculator function checks passed");

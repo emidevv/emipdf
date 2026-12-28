@@ -2,6 +2,7 @@
 #include "coverage.h"
 #include "rect.h"
 #include <stdatomic.h>
+#include <limits.h>
 #include <string.h>
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -422,6 +423,191 @@ void cells_lines(Cells *c, const Line *v, const float *turns, int n, Point origi
     cells_open(c, b, &ink);
     for (int i = 0; i < n; ++i)
         add_edge(c, &in, v[i].x + ox, v[i].y + oy, v[i].to + ox, v[i].end + oy, turns ? turns[i] : 1);
+}
+
+// ---- Shares of the pixels of a mark --------------------------------------
+bool cover_begin(Cover *c, int w, int h)
+{
+    // An edge can also touch the pixel behind the last one, and the one after that.
+    const int stride = (w + 2 + BLOCK - 1) & -BLOCK;
+    const size_t floats = (size_t)stride * (size_t)h, runs = floats / BLOCK;
+    if (c->floats < floats) {
+        mem_free(c->share);
+        c->share = mem_zero(floats, sizeof *c->share);
+        c->floats = c->share ? floats : 0;
+    }
+    if (c->runs < runs) {
+        mem_free(c->run);
+        mem_free(c->touched);
+        c->run = mem_new(2 * runs, sizeof *c->run);
+        c->touched = mem_zero(runs, 1);
+        c->runs = c->run && c->touched ? runs : 0;
+    }
+    c->part = c->run + c->runs;
+    if (c->rows < h) {
+        mem_free(c->end);
+        c->end = mem_new((size_t)h, sizeof *c->end);
+        c->rows = c->end ? h : 0;
+    }
+    if (!c->floats || !c->runs || !c->rows) return false;
+    c->stride = stride;
+    c->w = w;
+    c->h = h;
+    memset(c->end, 0, (size_t)h * sizeof *c->end);
+    return true;
+}
+void cover_free(Cover *c)
+{
+    mem_free(c->share);
+    mem_free(c->run);
+    mem_free(c->touched);
+    mem_free(c->end);
+    *c = (Cover){0};
+}
+void cover_end(Cover *c)
+{
+    for (int y = 0, i = 0; y < c->h; ++y)
+        for (; i < c->end[y]; ++i)
+            if (!c->run[i].full)
+                memset(c->share + (size_t)y * c->stride + c->run[i].from, 0,
+                       (size_t)(c->run[i].to - c->run[i].from) * sizeof *c->share);
+}
+
+// Blocks behind those of the row that begins at first.
+static inline int add_run(Run *run, int n, int first, int from, int to, bool full)
+{
+    if (n > first && run[n - 1].to == from && run[n - 1].full == full) {
+        run[n - 1].to = to;
+        return n;
+    }
+    run[n] = (Run){from, to, full};
+    return n + 1;
+}
+
+// Sum up what the edges have left in a row. They have only been in some parts of it, and in other blocks all is as the
+// pixel before.
+static int sum_row(float *cell, const Run *part, int parts, int w, Run *run, int n)
+{
+    const float least = 1.f / 2048, most = .99999f;
+    const int first = n;
+    float sum = 0;
+    for (int k = 0; k < parts; ++k) {
+        for (int i = part[k].from; i < part[k].to; i += BLOCK) {
+            uint64_t any[BLOCK / 2];
+            memcpy(any, cell + i, sizeof any);
+            if (i >= w) memset(cell + i, 0, BLOCK * sizeof *cell);
+            else if (any[0] | any[1] | any[2] | any[3]) {
+                for (int j = 0; j < BLOCK; ++j) {
+                    sum += cell[i + j];
+                    cell[i + j] = sum < least ? 0 : sum < most ? sum : 1;
+                }
+                n = add_run(run, n, first, i, i + BLOCK, false);
+            } else if (sum >= least) {
+                for (int j = 0; j < BLOCK && sum < most; ++j) cell[i + j] = sum;
+                n = add_run(run, n, first, i, i + BLOCK, sum >= most);
+            }
+        }
+        if (k + 1 == parts || sum < least) continue;
+        const int from = part[k].to, to = part[k + 1].from < w ? part[k + 1].from : w;
+        for (int i = from; i < to && sum < most; ++i) cell[i] = sum;
+        n = add_run(run, n, first, from, to, sum >= most);
+    }
+    return n;
+}
+
+void cover_lines(Cover *c, const Line *v, const float *turns, int n, Point origin, Box box, bool beyond, int x, int y)
+{
+    Box b = intersect(box, (Box){x, y, x + c->w, y + c->h});
+    if (!nonempty(b)) return;
+    const float ox = (float)(origin.x - x), oy = (float)(origin.y - y);
+    Limits in = {(float)(b.y0 - y), (float)(b.y1 - y), (float)(b.x0 - x), (float)(b.x1 - x), true};
+    const Cells cells = {.cell = c->share, .stride = c->stride};
+    const int blocks = c->stride / BLOCK;
+    int first = blocks, last = 0, parts = 0, runs = 0;
+    for (int i = 0; i < n; ++i) {
+        Line e = v[i];
+        const float low = fminf(e.y, e.end) + oy, high = fmaxf(e.y, e.end) + oy;
+        if (!(low < in.bottom && high > in.top)) continue;
+        const float slope = (e.to - e.x) / (e.end - e.y), p = e.x + (fmaxf(low, in.top) - oy - e.y) * slope + ox,
+                    q = e.x + (fminf(high, in.bottom) - oy - e.y) * slope + ox, left = fminf(p, q), right = fmaxf(p, q);
+        in.sides = beyond || left < in.left || right > in.right;
+        add_edge(&cells, &in, e.x + ox, e.y + oy, e.to + ox, e.end + oy, turns ? turns[i] : 1);
+        // Which blocks does it come to in these rows?
+        const int from = (int)fmaxf(in.left, fminf(left, in.right) - 1) / BLOCK,
+                  to = ((int)fminf(in.right, fmaxf(right, in.left) + 1) + 1) / BLOCK;
+        for (int k = from; k <= to && k < blocks; ++k) c->touched[k] = 1;
+        first = from < first ? from : first;
+        last = to > last ? to : last;
+    }
+    for (int k = first; k <= last && k < blocks; ++k) {
+        if (!c->touched[k]) continue;
+        c->touched[k] = 0;
+        parts = add_run(c->part, parts, 0, k * BLOCK, (k + 1) * BLOCK, false);
+    }
+    for (int k = 0; k < c->h; ++k)
+        c->end[k] = runs = sum_row(c->share + (size_t)k * c->stride, c->part, parts, c->w, c->run, runs);
+}
+
+void cover_box(Cover *c, Box box, int x, int y)
+{
+    const Box b = intersect(box, (Box){x, y, x + c->w, y + c->h});
+    int runs = 0;
+    if (!nonempty(b)) return;
+    // The blocks from one to the other lie between its sides.
+    const int from = ((int)floor(b.x0) - x) & -BLOCK, to = ((int)ceil(b.x1) - x + BLOCK - 1) & -BLOCK,
+              one = ((int)ceil(b.x0) - x + BLOCK - 1) & -BLOCK, other = ((int)floor(b.x1) - x) & -BLOCK;
+    for (int k = 0; k < c->h; c->end[k++] = runs) {
+        const double high = fmin(b.y1, y + k + 1.) - fmax(b.y0, y + k);
+        const bool full = high >= .99999 && one < other;
+        const int sides[][2] = {{from, full ? one : to}, {full ? other : to, to}}, first = runs;
+        float *row = c->share + (size_t)k * c->stride;
+        for (int s = 0; s < 2 && high > 0; ++s) {
+            for (int j = sides[s][0]; j < sides[s][1]; ++j)
+                row[j] = (float)(high * fmax(0, fmin(b.x1, x + j + 1.) - fmax(b.x0, x + j)));
+            if (sides[s][0] < sides[s][1]) runs = add_run(c->run, runs, first, sides[s][0], sides[s][1], false);
+            if (!s && full) runs = add_run(c->run, runs, first, one, other, true);
+        }
+    }
+}
+
+void cover_rows(Cover *c)
+{
+    int runs = 0;
+    for (int k = 0; k < c->h; ++k) {
+        float *row = c->share + (size_t)k * c->stride;
+        const int first = runs;
+        for (int i = 0; i < c->w; i += BLOCK) {
+            int some = 0, full = 0;
+            for (int j = i; j < i + BLOCK; ++j) {
+                some += row[j] > 0;
+                full += row[j] >= 1;
+            }
+            if (some) runs = add_run(c->run, runs, first, i, i + BLOCK, full == BLOCK);
+            if (full == BLOCK) memset(row + i, 0, BLOCK * sizeof *row);
+        }
+        c->end[k] = runs;
+    }
+}
+
+void cover_samples(Cover *c, const uint64_t *bits)
+{
+    int runs = 0;
+    for (int k = 0; k < c->h; ++k) {
+        float *row = c->share + (size_t)k * c->stride;
+        const int first = runs;
+        for (int i = 0; i < c->w; i += BLOCK, bits += BLOCK) {
+            uint64_t some = 0, all = ~UINT64_C(0);
+            for (int j = 0; j < BLOCK; ++j) {
+                some |= bits[j];
+                all &= bits[j];
+            }
+            if (!some) continue;
+            const bool full = !~all;
+            for (int j = 0; j < BLOCK && !full; ++j) row[i + j] = (float)__builtin_popcountll(bits[j]) * (1.f / 64);
+            runs = add_run(c->run, runs, first, i, i + BLOCK, full);
+        }
+        c->end[k] = runs;
+    }
 }
 
 // ---- Letters -------------------------------------------------------------
@@ -870,38 +1056,60 @@ bool cells_letter_bins(Cells *c, const Placed *op, Box clip, const LetterBins *b
     return true;
 }
 
-bool letters_apart(Arena *arena, Program *p)
+Draw *letter_fill(Arena *arena, const Draw *letters, const Written *w)
 {
-    if (p->apart) return true;
-    p->apart = true;
+    Draw *d = take(arena, 1, sizeof *d);
+    if (!d) return NULL;
+    *d = *letters;
+    d->kind = FILL;
+    d->letters = NULL;
+    d->path = w->stamp->path;
+    d->ctm = w->hand->m;
+    d->ctm.e = w->at.x;
+    d->ctm.f = w->at.y;
+    d->ink.color = w->hand->color;
+    d->ink.alpha = w->hand->alpha;
+    return d;
+}
+
+static bool crowded(const Program *p)
+{
+    int left = p->group && !p->knockout ? 4096 : INT_MAX;
+    for (const Draw *d = p->first; d; d = d->next)
+        for (const Letters *l = d->kind == LETTERS ? d->letters : NULL; l && left >= 0; l = l->next) left -= l->n;
+    return left < 0;
+}
+
+bool letters_within(Arena *arena, const Program *p, bool all)
+{
+    for (const Draw *d = p->first; d; d = d->next)
+        if ((d->child && !letters_apart(arena, d->child, all)) ||
+            (d->ink.pattern && !letters_apart(arena, d->ink.pattern, true)) ||
+            (d->ink.mask && !letters_apart(arena, d->ink.mask, all)))
+            return false;
+    return true;
+}
+
+bool letters_apart(Arena *arena, Program *p, bool all)
+{
+    if (p->apart > all) return true;
+    const bool keep = !all && !p->apart && crowded(p);
+    p->apart = 1 + all;
     Draw **link = &p->first;
     for (Draw *d = p->first, *next; d; d = next) {
         next = d->next;
-        for (const Letters *l = d->kind == LETTERS ? d->letters : NULL; l; l = l->next)
+        const bool split = d->kind == LETTERS && !keep;
+        for (const Letters *l = split ? d->letters : NULL; l; l = l->next)
             for (int i = 0; i < l->n; ++i) {
-                Draw *q = take(arena, 1, sizeof *q);
+                Draw *q = letter_fill(arena, d, l->v + i);
                 if (!q) return false;
-                const Hand *hand = l->v[i].hand;
-                *q = *d;
-                q->kind = FILL;
-                q->letters = NULL;
-                q->path = l->v[i].stamp->path;
-                q->ctm = hand->m;
-                q->ctm.e = l->v[i].at.x;
-                q->ctm.f = l->v[i].at.y;
-                q->ink.color = hand->color;
-                q->ink.alpha = hand->alpha;
                 *link = p->last = q;
                 link = &q->next;
             }
-        if (d->kind == LETTERS) continue;
+        if (split) continue;
         *link = p->last = d;
         link = &d->next;
-        if ((d->child && !letters_apart(arena, d->child)) ||
-            (d->ink.pattern && !letters_apart(arena, d->ink.pattern)) ||
-            (d->ink.mask && !letters_apart(arena, d->ink.mask)))
-            return false;
     }
     *link = NULL;
-    return true;
+    return letters_within(arena, p, all);
 }

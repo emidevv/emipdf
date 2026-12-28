@@ -69,7 +69,8 @@ static inline bool brief_number(const Byte **at, double *out)
     t = (t * 10 + (t >> 8)) & UINT64_C(0x00ff00ff00ff00ff);
     t = (t * 100 + (t >> 16)) & UINT64_C(0x0000ffff0000ffff);
     t = (t * 10000 + (t >> 32)) & UINT64_C(0xffffffff);
-    double v = (double)(int64_t)t / scale[after];
+    double v = (double)(int64_t)t;
+    if (after) v /= scale[after];
     memcpy(&t, &v, 8);
     t ^= minus << 63;
     memcpy(out, &t, 8);

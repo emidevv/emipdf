@@ -6,7 +6,7 @@
 // on which the set of covering strips is constant. A periodic primitive
 // integrates phase along the boundary of each such polygon without ever
 // expanding an unbounded sequence of dashes.
-enum { OVERLAPS = 32, SIDES = 48, SWITCHES = 1024, MAX_STRIPS = 262144 };
+enum { OVERLAPS = 32, SIDES = 48, SWITCHES = 1024, MAX_STRIPS = 262144, ROWS = 16 };
 typedef struct {
     double a, b, c;
 } Plane;
@@ -43,6 +43,7 @@ typedef struct {
     Strip *strips;
     Arena arena;
     int count, capacity;
+    int *near;  // for each thread the numbers of the strips that touch its rows
     ListAt *rows;
 } Work;
 typedef struct {
@@ -81,7 +82,7 @@ static bool append_strip(Work *w, const Placed *op, Box clip, Matrix inv, Point 
                          double phase)
 {
     const Draw *d = op->draw;
-    const Dash *dash = d->pen.dash;
+    const Dash *dash = own_dashes(op);
     Matrix m = op->ctm;
     double radius = d->pen.width * .5;
     Strip s = {.clip = clip,
@@ -183,7 +184,7 @@ static bool collapsed(Work *w, const Placed *op, Box clip, Matrix inv, Vertex *v
     if (!reserve_strip(w)) return false;
     Point t = sub(v[1].p, v[0].p);
     t = scale(t, 1 / hypot(t.x, t.y));
-    const Dash *dash = op->draw->pen.dash;
+    const Dash *dash = own_dashes(op);
     w->strips[w->count++] =
         (Strip){.vertices = hull,
                 .boundary = boundary,
@@ -280,7 +281,7 @@ static bool add_run(Work *w, const Placed *op, Box clip, Matrix inv, Vertex *v, 
     }
     n = used;
     if (n < 2) return true;
-    const Dash *dash = op->draw->pen.dash;
+    const Dash *dash = own_dashes(op);
     double phase = dash->phase / dash->period;
     bool hairline = !op->draw->pen.width;
     if (closed && n > 3 && !hairline) {
@@ -722,15 +723,13 @@ static bool mix_list(ListAt *l, int x, int y, Color bg)
 
 static Color backdrop(const Byte *p) { return (Color){p[0] / 255., p[1] / 255., p[2] / 255.}; }
 
-static bool scan(void *arg, int y, int slot)
+static bool scan(const Work *w, const int *near, int count, int y, ListAt *line)
 {
-    Work *w = arg;
     int width = w->im->w;
-    ListAt *line = w->rows + (size_t)width * slot;
     Byte *dst = w->im->data + (size_t)y * width * 3;
     for (int x = 0; x < width; ++x) line[x].n = 0;
-    for (int i = 0; i < w->count; ++i) {
-        const Strip *s = w->strips + i;
+    for (int i = 0; i < count; ++i) {
+        const Strip *s = w->strips + near[i];
         if (s->bounds.y0 >= y + 1 || s->bounds.y1 <= y) continue;
         double lo = INFINITY, hi = -INFINITY;
         const Point *points = s->vertices ? s->vertices : s->p;
@@ -768,6 +767,18 @@ static bool scan(void *arg, int y, int slot)
             dst[1] = channel(z.sum.g);
             dst[2] = channel(z.sum.b);
         }
+    return true;
+}
+
+static bool scan_rows(void *arg, int job, int slot)
+{
+    const Work *w = arg;
+    int *near = w->near + (size_t)w->count * slot, n = 0;
+    const int from = job * ROWS, to = from + ROWS < w->im->h ? from + ROWS : w->im->h;
+    for (int i = 0; i < w->count; ++i)
+        if (w->strips[i].bounds.y0 < to && w->strips[i].bounds.y1 > from) near[n++] = i;
+    for (int y = from; y < to; ++y)
+        if (!scan(w, near, n, y, w->rows + (size_t)w->im->w * slot)) return false;
     return true;
 }
 
@@ -1312,11 +1323,12 @@ static bool strip_layer(Pool *pool, Frame *im, const Placed *ops, int count, boo
         if (*done) ok = parallel(pool, (im->h + HATCH_ROWS - 1) / HATCH_ROWS, hatch_rows, &h);
         else ok = true;
     } else {
-        if (ok && (int64_t)w.count * im->h > INT64_C(250000000)) ok = false;
         if (ok) w.rows = mem_new((size_t)pool_threads(pool) * im->w, sizeof *w.rows);
-        ok = ok && w.rows && parallel(pool, im->h, scan, &w);
+        if (ok) w.near = mem_new((size_t)pool_threads(pool) * w.count + 1, sizeof *w.near);
+        ok = ok && w.rows && w.near && parallel(pool, (im->h + ROWS - 1) / ROWS, scan_rows, &w);
     }
     reset(&w.arena);
+    mem_free(w.near);
     mem_free(w.rows);
     mem_free(w.strips);
     return ok;
@@ -1341,14 +1353,53 @@ static int track_cmp(const void *p, const void *q)
     return (a->low > b->low) - (a->low < b->low);
 }
 
-// The last mark that shares its phase with this one, or -1.
-static bool find_mates(const Placed *ops, int count, int *mate)
+typedef struct {
+    uint64_t key;  // the same for the same line with the same dashes and ink
+    int again;     // the last one before this that is just the same, or -1
+    int mate;      // the last mark that shares its phase with this one, or -1
+} Line;
+
+static uint64_t hash(uint64_t key, const void *data, size_t n)
+{
+    for (const Byte *p = data; n >= 8; p += 8, n -= 8) {
+        uint64_t v;
+        memcpy(&v, p, 8);
+        key = (key ^ key >> 32 ^ v) * UINT64_C(0x9e3779b97f4a7c15);
+    }
+    return key;
+}
+
+static int line_cmp(const void *p, const void *q)
+{
+    const Line *a = *(Line *const *)p, *b = *(Line *const *)q;
+    return a->key != b->key ? (a->key < b->key ? -1 : 1) : (a > b) - (a < b);
+}
+
+static bool find_repeats(const Placed *ops, int count, Line *line)
+{
+    Line **by = mem_new((size_t)count, sizeof *by);
+    if (!by) return false;
+    for (int i = 0; i < count; ++i) {
+        const Draw *d = ops[i].draw;
+        const Dash *dash = own_dashes(ops + i);
+        uint64_t key = hash(hash((uint64_t)d->path.n, &ops[i].ctm, sizeof(Matrix)), &ops[i].bounds, sizeof(Box));
+        key = hash(hash(hash(key, &d->pen.width, 8), &d->ink.alpha, 8), &d->ink.color, sizeof(Color));
+        key = hash(hash(key, &dash->phase, 8), dash->lengths, (size_t)dash->n * 8);
+        for (int k = 0; k < d->path.n; ++k) key = hash(key ^ d->path.v[k].verb, &d->path.v[k].p, sizeof(Point));
+        line[i] = (Line){key, -1, -1};
+        by[i] = line + i;
+    }
+    qsort(by, (size_t)count, sizeof *by, line_cmp);
+    for (int i = 1; i < count; ++i)
+        if (by[i]->key == by[i - 1]->key) by[i]->again = (int)(by[i - 1] - line);
+    mem_free(by);
+    return true;
+}
+
+static bool find_mates(const Placed *ops, int count, Line *line)
 {
     size_t n = 0, cap = 0;
-    for (int i = 0; i < count; ++i) {
-        mate[i] = -1;
-        cap += (size_t)ops[i].draw->path.n;
-    }
+    for (int i = 0; i < count; ++i) cap += (size_t)ops[i].draw->path.n;
     Track *track = mem_new(cap, sizeof *track);
     if (!track) return false;
     for (int i = 0; i < count; ++i) {
@@ -1399,11 +1450,66 @@ static bool find_mates(const Placed *ops, int count, int *mate)
             const Track *a = track + i, *b = track + j;
             if (memcmp(a->key, b->key, sizeof a->key) || b->low >= a->high) break;
             if (!(least(a->to, b->to) - most(a->from, b->from) > 1e-6)) continue;
+            // A line that is painted again gets darker, like any other.
+            if (a->op != b->op && line[a->op].key == line[b->op].key) continue;
             int first = a->op < b->op ? a->op : b->op, last = a->op + b->op - first;
-            if (last > mate[first]) mate[first] = last;
+            if (last > line[first].mate) line[first].mate = last;
         }
     mem_free(track);
     return true;
+}
+
+// Do most pixels meet more strips than can be told apart, and is that a lot of work?
+static bool heaped(const Placed *ops, int count)
+{
+    double sum = 0;
+    Box all = {INFINITY, INFINITY, -INFINITY, -INFINITY};
+    for (int i = 0; i < count; ++i) {
+        const Draw *d = ops[i].draw;
+        const Matrix m = ops[i].ctm;
+        const Box b = ops[i].bounds;
+        const double r = d->pen.width ? .5 * d->pen.width * hypot(hypot(m.a, m.b), hypot(m.c, m.d)) : .5;
+        for (int k = 1; k < d->path.n; ++k) {
+            if (d->path.v[k].verb == MOVE) continue;
+            const Point p = map(m, d->path.v[k - 1].p.x, d->path.v[k - 1].p.y),
+                        q = map(m, d->path.v[k].p.x, d->path.v[k].p.y);
+            const Box c = intersect(
+                b, (Box){least(p.x, q.x) - r, least(p.y, q.y) - r, most(p.x, q.x) + r, most(p.y, q.y) + r});
+            if (nonempty(c))
+                sum += least((c.x1 - c.x0 + 1) * (c.y1 - c.y0 + 1), (hypot(p.x - q.x, p.y - q.y) + 1) * (2 * r + 1));
+        }
+        all = (Box){least(all.x0, b.x0), least(all.y0, b.y0), most(all.x1, b.x1), most(all.y1, b.y1)};
+    }
+    return sum > 0x1p26 && sum > OVERLAPS * (all.x1 - all.x0) * (all.y1 - all.y0);
+}
+
+// In a heap of lines nobody sees where each dash lies. Paint an even share of ink, as for finer ones.
+static bool paint_heap(Pool *pool, Frame *im, const Placed *ops, int count)
+{
+    Arena a = {0};
+    Placed *v = take(&a, (size_t)count, sizeof *v);
+    Draw *d = take(&a, (size_t)count, sizeof *d);
+    bool ok = v && d;
+    for (int i = 0; ok && i < count; ++i) {
+        v[i] = ops[i];
+        if (dash_unseen(ops + i)) continue;
+        const Dash *old = own_dashes(ops + i);
+        Dash *dash = take(&a, 1, sizeof *dash + (size_t)old->n * sizeof *dash->lengths);
+        if (!(ok = dash != NULL)) break;
+        // Even the longest period of a fine dash is half a pixel.
+        *dash = (Dash){.n = old->n,
+                       .phase = old->phase / 16,
+                       .period = old->period / 16,
+                       .duty = old->duty,
+                       .lengths = (double *)(dash + 1)};
+        for (int k = 0; k < old->n; ++k) dash->lengths[k] = old->lengths[k] / 16;
+        d[i] = *ops[i].draw;
+        d[i].pen.dash = dash;
+        v[i].draw = d + i;
+    }
+    ok = ok && paint(pool, im, v, count, false);
+    reset(&a);
+    return ok;
 }
 
 bool dash_paint(Pool *pool, Frame *im, const Placed *ops, int count, bool paper)
@@ -1413,19 +1519,25 @@ bool dash_paint(Pool *pool, Frame *im, const Placed *ops, int count, bool paper)
     if (crossing(im, ops, count)) ok = strip_layer(pool, im, ops, count, true, &done, paper);
     if (!ok || done) return ok;
     if (paper && !paint(pool, im, NULL, 0, true)) return false;
-    int *mate = mem_new((size_t)count, sizeof *mate);
-    ok = mate && find_mates(ops, count, mate);
+    if (heaped(ops, count)) return paint_heap(pool, im, ops, count);
+    enum { LAYERS = 32 };
+    int layers = 0;
+    Line *line = mem_new((size_t)count, sizeof *line);
+    ok = line && find_repeats(ops, count, line) && find_mates(ops, count, line);
     for (int i = 0, n; ok && i < count; i += n) {
-        for (n = 0; i + n < count && mate[i + n] < 0 && dash_unseen(ops + i + n);) ++n;
+        for (n = 0; i + n < count && line[i + n].mate < 0 && dash_unseen(ops + i + n);) ++n;
         if (n) {
             ok = paint(pool, im, ops + i, n, false);
             continue;
         }
         int last = i;
-        for (; i + n < count && (i + n <= last || mate[i + n] >= 0 || !dash_unseen(ops + i + n)); ++n)
-            if (mate[i + n] > last) last = mate[i + n];
+        for (; i + n < count && (i + n <= last || line[i + n].mate >= 0 || !dash_unseen(ops + i + n)); ++n) {
+            if (line[i + n].again >= i && layers < LAYERS) break;
+            if (line[i + n].mate > last) last = line[i + n].mate;
+        }
         ok = strip_layer(pool, im, ops + i, n, false, &done, false);
+        ++layers;
     }
-    mem_free(mate);
+    mem_free(line);
     return ok;
 }

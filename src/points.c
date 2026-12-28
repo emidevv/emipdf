@@ -479,7 +479,7 @@ static inline Mark mark_of(const PointRun *r, int j)
 
 int points_count(const PointRun *run, int most)
 {
-    enum { DOT = 16 };  // a layer is better at these
+    enum { DOT = 256 };
     int n = 0;
     for (const PointRun *r = run; r; r = r->next)
         for (int j = 0; j < r->count; ++j)
@@ -487,8 +487,7 @@ int points_count(const PointRun *run, int most)
     return n;
 }
 
-// Do two marks lie on each other for a good part? All readers paint one after the other,
-// which makes their edges darker. In one path that would not show.
+// Do two marks lie on each other for a good part?
 static bool on_top(Mark a, Mark b, bool stroke, double width)
 {
     double ax = a.x1 - a.x0, ay = a.y1 - a.y0, bx = b.x1 - b.x0, by = b.y1 - b.y0;
@@ -516,40 +515,6 @@ static inline Mark in_row(const Row *w, int k)
 static inline double width_of(const PointRun *r, int j, double width)
 { return r->styles ? r->styles->v[r->dots[j].style].width : width; }
 
-bool points_joined(const PointRun *run, double width)
-{
-    enum { LOOK = 1024, SLOTS = 8 * LOOK };
-    Mark v[LOOK];
-    int n = 0, shared = 0, over = 0;
-    double wide = INFINITY, tall = INFINITY;
-    for (const PointRun *r = run; r && n < LOOK; r = r->next)
-        for (int j = 0; j < r->count && n < LOOK; ++j) {
-            const Row w = row_of(r, j);
-            for (int k = 0; k < w.n && n < LOOK; ++k, ++n) {
-                v[n] = in_row(&w, k);
-                over += n && on_top(v[n], v[n - 1], r->stroke, width_of(r, j, width));
-            }
-            wide = fmin(wide, fabs(w.m.x1 - w.m.x0));
-            tall = fmin(tall, fabs(w.m.y1 - w.m.y0));
-        }
-    if (8 * over > n) return true;
-    if (run->stroke) return false;
-    // Places are the same up to a sixteenth of the smallest box.
-    uint32_t seen[SLOTS] = {0};
-    for (int i = 0; i < 4 * n; ++i) {
-        const double x = (i & 1 ? v[i / 4].x1 : v[i / 4].x0) * 16 / wide,
-                     y = (i & 2 ? v[i / 4].y1 : v[i / 4].y0) * 16 / tall;
-        if (!(fabs(x) < 1e15 && fabs(y) < 1e15)) return false;
-        const uint64_t key = ((uint64_t)llround(x) * UINT64_C(0x9e3779b97f4a7c15) ^ (uint64_t)llround(y)) *
-                             UINT64_C(0xff51afd7ed558ccd);
-        const uint32_t mine = (uint32_t)key | 1;
-        uint32_t *slot = seen + (key >> 40) % SLOTS;
-        shared += *slot == mine;
-        *slot = mine;
-    }
-    return 8 * shared > n;
-}
-
 static uint64_t place_key(Mark m)
 {
     uint64_t v[4], key = 0;
@@ -559,44 +524,86 @@ static uint64_t place_key(Mark m)
     return key;
 }
 
-// How many of the next marks have one pen and colour, and are neither on top of the last one
-// nor drawn before? At most a pack.
+// Put a key into a table of what was seen, which never gets full. Was it there?
+static inline bool noted(uint32_t *seen, int slots, uint64_t key)
+{
+    const uint32_t mine = (uint32_t)key | 1;
+    int at = (int)((key >> 40) % slots);
+    while (seen[at] && seen[at] != mine) at = at + 1 < slots ? at + 1 : 0;
+    const bool there = seen[at] == mine;
+    seen[at] = mine;
+    return there;
+}
+
+bool points_joined(const PointRun *run, double scale)
+{
+    enum { LOOK = PACK, SLOTS = 8 * LOOK };
+    if (run->stroke) return false;
+    Mark v[LOOK];
+    uint32_t seen[SLOTS] = {0};
+    int n = 0, looked = 0, shared = 0;
+    double wide = INFINITY, tall = INFINITY;
+    for (const PointRun *r = run; r && looked < LOOK; r = r->next)
+        for (int j = 0; j < r->count && looked < LOOK; ++j) {
+            const Row w = row_of(r, j);
+            // One that is painted again shares its corners with itself.
+            for (int k = 0; k < w.n && looked < LOOK; ++k, ++looked)
+                if (!noted(seen, SLOTS, place_key(v[n] = in_row(&w, k)))) ++n;
+            wide = fmin(wide, fabs(w.m.x1 - w.m.x0));
+            tall = fmin(tall, fabs(w.m.y1 - w.m.y0));
+        }
+    // Fewer are a single path anyway.
+    if (looked < LOOK) return false;
+    // Places are the same up to a sixteenth of the smallest box, and of a pixel.
+    memset(seen, 0, sizeof seen);
+    for (int i = 0; i < 4 * n; ++i) {
+        const double x = (i & 1 ? v[i / 4].x1 : v[i / 4].x0) * 16 * fmax(scale, 1 / wide),
+                     y = (i & 2 ? v[i / 4].y1 : v[i / 4].y0) * 16 * fmax(scale, 1 / tall);
+        if (!(fabs(x) < 1e15 && fabs(y) < 1e15)) return false;
+        shared += noted(seen, SLOTS, ((uint64_t)llround(x) * UINT64_C(0x9e3779b97f4a7c15) ^ (uint64_t)llround(y)) *
+                                         UINT64_C(0xff51afd7ed558ccd));
+    }
+    return 8 * shared > n;
+}
+
+// How many of the next marks have one pen and colour, and are neither on top of one of the last
+// few nor drawn before? At most a pack.
 static int alike(const PointRun *r, double width)
 {
-    enum { SLOTS = 2 * PACK };
+    enum { SLOTS = 2 * PACK, LAST = 4 };
     uint32_t seen[SLOTS] = {0};
     int n = 0;
-    Mark last = {0};
+    Mark last[LAST];
     for (const unsigned style = r->styles ? r->dots[r->first].style : 0; r; r = r->next)
         for (int j = r->first; j < r->count; ++j) {
             const Row w = row_of(r, j);
             if (r->styles && r->dots[j].style != style) return n;
             for (int k = 0; k < w.n; ++k, ++n) {
                 const Mark m = in_row(&w, k);
-                const uint64_t key = place_key(m);
-                uint32_t *slot = seen + (key >> 40) % SLOTS, mine = (uint32_t)key | 1;
-                if (n == PACK || *slot == mine || (n && on_top(m, last, r->stroke, width_of(r, j, width)))) return n;
-                *slot = mine;
-                last = m;
+                if (n == PACK || noted(seen, SLOTS, place_key(m))) return n;
+                for (int i = 0; i < n && i < LAST; ++i)
+                    if (on_top(m, last[i], r->stroke, width_of(r, j, width))) return n;
+                last[n % LAST] = m;
             }
         }
     return n;
 }
 
-bool points_next(Arena *arena, PointRun **run, Path *path, Pen *pen, Color *color)
+bool points_whole(const PointRun *run) { return !run->first; }
+
+int points_next(Arena *arena, PointRun **run, Path *path, Pen *pen, Color *color)
 {
     PointRun *r = *run;
-    const int points = r->stroke ? 2 : 5;
-    int n = alike(r, pen ? pen->width : 0);
+    const int points = r->stroke ? 2 : 5, all = alike(r, pen ? pen->width : 0);
     if (r->styles) {
         const DotStyle *style = r->styles->v + r->dots[r->first].style;
         pen->width = style->width;
         *color = style->color;
     }
-    Vertex *v = take(arena, (size_t)n * points, sizeof *v);
-    if (!v) return false;
-    *path = (Path){v, n * points};
-    for (int k; n; n -= k) {
+    Vertex *v = take(arena, (size_t)all * points, sizeof *v);
+    if (!v) return 0;
+    *path = (Path){v, all * points};
+    for (int n = all, k; n; n -= k) {
         Row w = r->rows ? r->row[r->first] : (Row){.m = mark_of(r, r->first), .n = 1};
         for (k = 0; k < w.n && k < n; ++k) {
             double x = w.m.x0 + k * w.dx, y = w.m.y0 + k * w.dy, z = w.m.x1 + k * w.dx, h = w.m.y1 + k * w.dy;
@@ -619,7 +626,7 @@ bool points_next(Arena *arena, PointRun **run, Path *path, Pen *pen, Color *colo
         } else if (++r->first == r->count) r = r->next;
     }
     *run = r;
-    return true;
+    return all;
 }
 
 typedef struct {
@@ -856,18 +863,17 @@ static bool shape(Shape *m, Point p, Point q, double r, int cap)
     return fabs(dx) + fabs(dy) + 2 * r <= 32;
 }
 
-// A row can end in a mark much longer than the ones in the prefix.
-// Check the templates now, before scheduling any painting of the page.
+// A run can go on with a mark much longer than the ones in the prefix.
+// Check them all now, before scheduling any painting of the page.
 bool points_fit(const PointRun *run, Matrix t, Pen pen)
 {
-    double r = run->stroke ? (fabs(t.a) + fabs(t.b)) * pen.width * .5 : 0;
+    const double width = run->stroke ? (fabs(t.a) + fabs(t.b)) * pen.width * .5 : 0;
     for (; run; run = run->next)
-        if (run->rows) {
-            for (int i = 0; i < run->count; ++i) {
-                Mark d = run->row[i].m;
-                Shape one;
-                if (!shape(&one, map(t, d.x0, d.y0), map(t, d.x1, d.y1), r, pen.cap)) return false;
-            }
+        for (int i = 0; i < run->count; ++i) {
+            const Mark d = mark_of(run, i);
+            const double r = run->styles ? dot_radius(t, run->styles->v[run->dots[i].style]) : width;
+            Shape one;
+            if (!shape(&one, map(t, d.x0, d.y0), map(t, d.x1, d.y1), r, pen.cap)) return false;
         }
     return true;
 }
@@ -1334,7 +1340,7 @@ bool dotted_stroke(const Placed *op)
     if (d->kind != STROKE || d->pen.cap != 1 || !plain(d->ink) || d->pen.width < 0 || d->path.n < 2 || (d->path.n & 1))
         return false;
     if (dash) {
-        if ((dash->n & 1) || dash->duty) return false;
+        if ((dash->n & 1) || dash->duty || dash->starts) return false;
         for (int i = 1; i < dash->n; i += 2)
             if (!(dash->lengths[i] > 0)) return false;
     } else if (d->path.n < 64) return false;
@@ -1406,7 +1412,117 @@ static bool scatter(Arena *a, const Placed *op, Draw *copy, int *remaining)
     return true;
 }
 
-bool dotted_layer(Pool *pool, Frame *im, const Placed *ops, int count)
+static bool same_mark(const Placed *a, const Placed *b)
+{
+    const Draw *d = a->draw, *e = b->draw;
+    if (d->kind != e->kind || d->clip != e->clip || d->path.n != e->path.n || d->even != e->even ||
+        (d->kind == STROKE && d->pen.width != e->pen.width) || memcmp(&d->ink.color, &e->ink.color, sizeof(Color)) ||
+        memcmp(&a->base, &b->base, sizeof(Matrix)) || memcmp(&a->bounds, &b->bounds, sizeof(Box)))
+        return false;
+    for (int i = 0; i < d->path.n; ++i) {
+        const Vertex v = d->path.v[i], w = e->path.v[i];
+        const Point p = map(a->ctm, v.p.x, v.p.y), q = map(b->ctm, w.p.x, w.p.y);
+        if (v.verb != w.verb || !same_place(p.x, q.x) || !same_place(p.y, q.y)) return false;
+    }
+    return true;
+}
+
+static inline uint64_t mix(uint64_t key, double x)
+{
+    uint64_t bits;
+    memcpy(&bits, &x, sizeof bits);
+    return (key ^ bits ^ key >> 32) * UINT64_C(0x9e3779b97f4a7c15);
+}
+
+// The same for marks that are the same, and hardly ever for others.
+static uint32_t mark_key(const Placed *op)
+{
+    const Draw *d = op->draw;
+    const double parts[] = {op->bounds.x0,  op->bounds.y0,  op->bounds.x1, op->bounds.y1,
+                            d->ink.color.r, d->ink.color.g, d->ink.color.b, d->kind == STROKE ? d->pen.width : -1};
+    uint64_t key = (uintptr_t)d->clip;
+    for (size_t i = 0; i < sizeof parts / sizeof *parts; ++i) key = mix(key, parts[i]);
+    for (int i = 0; i < d->path.n; ++i) {
+        const Point p = map(op->ctm, d->path.v[i].p.x, d->path.v[i].p.y);
+        key = mix(mix(key, round(p.x * 4096)), round(p.y * 4096));
+    }
+    return (uint32_t)(key >> 32);
+}
+
+// What the innermost clip leaves of the picture lies in this box.
+static Box behind_clip(const Placed *op)
+{
+    const Clip *c = op->draw->clip;
+    if (!c || !c->path.n) return op->bounds;
+    const Matrix m = concat(op->base, c->ctm);
+    Box b, all = {INFINITY, INFINITY, -INFINITY, -INFINITY};
+    if (axial(m) && path_box(c->path, &b)) return intersect(op->bounds, clip_area(m, b));
+    for (int i = 0; i < c->path.n; ++i) {
+        const Point p = map(m, c->path.v[i].p.x, c->path.v[i].p.y);
+        all = hull(all, (Box){p.x, p.y, p.x, p.y});
+    }
+    return intersect(op->bounds, all);
+}
+
+static bool fills(const Placed *op, Box window)
+{
+    Box b;
+    return op->draw->kind == FILL && axial(op->ctm) && path_box(op->draw->path, &b) &&
+           covers_window(mapped_box(op->ctm, b), window);
+}
+
+int marks_apart(const Placed *ops, int count)
+{
+    typedef struct {
+        uint32_t key;
+        int mark;  // and 1
+    } Seen;
+    Seen *seen = NULL;
+    size_t size = 0;
+    int i = 0, shown = 0;  // from which one on they can be seen
+    const Placed *last = NULL;
+    Box window = {0};
+    for (; i < count; ++i) {
+        const Draw *d = ops[i].draw;
+        if (2 * (size_t)i >= size) {
+            const size_t larger = size ? 4 * size : 16;
+            Seen *more = mem_zero(larger, sizeof *more);
+            if (!more) {
+                i = count;
+                break;
+            }
+            for (size_t k = 0; k < size; ++k)
+                if (seen[k].mark) {
+                    size_t at = seen[k].key & (larger - 1);
+                    while (more[at].mark) at = (at + 1) & (larger - 1);
+                    more[at] = seen[k];
+                }
+            mem_free(seen);
+            seen = more;
+            size = larger;
+        }
+        if ((d->kind != FILL && d->kind != STROKE) || !d->path.n) continue;
+        if (!last || d->clip != last->draw->clip || memcmp(&ops[i].base, &last->base, sizeof(Matrix)) ||
+            memcmp(&ops[i].bounds, &last->bounds, sizeof(Box)))
+            window = behind_clip(ops + i);
+        last = ops + i;
+        // What fills the clip has no edge there that gets darker. The same colour again is no difference.
+        if (fills(ops + i, window)) {
+            if (plain(d->ink)) shown = i + 1;
+            continue;
+        }
+        const uint32_t key = mark_key(ops + i);
+        size_t at = key & (size - 1);
+        while (seen[at].mark && !(seen[at].key == key && same_mark(ops + seen[at].mark - 1, ops + i)))
+            at = (at + 1) & (size - 1);
+        if (seen[at].mark > shown) break;
+        seen[at] = (Seen){key, i + 1};
+    }
+    mem_free(seen);
+    return i;
+}
+
+static bool dots_apart(Pool *pool, Frame *im, const Placed *ops, int count)
 {
     Arena arena = {0};
     Draw *copies = take(&arena, count, sizeof *copies);
@@ -1423,5 +1539,15 @@ bool dotted_layer(Pool *pool, Frame *im, const Placed *ops, int count)
     }
     if (ok && n) ok = points_layer(pool, im, v, n);
     reset(&arena);
+    return ok;
+}
+
+bool dotted_layer(Pool *pool, Frame *im, const Placed *ops, int count)
+{
+    bool ok = true;
+    for (int n; ok && count; ops += n, count -= n) {
+        n = marks_apart(ops, count);
+        ok = dots_apart(pool, im, ops, n);
+    }
     return ok;
 }

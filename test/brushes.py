@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Independent fill and stroke pattern tests. Run with fallback disabled."""
 
-from math import hypot, sqrt
+from math import cos, hypot, pi, sin, sqrt
 from pdfwriter import document, render, stream
+import random
 import sys
 import tempfile
 
@@ -178,7 +179,35 @@ def check(work, binary):
         assert max(abs(x - y) for x, y in zip(actual, expected)) <= 2
         if objects == [red]:
             assert max(abs(x - y) for x, y in zip(solid, opaque)) <= 2
-    print("Colored, stencil, dashed and shaded strokes, six even-odd rings and five cropped fills passed")
+    turns(work, binary)
+    print("Colored, stencil, dashed and shaded strokes, turns, six even-odd rings and five cropped fills passed")
+
+
+def turns(work, binary):
+    """Pointed joins where curves with short handles turn back are the same through an opacity."""
+    r = random.Random(3)
+    marks = []
+    for cell in range(36):
+        x, y, way = 40 * (cell % 6) + r.uniform(12, 28), 40 * (cell // 6) + r.uniform(12, 28), r.uniform(0, 2 * pi)
+        path = f"{r.choice([1, 2, 5])} w {r.choice([6, 15])} M {x:.3f} {y:.3f} m "
+        for _ in range(3):
+            near, far, size = r.choice([0, 0.3, 5]), r.choice([0, 0.3, 5]), r.uniform(4, 12)
+            last = way + r.uniform(-0.8, 0.8)
+            end = x + size * cos(way), y + size * sin(way)
+            path += f"{x + near * cos(way):.3f} {y + near * sin(way):.3f} "
+            path += f"{end[0] - far * cos(last):.3f} {end[1] - far * sin(last):.3f} {end[0]:.3f} {end[1]:.3f} c "
+            (x, y), way = end, last + pi + r.choice([-0.3, -0.1, 0.1, 0.3])
+        marks.append(path + "S\n")
+    code = "".join(marks)
+    form = stream(code, "/Type /XObject /Subtype /Form /BBox [0 0 240 240]")
+    states = "/ExtGState << /G << /CA .5 >> >> /XObject << /F 4 0 R >>"
+    ways = code, "/G gs " + code, "/G gs /F Do"
+    opaque, state, inside = (render(work, binary, document(v, [form], states, size=(240, 240)), 480)[2] for v in ways)
+    # Marks that lie over each other are darker than half.
+    alone = [i for i, (a, b) in enumerate(zip(opaque, state)) if b >= 127]
+    assert len(alone) > 0.9 * len(opaque)
+    assert max(abs(255 - (255 - opaque[i]) / 2 - state[i]) for i in alone) <= 1
+    assert max(abs(a - b) for a, b in zip(state, inside)) <= 1
 
 
 if __name__ == "__main__":

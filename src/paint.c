@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // When a fill and the stroke of the same path arrive one after the other,
 // paired() preserves their common shape and composites both against a single
-// backdrop.
+// backdrop. So does plain_pair() for those that are not opaque.
 #include "paint.h"
 #include "coverage.h"
 #include "dash.h"
@@ -27,11 +27,11 @@ typedef struct {
     int edge, winding;
 } Piece;
 typedef struct {
-    const Placed *op;
-    const Draw *stroke;
+    const Placed *op, *stroke;
     Box clip, domain;
     int group_end;
     bool rect, along_x, patch;
+    bool again;          // the profile has two more lines, for the pixels at the sides
     bool few;            // so few edges that a row is not worth dividing
     const Dashes *laid;  // the edges are made for each stripe and forgotten
     const RectSample *profile;
@@ -51,7 +51,7 @@ typedef struct {
 // The settled outline of a mark, for others of the same shape elsewhere. Lines and
 // box are measured from its first point, so that it does not matter whose they are.
 typedef struct {
-    const Placed *op;
+    const Shape *of;
     const Line *lines;
     int n;
     Box box;
@@ -104,7 +104,7 @@ typedef struct {
     int *first;
     int edges_room, lines_room, turns_room, rows_room;
     Twin *twin;           // in the arena
-    const Placed *since;  // twins are looked for among the marks from this one on
+    const Shape *since;   // twins are looked for among the marks from this one on
     Cells waiting;
 } Scratch;
 typedef struct {
@@ -135,45 +135,178 @@ static bool normal_subtree(const Program *p, int depth, int *left)
     return true;
 }
 
-static bool place_program(List *l, const Program *p, Matrix m, Box box, int depth, int *budget)
+bool hides(const Placed *op, Box b, int *points)
 {
-    if (!p || !p->complete || !matrix_ok(m) || depth > 64 || --*budget < 0) return false;
+    const Draw *d = op->draw;
+    if (--*points < 0 || !plain(d->ink) || !contains(op->bounds, b)) return false;
+    if (d->kind == FORM) {
+        const Program *p = d->child;
+        const Matrix m = concat(op->ctm, p->matrix);
+        const Vertex v[] = {{{p->box.x0, p->box.y0}, MOVE},
+                            {{p->box.x1, p->box.y0}, LINE},
+                            {{p->box.x1, p->box.y1}, LINE},
+                            {{p->box.x0, p->box.y1}, LINE}};
+        if (p->knockout || d->stroke_alpha != 1 || (!p->inside && !surrounds_within((Path){v, 4}, m, false, b, points)))
+            return false;
+        const Draw *q = p->first;
+        while (q && !hides(&(Placed){q, concat(m, q->ctm), m, op->bounds}, b, points)) q = q->next;
+        if (!q) return false;
+    } else if (d->kind != FILL || !surrounds_within(d->path, op->ctm, d->even, b, points)) return false;
+    for (const Clip *c = d->clip; c; c = c->parent)
+        if (!surrounds_within(c->path, concat(op->base, c->ctm), c->even, b, points)) return false;
+    return true;
+}
+
+// Whether a mark of a group hides all that is there to see, below everything that the
+// group blends. Then it makes no difference what the group itself lies on.
+static bool grounded(const Placed *v, int n, Box window)
+{
+    int points = 1 << 16;
+    const Box all = {window.x0 + 1e-6, window.y0 + 1e-6, window.x1 - 1e-6, window.y1 - 1e-6};
+    for (int i = 0; i < n; ++i) {
+        if (hides(v + i, all, &points)) return true;
+        const Draw *d = v[i].draw;
+        if (d->ink.mode != NORMAL || (d->kind == FORM && d->child->blends && !d->child->isolated)) return false;
+    }
+    return false;
+}
+
+// Whether a fill shows one copy of the cell of a pattern and does not cut it: then it is
+// like a form that is drawn at this place. Nobody misses what is beyond the edge of the paper,
+// which can be within the last pixels.
+static bool single_cell(const Placed *op, Box paper, Matrix *place, Box *seen)
+{
+    const Draw *d = op->draw;
+    const Program *p = d->ink.pattern;
+    Ink ink = d->ink;
+    ink.pattern = NULL;
+    if (d->kind != FILL || !plain(ink) || !p->pattern || p->shading.kind || !p->complete ||
+        !rectangular_clip(op, seen) || !nonempty(*seen))
+        return false;
+    int points = 1 << 10;
+    Box all = intersect(*seen, paper);
+    const double x = 1e-6 * (all.x1 - all.x0), y = 1e-6 * (all.y1 - all.y0);
+    all = (Box){all.x0 + x, all.y0 + y, all.x1 - x, all.y1 - y};
+    Matrix world = concat(op->base, p->matrix), back;
+    if (!surrounds_within(d->path, op->ctm, d->even, all, &points) || !axial(world) || !invert(world, &back)) return false;
+    const Box b = mapped_box(back, all);
+    const double i = floor((b.x0 - p->box.x0) / p->dx), j = floor((b.y0 - p->box.y0) / p->dy);
+    *place = concat(world, (Matrix){1, 0, 0, 1, i * p->dx, j * p->dy});
+    return fabs(i) < 0x1p52 && fabs(j) < 0x1p52 && p->box.x1 - p->box.x0 <= p->dx * (1 + 1e-6) &&
+           p->box.y1 - p->box.y0 <= p->dy * (1 + 1e-6) && contains(mapped_box(*place, p->box), all);
+}
+
+typedef struct {
+    List *list;
+    const Program *whole;
+    Box clip;   // what the list shows
+    Box paper;  // what there is of it
+    int forms;  // that may still be opened
+    bool closed;  // groups stay one mark, and so do forms that are given a part of their inks
+    bool (*full)(void *arg);
+    void *arg;
+} Layout;
+static int most_forms(const Layout *o) { return o->full ? 1 << 24 : MOST_PLACED; }
+
+static void settle_list(const Layout *o)
+{
+    const Program *p = o->whole;
+    if (!p->group && !p->pattern && !p->knockout) rect_resolve(o->list, o->clip);
+}
+
+static bool room_for_one(Layout *o)
+{
+    List *l = o->list;
+    if (l->n < l->cap) return true;
+    if (l->n >= MOST_PLACED) {
+        if (!o->full) return false;
+        settle_list(o);
+        if (!o->full(o->arg)) return false;
+        l->n = l->prefix = 0;
+        o->forms = most_forms(o);
+        return true;
+    }
+    int cap = l->cap ? l->cap * 2 : 128;
+    Placed *v = mem_resize(l->v, (size_t)cap, sizeof *v);
+    if (!v) return false;
+    l->v = v;
+    l->cap = cap;
+    return true;
+}
+
+static bool place_program(Layout *o, const Program *p, Matrix m, Box box, int depth);
+
+// Puts the marks of a plain form in its place: 1, or 0 if it has to stay one mark, -1 if that failed.
+static int open_form(Layout *o, const Placed *op, Box seen, int depth)
+{
+    List *l = o->list;
+    const Program *form = op->draw->child;
+    const Matrix inside = concat(op->ctm, form->matrix);
+    const int start = l->n;
+    int inspect = 4096;
+    const bool sealed = form->isolated && !normal_subtree(form, depth + 1, &inspect);
+    Box b = intersect(seen, clip_area(inside, form->box));
+    if (form->inside && nonempty(b)) b = seen;
+    if (sealed && !contains(b, o->clip)) return 0;
+    if (nonempty(b)) {
+        bool (*const full)(void *) = o->full;
+        if (sealed) o->full = NULL;  // the marks stay together until all of them are known
+        const bool ok = place_program(o, form, inside, b, depth + 1);
+        o->full = full;
+        if (!ok && !sealed) return -1;
+        if (sealed && !(ok && grounded(l->v + start, l->n - start, o->clip))) {
+            l->n = start;
+            return 0;
+        }
+    }
+    if (!depth && !l->prefix && l->n > start) l->prefix = l->n;
+    return 1;
+}
+
+// box is the part of what the list shows that lies within the forms around.
+static bool place_program(Layout *o, const Program *p, Matrix m, Box box, int depth)
+{
+    List *l = o->list;
+    if (!p || !p->complete || !matrix_ok(m) || depth > 64 || --o->forms < 0) return false;
     for (const Draw *d = p->first; d; d = d->next) {
-        Matrix abs = concat(m, d->ctm);
-        if (!matrix_ok(abs)) return false;
-        int inspect = 4096;
-        Placed placed = {d, abs, m, box};
-        Box window;
+        const Placed placed = {d, concat(m, d->ctm), m, box};
+        Box seen;
+        Matrix cell;
+        if (!matrix_ok(placed.ctm)) return false;
+        if (!o->closed && faint(d, d->ink.alpha)) continue;
         if (d->kind == FORM && !d->child->knockout && plain(d->ink) && d->stroke_alpha == 1 &&
-            rectangular_clip(&placed, &window) && (d->child->inside || axial(concat(abs, d->child->matrix))) &&
-            (!d->child->isolated || normal_subtree(d->child, depth + 1, &inspect))) {
-            Matrix child = concat(abs, d->child->matrix);
-            Box b = intersect(window, clip_area(child, d->child->box));
-            int start = l->n;
-            if (d->child->inside && nonempty(b)) b = window;
-            if (nonempty(b) && !place_program(l, d->child, child, b, depth + 1, budget)) return false;
-            if (!depth && !l->prefix && l->n > start) l->prefix = l->n;
+            !(o->closed && (d->child->group || d->ink.own)) && rectangular_clip(&placed, &seen) &&
+            (d->child->inside || axial(concat(placed.ctm, d->child->matrix)))) {
+            const int opened = open_form(o, &placed, seen, depth);
+            if (opened < 0) return false;
+            if (opened) continue;
+        }
+        if (d->ink.pattern && !o->closed && single_cell(&placed, o->paper, &cell, &seen)) {
+            if (!place_program(o, d->ink.pattern, cell, seen, depth + 1)) return false;
             continue;
         }
-        if (l->n == l->cap) {
-            if (l->cap >= (1 << 20)) return false;
-            int cap = l->cap ? l->cap * 2 : 128;
-            Placed *v = mem_resize(l->v, (size_t)cap, sizeof *v);
-            if (!v) return false;
-            l->v = v;
-            l->cap = cap;
-        }
-        l->v[l->n++] = (Placed){d, abs, m, box};
+        if (!room_for_one(o)) return false;
+        l->v[l->n++] = placed;
     }
     return true;
 }
 
-bool place(List *l, const Program *p, Matrix m, Box clip)
+bool place_parts(List *l, const Program *p, Matrix m, Box clip, bool (*full)(void *arg), void *arg)
 {
-    int budget = 1 << 20;
-    if (!place_program(l, p, m, clip, 0, &budget)) return false;
-    if (!p->group && !p->pattern && !p->knockout) rect_resolve(l, clip);
+    const Box paper = p->inside || !matrix_ok(m) ? clip : intersect(clip, mapped_box(m, p->box));
+    Layout o = {.list = l, .whole = p, .clip = clip, .paper = nonempty(paper) ? paper : clip, .full = full, .arg = arg};
+    o.forms = most_forms(&o);
+    if (!place_program(&o, p, m, clip, 0)) return false;
+    settle_list(&o);
     return true;
+}
+
+bool place(List *l, const Program *p, Matrix m, Box clip) { return place_parts(l, p, m, clip, NULL, NULL); }
+
+bool place_whole(List *l, const Program *p, Matrix m, Box clip)
+{
+    Layout o = {.list = l, .whole = p, .clip = clip, .closed = true, .forms = MOST_PLACED};
+    return place_program(&o, p, m, clip, 0);
 }
 
 // Rounding never carries a point of an edge beyond its ends.
@@ -656,9 +789,9 @@ static Twin *find_twin(Scratch *scratch, const Placed *op, bool *found)
         key = (key ^ key >> 29 ^ (uint64_t)(int64_t)(y * 1024 + .5)) * UINT64_C(0x9e3779b97f4a7c15);
     }
     Twin *t = scratch->twin + (key >> 32) % TWINS;
-    if (!t->op || t->op < scratch->since) return t;
-    const Draw *e = t->op->draw;
-    Matrix k = t->op->ctm;
+    if (!t->of || t->of < scratch->since) return t;
+    const Draw *e = t->of->op->draw;
+    Matrix k = t->of->op->ctm;
     if (e->kind != d->kind || e->even != d->even || e->path.n != n || k.a != m.a || k.b != m.b || k.c != m.c ||
         k.d != m.d ||
         (d->kind == STROKE && (e->pen.width != d->pen.width || e->pen.miter != d->pen.miter ||
@@ -785,12 +918,13 @@ static bool setup(Shape *s, Scratch *scratch)
         return true;
     }
 #endif
-    const Draw *line = s->stroke ? s->stroke : d;
+    const Placed *pen = s->stroke ? s->stroke : op;
+    const Draw *line = pen->draw;
     bool unseen = d->kind == STROKE && dash_unseen(op);
     if (!s->laid && !unseen && dashes(line) > MANY) {
         Dashes *laid = take(&scratch->arena, 1, sizeof *laid);
         if (!laid) return false;
-        if (lay_dashes(laid, &scratch->arena, d->path, op->ctm, line->pen, 0.015625)) {
+        if (lay_dashes(laid, &scratch->arena, line->path, pen->ctm, line->pen, 0.015625)) {
             s->laid = laid;
             s->clip = b = intersect(s->clip, laid->box);
             if (nonempty(b)) take_pixels(s, b);
@@ -824,7 +958,7 @@ static bool setup(Shape *s, Scratch *scratch)
     } else if (!flatten_fill(flat, d->path, op->ctm, s->stroke ? 0.015625 : 0.0625)) return false;
     int count = flat->n;
     if (s->stroke && (s->laid ? !dashes_in(&scratch->outline, s->laid, s->clip)
-                              : !stroke_in(&scratch->outline, d->path, op->ctm, s->stroke->pen, 0.015625, s->clip)))
+                              : !stroke_in(&scratch->outline, line->path, pen->ctm, line->pen, 0.015625, s->clip)))
         return false;
     int layers = 1 + (s->stroke || s->share);
     if (layers > 1) count += scratch->outline.n;
@@ -851,7 +985,7 @@ static bool setup(Shape *s, Scratch *scratch)
             s->edges = NULL;
             s->starts = NULL;
             if (shared && !s->first)
-                *twin = (Twin){op, s->lines, s->n, {b.x0 - o.x, b.y0 - o.y, b.x1 - o.x, b.y1 - o.y}};
+                *twin = (Twin){s, s->lines, s->n, {b.x0 - o.x, b.y0 - o.y, b.x1 - o.x, b.y1 - o.y}};
             return true;
         }
         s->lines = NULL;
@@ -868,7 +1002,7 @@ static bool prepare(void *arg, int index, int slot)
     Work *w = arg;
     Scratch *scratch = w->scratch + slot;
     int i = w->group[index];
-    scratch->since = w->shapes[i].op;
+    scratch->since = w->shapes + i;
     for (; i < w->group[index + 1]; ++i)
         if (!setup(w->shapes + i, scratch)) return false;
     return true;
@@ -1006,7 +1140,7 @@ static void box_rows(const Shape *s, Byte *row, int stride, int y0, int y1, cons
 static inline void combined(const Shape *s, const Box *clip, int y, Byte *row, int l, int r, double fill, double stroke)
 {
     if (l >= r || (fill <= 0 && stroke <= 0)) return;
-    Ink f = s->op->draw->ink, g = s->stroke->ink;
+    Ink f = s->op->draw->ink, g = s->stroke->draw->ink;
     double a = fill * f.alpha, b = stroke * g.alpha;
     if (a <= 0 && b <= 0) return;
     double red = a * f.color.r + b * g.color.r, green = a * f.color.g + b * g.color.g;
@@ -1530,17 +1664,33 @@ static void insert_cut(Cut *v, int n, double pos, unsigned bit)
     v[n] = (Cut){pos, bit};
 }
 
+// Is a box painted again at its place, see rect_passes()?
+static bool repeated(const Shape *s, const Shape *t)
+{
+    const Box a = s->clip, b = t->clip;
+    return same_place(a.x0, b.x0) && same_place(a.x1, b.x1) && same_place(a.y0, b.y0) && same_place(a.y1, b.y1) &&
+           !memcmp(&s->op->draw->ink.color, &t->op->draw->ink.color, sizeof(Color));
+}
+
 static bool patch_pixel(RectSample *out, int x, int y, const Shape *s, const Link *links, int first, int *budget)
 {
     enum { LIMIT = 24 };
     Cut xs[LIMIT * 2], ys[LIMIT * 2];
     const Ink *layers[LIMIT];
-    int n = 0;
+    const Shape *shapes[LIMIT];
+    unsigned passes[LIMIT + 1] = {0};
+    int n = 0, last = 0, from = 0;
     for (int i = first; i >= 0; i = links[i].next) {
         if (n == LIMIT) return false;
-        const Shape *q = s + links[i].index;
+        const Shape *q = shapes[n] = s + links[i].index;
         Box b = q->clip;
         unsigned bit = 1u << n;
+        for (int k = from; k < n; ++k)
+            if (repeated(shapes[k], q)) {
+                from = n;
+                ++last;
+            }
+        passes[last] |= bit;
         insert_cut(xs, n * 2, fmax(x, b.x0), bit);
         insert_cut(xs, n * 2 + 1, fmin(x + 1, b.x1), bit);
         insert_cut(ys, n * 2, fmax(y, b.y0), bit);
@@ -1548,28 +1698,34 @@ static bool patch_pixel(RectSample *out, int x, int y, const Shape *s, const Lin
         layers[n++] = &q->op->draw->ink;
     }
     if ((*budget -= n * n) < 0) return false;
-    RectSample p = {0};
-    unsigned rows = 0;
-    for (int j = 0; j < 2 * n - 1; ++j) {
-        rows ^= ys[j].bit;
-        double height = ys[j + 1].pos - ys[j].pos;
-        if (!rows || !height) continue;
-        unsigned cols = 0;
-        for (int i = 0; i < 2 * n - 1; ++i) {
-            cols ^= xs[i].bit;
-            double open = height * (xs[i + 1].pos - xs[i].pos);
-            for (unsigned z = rows & cols; z && open; z &= z - 1) {
-                const Ink *ink = layers[__builtin_ctz(z)];
-                double a = open * ink->alpha;
-                p.r += a * ink->color.r;
-                p.g += a * ink->color.g;
-                p.b += a * ink->color.b;
-                p.coverage += a;
-                open -= a;
+    const double inside = overlap(x, s->domain.x0, s->domain.x1) * overlap(y, s->domain.y0, s->domain.y1);
+    RectSample sum = {0};
+    for (int pass = 0; pass <= last; ++pass) {
+        RectSample p = {0};
+        unsigned rows = 0;
+        for (int j = 0; j < 2 * n - 1; ++j) {
+            rows ^= ys[j].bit;
+            double height = ys[j + 1].pos - ys[j].pos;
+            if (!(rows & passes[pass]) || !height) continue;
+            unsigned cols = 0;
+            for (int i = 0; i < 2 * n - 1; ++i) {
+                cols ^= xs[i].bit;
+                double open = height * (xs[i + 1].pos - xs[i].pos);
+                for (unsigned z = rows & cols & passes[pass]; z && open; z &= z - 1) {
+                    const Ink *ink = layers[__builtin_ctz(z)];
+                    double a = open * ink->alpha;
+                    p.r += a * ink->color.r;
+                    p.g += a * ink->color.g;
+                    p.b += a * ink->color.b;
+                    p.coverage += a;
+                    open -= a;
+                }
             }
         }
+        const double t = last ? 1 - fmin(1, sum.coverage / inside) : 1;
+        sum = (RectSample){sum.r + t * p.r, sum.g + t * p.g, sum.b + t * p.b, sum.coverage + t * p.coverage};
     }
-    *out = p;
+    *out = sum;
     return true;
 }
 
@@ -1633,6 +1789,43 @@ static int patch_run(Shape *s, int count, Arena *arena, int *budget, bool *done)
     return n;
 }
 
+// Boxes that share their sides become one shape.
+static bool strips(Shape *s, int n, Box b, bool along_x, Arena *a, int *budget)
+{
+    const Box c = s->domain;
+    const int begin = (int)floor(along_x ? b.x0 : b.y0), end = (int)ceil(along_x ? b.x1 : b.y1), size = end - begin;
+    RectRange *ranges = take(a, n, sizeof *ranges);
+    int *ends = take(a, n, sizeof *ends);
+    if (!ranges || !ends) return false;
+    for (int k = 0; k < n; ++k) {
+        const Box r = s[k].clip;
+        ranges[k] = (RectRange){along_x ? r.x0 : r.y0, along_x ? r.x1 : r.y1, &s[k].op->draw->ink};
+    }
+    const double from = along_x ? b.y0 : b.x0, to = along_x ? b.y1 : b.x1;
+    const int passes = rect_passes(ranges, n, from == floor(from) && to == floor(to), ends);
+    const int room = passes > 1 ? 3 * size : size;
+    RectSample *line = passes && room <= *budget ? take(a, room, sizeof *line) : NULL;
+    if (!line) return false;
+    *budget -= room;
+    if (passes > 1) {
+        const double lo = along_x ? c.y0 : c.x0, hi = along_x ? c.y1 : c.x1;
+        const int low = (int)floor(from), high = (int)ceil(to) - 1;
+        const RectSide side[2] = {{overlap(low, from, to), overlap(low, lo, hi)},
+                                  {overlap(high, from, to), overlap(high, lo, hi)}};
+        if (!rect_overlay(line, begin, end, ranges, ends, passes, side, along_x ? c.x0 : c.y0, along_x ? c.x1 : c.y1))
+            return false;
+    } else if (!rect_profile(line, begin, end, ranges, n)) return false;
+    s->profile = line;
+    s->again = passes > 1;
+    s->along_x = along_x;
+    s->clip = b;
+    s->x0 = (int)floor(b.x0);
+    s->x1 = (int)ceil(b.x1);
+    s->y0 = (int)floor(b.y0);
+    s->y1 = (int)ceil(b.y1);
+    return true;
+}
+
 static void profiles(Work *w)
 {
     Shape *v = w->shapes;
@@ -1669,34 +1862,10 @@ static void profiles(Work *w)
             continue;
         }
         if (along_y && b.y1 - b.y0 < b.x1 - b.x0) along_x = false;
-        int begin = (int)floor(along_x ? b.x0 : b.y0);
-        int end = (int)ceil(along_x ? b.x1 : b.y1);
-        int size = end - begin;
-        if (size <= budget) {
-            Arena *a = &w->scratch->arena;
-            RectRange *ranges = take(a, n, sizeof *ranges);
-            RectSample *line = take(a, size, sizeof *line);
-            budget -= size;
-            if (ranges && line) {
-                for (int k = 0; k < n; ++k) {
-                    Box r = s[k].clip;
-                    ranges[k] = (RectRange){along_x ? r.x0 : r.y0, along_x ? r.x1 : r.y1, &s[k].op->draw->ink};
-                }
-                if (rect_profile(line, begin, end, ranges, n)) {
-                    s->profile = line;
-                    s->along_x = along_x;
-                    s->clip = b;
-                    s->x0 = (int)floor(b.x0);
-                    s->x1 = (int)ceil(b.x1);
-                    s->y0 = (int)floor(b.y0);
-                    s->y1 = (int)ceil(b.y1);
-                    v[kept++] = *s;
-                    i = j;
-                    continue;
-                }
-            }
-        }
-        while (i < j) v[kept++] = v[i++];
+        if (strips(s, n, b, along_x, &w->scratch->arena, &budget)) {
+            v[kept++] = *s;
+            i = j;
+        } else while (i < j) v[kept++] = v[i++];
     }
     w->count = kept;
 }
@@ -1705,12 +1874,15 @@ static void profile_rows(const Shape *s, Byte *row, int stride, int y0, int y1, 
 {
     Box b = s->clip;
     int left = (int)ceil(b.x0), right = (int)floor(b.x1);
+    const int size = !s->again ? 0 : s->along_x ? s->x1 - s->x0 : s->y1 - s->y0;
     for (int y = y0; y < y1; ++y, row += stride) {
-        double dy = s->along_x ? overlap(y, b.y0, b.y1) : 1;
+        double dy = s->along_x && !s->again ? overlap(y, b.y0, b.y1) : 1;
         if (clip) dy /= overlap(y, clip->y0, clip->y1);
         bool whole = dy == 1 && !clip && !s->patch;
         for (int x = s->x0; x < s->x1; ++x) {
             int at = s->patch ? (y - s->y0) * (s->x1 - s->x0) + (x - s->x0) : s->along_x ? x - s->x0 : y - s->y0;
+            if (size && (s->along_x ? y < b.y0 : x < b.x0)) at += size;
+            else if (size && (s->along_x ? y + 1 > b.y1 : x + 1 > b.x1)) at += 2 * size;
             const RectSample *t = s->profile + at;
             if (!t->coverage) continue;
             Byte *p = row + 3 * x;
@@ -1728,7 +1900,7 @@ static void profile_rows(const Shape *s, Byte *row, int stride, int y0, int y1, 
                 x = end - 1;
                 continue;
             }
-            double k = (s->along_x || s->patch) ? dy : dy * overlap(x, b.x0, b.x1);
+            double k = (s->along_x || s->patch || s->again) ? dy : dy * overlap(x, b.x0, b.x1);
             if (clip) k /= overlap(x, clip->x0, clip->x1);
             double bg = (1 - k * t->coverage) / 255;
             p[0] = channel(k * t->r + bg * p[0]);
@@ -1788,6 +1960,41 @@ static void list_shapes(Work *w)
     w->begin = NULL;
 }
 
+// It is kept for frames of other widths, so all of it is as wide as the widest so far.
+static bool room_for_row(Scratch *scratch, int width, bool pairs)
+{
+    if (scratch->width < width) {
+        mem_free(scratch->delta);
+        mem_free(scratch->kept);
+        mem_free(scratch->stroke);
+        mem_free(scratch->events);
+        mem_free(scratch->sum);
+        scratch->delta = scratch->kept = scratch->stroke = NULL;
+        scratch->events = NULL;
+        scratch->sum = scratch->kinds = NULL;
+        scratch->width = width;
+    }
+    const size_t n = (size_t)scratch->width + 2;
+    if (!scratch->delta) scratch->delta = mem_new(n, sizeof *scratch->delta);
+    if (!scratch->kept) scratch->kept = mem_new(n, 2 * sizeof *scratch->kept);
+    if (!scratch->events) scratch->events = mem_new(n / 64 + 2, sizeof *scratch->events);
+    if (pairs && !scratch->stroke) scratch->stroke = mem_new(n, sizeof *scratch->stroke);
+    return scratch->delta && scratch->kept && scratch->events && (!pairs || scratch->stroke);
+}
+
+// Of a line with very many dashes the edges in some rows. They are forgotten with scratch->passing.
+static bool laid_rows(Shape *here, const Shape *s, Scratch *scratch, int y0, int y1)
+{
+    *here = (Shape){.op = s->op, .stroke = s->stroke, .laid = s->laid, .clip = {s->clip.x0, y0, s->clip.x1, y1}};
+    here->clip = intersect(here->clip, s->clip);
+    const Arena kept = scratch->arena;
+    scratch->arena = scratch->passing;
+    const bool ok = setup(here, scratch);
+    scratch->passing = scratch->arena;
+    scratch->arena = kept;
+    return ok;
+}
+
 static bool render_band(void *arg, int index, int slot)
 {
     Work *w = arg;
@@ -1828,15 +2035,9 @@ static bool render_band(void *arg, int index, int slot)
             int y0 = s->y0 > begin ? s->y0 : begin;
             int y1 = s->y1 < end ? s->y1 : end;
             const Draw *d = s->op->draw;
-            Shape here = {.op = s->op, .stroke = s->stroke, .laid = s->laid, .clip = {s->clip.x0, y0, s->clip.x1, y1}};
+            Shape here;
             if (s->laid) {
-                here.clip = intersect(here.clip, s->clip);
-                Arena kept = scratch->arena;
-                scratch->arena = scratch->passing;
-                bool ok = setup(&here, scratch);
-                scratch->passing = scratch->arena;
-                scratch->arena = kept;
-                if (!ok) return false;
+                if (!laid_rows(&here, s, scratch, y0, y1)) return false;
                 s = &here;
                 y0 = s->y0;
                 y1 = s->y1;
@@ -1868,28 +2069,8 @@ static bool render_band(void *arg, int index, int slot)
             if (s->profile) profile_rows(s, row, stride, y0, y1, window);
             else if (s->rect && !s->starts) box_rows(s, row, stride, y0, y1, window);
             else {
-                if (scratch->width < im->w) {
-                    mem_free(scratch->delta);
-                    mem_free(scratch->kept);
-                    mem_free(scratch->stroke);
-                    mem_free(scratch->events);
-                    mem_free(scratch->sum);
-                    scratch->delta = scratch->kept = scratch->stroke = NULL;
-                    scratch->events = NULL;
-                    scratch->sum = scratch->kinds = NULL;
-                    scratch->width = im->w;
-                }
-                // They are kept for frames of other widths, so all of them are as wide as the widest so far.
-                const size_t wide = (size_t)scratch->width;
-                if (!scratch->delta) scratch->delta = mem_new(wide + 2, sizeof(double));
-                if (!scratch->kept) scratch->kept = mem_new(wide + 2, 2 * sizeof(double));
-                if (w->pairs && !scratch->stroke) {
-                    scratch->stroke = mem_new(wide + 2, sizeof(double));
-                    if (!scratch->stroke) return false;
-                }
-                if (!scratch->events) scratch->events = mem_new(wide / 64 + 2, sizeof(uint64_t));
-                if (!scratch->delta || !scratch->kept || !scratch->events) return false;
-                if (!scan_rows(s, scratch, row, stride, y0, y1, window)) return false;
+                if (!room_for_row(scratch, im->w, w->pairs) || !scan_rows(s, scratch, row, stride, y0, y1, window))
+                    return false;
             }
             if (s == &here) reset(&scratch->passing);
         }
@@ -1915,6 +2096,23 @@ static bool paired(const Placed *op)
            !memcmp(&op->base, &op[1].base, sizeof(Matrix)) && !memcmp(&op->bounds, &op[1].bounds, sizeof(Box));
 }
 
+bool plain_pair(const Placed *op, Placed part[2])
+{
+    const Draw *call = op->draw;
+    if (call->kind != FORM || !is_pair(call->child) || !plain(call->ink) || call->stroke_alpha != 1) return false;
+    const Matrix m = concat(op->ctm, call->child->matrix);
+    const Draw *d = call->child->first;
+    Box seen;
+    if (!matrix_ok(m) || !rectangular_clip(op, &seen)) return false;
+    for (int i = 0; i < 2; ++i, d = d->next) {
+        if (!d || d->kind != (i ? STROKE : FILL) || d->clip || d->ink.mode != NORMAL || d->ink.mask || d->ink.pattern)
+            return false;
+        part[i] = (Placed){d, concat(m, d->ctm), m, seen};
+        if (!matrix_ok(part[i].ctm)) return false;
+    }
+    return !d;
+}
+
 // How many of the marks to prepare together: not too many edges, and no pair
 // torn apart.
 static int batch(const Placed *ops, int count)
@@ -1922,8 +2120,10 @@ static int batch(const Placed *ops, int count)
     int64_t edges = 0;
     for (int i = 0; i < count; ++i) {
         const Draw *d = ops[i].draw;
+        Placed part[2];
         if (i && (i >= TOGETHER || edges > 1 << 20) && !paired(ops + i - 1)) return i;
-        edges += (int64_t)d->path.n * (d->kind == STROKE ? 4 : 1);
+        if (plain_pair(ops + i, part)) edges += part->draw->path.n + INT64_C(4) * part[1].draw->path.n;
+        else edges += (int64_t)d->path.n * (d->kind == STROKE ? 4 : 1);
     }
     return count;
 }
@@ -1933,25 +2133,29 @@ static bool paint_batch(Pool *pool, Work *w, const Placed *ops, int count)
     enum { GROUP = 512 };  // points
     memset(w->shapes, 0, ((size_t)count + 1) * sizeof *w->shapes);
     w->count = w->groups = 0;
-    for (int i = 0, load = GROUP; i < count; ++i) {
-        const Draw *d = ops[i].draw;
-        if ((d->kind != FILL && d->kind != STROKE && d->kind != LETTERS) || d->ink.mode != NORMAL || d->ink.mask ||
-            d->ink.pattern || d->path.n > MOST_EDGES)
-            return false;
+    bool ok = true;
+    for (int i = 0, load = GROUP; ok && i < count; ++i) {
+        const Placed *op = ops + i, *stroke = NULL;
+        Placed *part = op->draw->kind == FORM ? take(&w->scratch->arena, 2, sizeof *part) : NULL;
+        if (part && plain_pair(op, part)) {
+            op = part;
+            stroke = part + 1;
+        } else if (i + 1 < count && paired(op)) stroke = ops + ++i;
+        const Draw *d = op->draw;
+        ok = (d->kind == FILL || d->kind == STROKE || d->kind == LETTERS) && d->ink.mode == NORMAL && !d->ink.mask &&
+             !d->ink.pattern && d->path.n <= MOST_EDGES;
         if (load >= GROUP) {
             w->group[w->groups++] = w->count;
             load = 0;
         }
         load += d->kind == LETTERS ? GROUP / 4 : d->path.n + GROUP / 64;
         Shape *s = w->shapes + w->count++;
-        s->op = ops + i;
-        if (i + 1 < count && paired(ops + i)) {
-            s->stroke = ops[++i].draw;
-            w->pairs = true;
-        }
+        s->op = op;
+        s->stroke = stroke;
+        w->pairs |= stroke != NULL;
     }
     w->group[w->groups] = w->count;
-    bool ok = parallel(pool, w->groups, prepare, w);
+    ok = ok && parallel(pool, w->groups, prepare, w);
     if (ok) {
         if (count > 1) profiles(w);
         windows(w);
@@ -2148,3 +2352,111 @@ static bool paint_kept(Pool *pool, Easel *kept, Frame *im, const Placed *ops, in
 
 bool paint(Pool *pool, Frame *im, const Placed *ops, int count, bool clear)
 { return paint_over(pool, im, ops, count, clear, NULL); }
+
+// ---- Outlines for others -------------------------------------------------
+
+struct Settled {
+    Work work;
+    Byte **rows;  // of each thread, where crowded outlines are painted white on black
+    int threads, width, high;
+};
+
+void settled_drop(Settled *o)
+{
+    if (!o) return;
+    for (int i = 0; i < o->threads; ++i) {
+        if (o->work.scratch) {
+            reset(&o->work.scratch[i].arena);
+            reset(&o->work.scratch[i].passing);
+            scratch_drop(o->work.scratch + i);
+        }
+        if (o->rows) mem_free(o->rows[i]);
+    }
+    mem_free(o->rows);
+    mem_free(o->work.scratch);
+    mem_free(o->work.shapes);
+    mem_free(o->work.group);
+    mem_free(o);
+}
+
+Settled *settled_new(Pool *pool, const Placed *ops, int count, int width)
+{
+    enum { GROUP = 4096 };  // points
+    Settled *o = mem_zero(1, sizeof *o);
+    if (!o) return NULL;
+    Work *w = &o->work;
+    const int threads = pool_threads(pool);
+    o->width = width;
+    o->threads = threads;
+    o->rows = mem_zero((size_t)threads, sizeof *o->rows);
+    w->shapes = mem_zero((size_t)count + 1, sizeof *w->shapes);
+    w->group = mem_new((size_t)count + 1, sizeof *w->group);
+    w->scratch = mem_zero((size_t)threads, sizeof *w->scratch);
+    bool ok = o->rows && w->shapes && w->group && w->scratch;
+    for (int i = 0, load = GROUP; ok && i < count; ++i) {
+        ok = ops[i].draw->path.n <= MOST_EDGES;
+        w->shapes[i].op = ops + i;
+        if (load >= GROUP) {
+            w->group[w->groups++] = i;
+            load = 0;
+        }
+        load += ops[i].draw->path.n + GROUP / 64;
+    }
+    if (ok) w->group[w->groups] = w->count = count;
+    if (ok && parallel(w->groups < 4 ? NULL : pool, w->groups, prepare, w)) return o;
+    settled_drop(o);
+    return NULL;
+}
+
+// An outline with so many edges in a row that the painter counts them.
+static bool crowded_cover(Settled *o, const Shape *s, Scratch *scratch, int slot, int x, int y, Cover *cover)
+{
+    const int from = s->y0 > y - y % STRIPE ? s->y0 : y - y % STRIPE, to = s->y1 < y + cover->h ? s->y1 : y + cover->h,
+              x0 = s->x0 > x ? s->x0 : x, x1 = s->x1 < x + cover->w ? s->x1 : x + cover->w;
+    const size_t pitch = 3 * (size_t)o->width;
+    if (from >= to || x0 >= x1) return true;
+    if (!o->rows[slot] && !(o->rows[slot] = mem_new((size_t)o->width * 2 * STRIPE, 3))) return false;
+    if (to - from > 2 * STRIPE || s->x1 > o->width || !room_for_row(scratch, o->width, false)) return false;
+    Byte *rows = o->rows[slot];
+    for (int k = from; k < to; ++k)
+        memset(rows + (size_t)(k - from) * pitch + 3 * s->x0, 0, 3 * (size_t)(s->x1 - s->x0));
+    Draw white = *s->op->draw;
+    white.ink = (Ink){.alpha = 1, .color = {1, 1, 1}};
+    Placed op = *s->op;
+    op.draw = &white;
+    Shape alone = *s;
+    alone.op = &op;
+    memset(alone.color, 255, sizeof alone.color);
+    if (!scan_rows(&alone, scratch, rows, (int)pitch, from, to, NULL)) return false;
+    for (int k = from > y ? from : y; k < to; ++k) {
+        const Byte *p = rows + (size_t)(k - from) * pitch + 3 * (size_t)x0;
+        float *share = cover->share + (size_t)(k - y) * cover->stride + (x0 - x);
+        for (int i = 0; i < x1 - x0; ++i) share[i] = p[3 * i] * (1 / 255.f);
+    }
+    cover_rows(cover);
+    return true;
+}
+
+bool settled_cover(Settled *o, int index, int slot, int x, int y, int w, int h, Cover *cover)
+{
+    Scratch *scratch = o->work.scratch + slot;
+    const Shape *s = o->work.shapes + index;
+    Shape here;
+    if (!cover_begin(cover, w, h)) return false;
+    if (s->y0 >= y + h || s->y1 <= y || s->x0 >= x + w || s->x1 <= x) return true;
+    if (s->laid) {
+        if (!laid_rows(&here, s, scratch, y, y + h)) return false;
+        s = &here;
+    }
+    bool ok = true;
+    if (s->lines) {
+        const int first = s->y0 / STRIPE, a = y > s->y0 ? y / STRIPE - first : 0,
+                  b = (y + h < s->y1 ? y + h - 1 : s->y1 - 1) / STRIPE - first;
+        const int from = s->first ? s->first[a] : 0, to = s->first ? s->first[b + 1] : s->n;
+        cover_lines(cover, s->lines + from, s->turns ? s->turns + from : NULL, to - from, s->origin, s->clip,
+                    s->beyond || x > s->x0 || x + w < s->x1, x, y);
+    } else if (s->rect && !s->starts) cover_box(cover, s->clip, x, y);
+    else if (s->edges) ok = crowded_cover(o, s, scratch, slot, x, y, cover);
+    if (s == &here) reset(&scratch->passing);
+    return ok;
+}

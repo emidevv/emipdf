@@ -30,8 +30,8 @@ SHARED = [
 ]
 CATALOG = "/OCProperties << /OCGs [7 0 R 8 0 R] /D << /OFF [7 0 R] >> >> "
 NAMES = (
-    "/Font << /F 4 0 R >> /ExtGState << /Half << /ca .5 /CA .5 >> /Dark << /BM /Multiply >> "
-    "/Masked << /SMask << /S /Luminosity /G 9 0 R >> >> >> /Properties << /Off 7 0 R /On 8 0 R >>"
+    "/Font << /F 4 0 R >> /ExtGState << /Half << /ca .5 /CA .5 >> /None << /ca 0 /CA 0 >> /Dark << /BM /Multiply >> "
+    "/Shape << /ca .5 /AIS true >> /Masked << /SMask << /S /Luminosity /G 9 0 R >> >> >> /Properties << /Off 7 0 R /On 8 0 R >>"
 )
 MARKS = "10 10 30 24 re f 20 20 m 70 24 80 60 30 66 c h f* 12 60 m 60 50 l 84 72 l S 50 12 20 9 re B "
 
@@ -208,6 +208,26 @@ def isolated():
                 yield title, page(f"{paper} {plain}"), page(f"{paper} /X1 Do", forms)
 
 
+def pierced():
+    """Pages, and the same with a knockout group in which a mark without any opacity makes a hole. One with an
+    opacity of its shape covers a part of what lies below it, as everywhere."""
+    before, box = "0 .3 .9 rg 0 0 96 40 re f", ".9 .2 0 rg 10 10 70 56 re f"
+    wanted = page(f"{before} 0 0 96 80 re 24 20 40 12 re W* n {box}")
+    for name, hole in ("fill", "24 20 40 12 re f"), ("line", "12 w 24 26 m 64 26 l S"):
+        for big in (False, True):
+            title = f"hole of a {name} in a {'long' if big else 'short'} knockout group"
+            yield title, wanted, page(f"{before} /X0 Do", [form(f"{box} /None gs {hole}", KNOCKOUT, big)])
+            for kind, fields in KINDS.items():
+                outside = [form(f"{box} /None gs /X1 Do", KNOCKOUT, big), form(hole, fields)]
+                yield f"{title}, {kind}", wanted, page(f"{before} /X0 Do", outside)
+                inside = [form(f"{box} /X1 Do", KNOCKOUT, big), form(f"/None gs {hole}", fields)]
+                yield f"{title}, state within {kind}", wanted, page(f"{before} /X0 Do", inside)
+    faint = "/Shape gs 0 .7 0 rg 24 20 40 12 re f"
+    for kind, fields in KINDS.items():
+        inside = [form(f"{box} /X1 Do", KNOCKOUT), form(faint, fields)]
+        yield f"faint shape within {kind}", page(f"{before} {box} {faint}"), page(f"{before} /X0 Do", inside)
+
+
 def noted():
     """Pages, and the same with drawings in annotations that lie above each other"""
     first = 4 + len(SHARED)
@@ -226,6 +246,46 @@ def noted():
                 title = f"{name} annotations as {kind}, {' '.join('long' if big else 'short' for big in sizes)}"
                 drawn = page(before + " q 9 0 0 9 1 1 cm", forms, "", f"/Annots [{notes}]")
                 yield title, page(f"{before} {plain}"), drawn
+    for big in (False, True):
+        for layer, seen in ((7, ""), (8, f"q 4 3 86 72 re W n {ink + MARKS} Q")):
+            look = form(ink + MARKS, f"/OC {layer} 0 R", big, "4 3 90 75")
+            title = f"{'long' if big else 'short'} annotation with a layer of its own, {'shown' if seen else 'hidden'}"
+            drawn = page(before, [look], "", f"/Annots [<< {rest} /AP << /N {first} 0 R >> >>]")
+            yield title, page(f"{before} {seen}"), drawn
+
+
+def through():
+    """Pages, and the same with a form that is drawn through several boxes, one after the other"""
+    tiles = [(round(19.3 * x, 1), round(20.1 * y, 1), 19.3, 20.1) for x in (3, 0, 4, 1, 2) for y in (1, 3, 0, 2)]
+    ink = "0 .4 .4 rg 2 w "
+    cases = {
+        "adjoin": (tiles, " ", [(0, 0, 96, 80)]),
+        "adjoin in part": (tiles[:8] + tiles[16:], " ", [(38.6, 0, 38.6, 80), (0, 0, 19.3, 80)]),
+        "lie apart": ([(4, 4, 30, 60), (40.5, 9, 9.2, 60), (60, 20, 30, 31)], " ", None),
+        "overlap": ([(4, 4, 50, 60), (30, 9, 60, 60)], " ", None),
+        "are the same": ([(4, 4, 50, 60)] * 3, " ", None),
+        "have marks between them": (tiles, " 1 0 0 rg 30 30 9 9 re f ", None),
+        "have another colour each": (tiles, " .5 0 .1 rg ", None),
+        "have another place each": (tiles, " 1 0 0 1 2 1 cm ", None),
+        "have a path between them": (tiles[:3], " 9 9 m 40 20 l 20 60 l h f ", None),
+    }
+    for name, (boxes, between, plain) in cases.items():
+        for big in (False, True):
+            for kind, fields in KINDS.items():
+                forms = [form(MARKS, fields, big)]
+                wanted, drawn = (
+                    ink + between.join(f"q {' '.join(map(str, b))} re W n {what} Q" for b in v)
+                    for what, v in ((MARKS, plain or boxes), ("/X0 Do", boxes))
+                )
+                title = f"{'long' if big else 'short'} {kind} through boxes that {name}"
+                yield title, page(wanted + between), page(drawn + between, forms)
+    # So many marks that some are painted before the form is drawn through the next box
+    many = "\n".join(
+        f"{i % 7 / 7:.1f} {i % 5 / 5:.1f} .5 rg {i % 192 / 2} {i // 192 % 160 / 2} .5 .5 re f" for i in range(60000)
+    )
+    boxes = "3 3 20 70 re", "30 9 20 70 re", "60 5 30 60 re"
+    drawn = page(" ".join(f"q {box} W n /X0 Do Q" for box in boxes), [form(many)])
+    yield "many marks through boxes", page(f"{' '.join(boxes)} W n {many}"), drawn
 
 
 def concat(o, i):
@@ -282,7 +342,7 @@ def main(binary):
                         check(f"{case}, {'long' if big else 'short'} {name}", wanted, pdf)
         for name, plain, text, forms in used():
             check(name, render(folder, binary, page(plain), SIDE), page(text, forms))
-        for name, plain, pdf in [*placed(), *mixed(), *isolated(), *noted()]:
+        for name, plain, pdf in [*placed(), *mixed(), *isolated(), *pierced(), *noted(), *through()]:
             check(name, render(folder, binary, plain, SIDE), pdf)
     if wrong:
         raise SystemExit(f"{wrong} of {count} pages with forms look different")

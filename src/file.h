@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
+#include "flate.h"
 #include "lex.h"
 #include "lock.h"
 #include "geom.h"
@@ -55,22 +56,20 @@ Obj resolve(File *file, Obj value);
 Obj resolve_within(File *file, Obj value, size_t *left);
 Obj get(File *file, Obj dict, const char *key);
 Obj resource(File *file, Obj resources, const char *kind, Obj key);
+// The same array or dictionary with another text for a part of it that lies inside. A stream keeps its data.
+Obj file_changed(File *file, Obj value, Bytes part, Bytes text);
 Obj catalog(File *file);
 // NULL for a thread that cannot call others, or is one of those that were called.
 Pool *file_pool(File *file);
 // Obtain the exact declared bytes without interpreting the filters.
 // Fail if the end marker does not follow the declared extent.
 bool stream_payload(File *file, Obj stream, Bytes *raw);
-// Apply the leading Flate filter of an image filter chain. An invalid
-// zero length can be recovered inside an independently bounded object.
-bool inflate_payload(File *file, Obj stream, Buffer *out, size_t limit);
-// Append the contents of one Flate stream, verified by its checksum.
-bool inflate_append(File *file, Bytes raw, Buffer *out, size_t limit);
-// The same in pieces. Each call first drops the *used bytes at the front that nobody
-// needs any more, then adds up to size bytes. *used is what had to stay for the
-// decoder. False for damaged data, and the checksum is only known at the end.
+// A text of any number of passages in pieces, with line ends between the passages. Each call
+// first drops the *used bytes at the front that nobody needs any more, then adds up to
+// size bytes. *used is what had to stay for the decoder. False for damaged data, and the
+// checksum of a passage is only known at its end. The passages have to stay where they are.
 typedef struct Pieces Pieces;
-Pieces *pieces_open(Bytes raw);
+Pieces *pieces_open(const Passage *passage, int count);
 bool pieces_next(Pieces *p, Buffer *text, size_t *used, size_t size, bool *more);
 void pieces_close(Pieces *p);
 // The data of a stream and the filters around them, in the order in which they come off. Each
@@ -86,22 +85,37 @@ typedef struct {
     int count;
     Wrap filter[FILTERS];
     Buffer own;  // of the data, once they are not those in the file
+    size_t enough;  // so many bytes from the front of the text are wanted, or 0 for all
 } Payload;
-// Decodes nothing yet. False if the data cannot be found or nobody knows one of the filters.
+// Decodes nothing yet, but for the front of a chain that is longer than FILTERS. False if the data cannot
+// be found or nobody knows one of the filters: then there is nothing to close.
 bool stream_open(File *file, Obj stream, Payload *s);
+// The same for data that lie elsewhere. Those of a picture in a program need no file.
+bool payload_open(File *file, Bytes data, Obj filter, Obj params, Payload *s);
 void stream_close(Payload *s);
 // Take off filters until so many are left. After a failure the stream can only be closed.
 bool stream_strip(File *file, Payload *s, int left, size_t limit);
 // The same for what is in front of a last Flate filter or codec, which have quick ways of
 // their own, and for all filters if there is none of these.
 bool stream_front(File *file, Payload *s);
+// Append what is there when so many filters are left, or the wanted front of it. The stream is closed in any case.
+bool stream_take(File *file, Payload *s, int left, Buffer *out, size_t limit);
 // Up to cap bytes from the beginning of what it says, to choose a way of reading it. They are
 // not verified, and there can be none at all.
 size_t stream_peek(const Payload *s, Byte *text, size_t cap);
+// The codec of a picture that is not open: its last filter, or BY_RUNS if that is none.
+Packing picture_codec(File *file, Obj picture);
 static inline bool stream_plain(const Payload *s) { return !s->count; }
 static inline bool stream_flate(const Payload *s)
 { return s->count == 1 && s->filter[0].kind == BY_FLATE && !s->filter[0].params.kind; }
+// The codec of a picture, which is the last filter, or BY_RUNS if there is none.
+static inline Packing stream_codec(const Payload *s)
+{ return s->count && s->filter[s->count - 1].kind > BY_RUNS ? s->filter[s->count - 1].kind : BY_RUNS; }
+// What is enough for one of these codecs: noise, and all that programs put in front of it.
+static inline size_t stream_pressed(int w, int h) { return 8 * (size_t)w * (size_t)h + (32u << 20); }
 bool decode_stream(File *file, Obj stream, Buffer *output, size_t limit);
+// So many bytes from the front of a stream, or all if it has fewer. It can hold gigabytes behind them.
+bool decode_front(File *file, Obj stream, Buffer *output, size_t enough);
 // What somebody made of a stream, to find it on the next page as well. It has to live as long as the
 // file. A new note takes the place of none, and NULL asks for it.
 void *file_note(File *file, Obj stream, void *note);
@@ -115,7 +129,7 @@ typedef struct {
     void (*drop)(void *at);
 } Kept;
 Kept *file_spaces(File *file);
-// One lossless filter with its parameters, by its long or its short name.
-bool apply_filter(File *file, Obj filter, Obj params, Bytes raw, Buffer *out, size_t limit);
+// A natural number up to most in a dictionary. What is missing or null stands for fallback.
+bool get_natural(File *file, Obj dict, const char *key, size_t fallback, size_t most, size_t *v);
 bool read_box(Obj v, Box *box);
 bool read_matrix(Obj v, Matrix *matrix);

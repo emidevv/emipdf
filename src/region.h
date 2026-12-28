@@ -23,6 +23,7 @@ typedef struct {
     float *cover;  // one share for each pixel of the box
     int *link, *group;
     int n, next, level, y;  // y: the row that comes next
+    int from, to;           // the pixels of the box that can have a share in this row
     double height;          // what the rows of a mere box have in it that `cover` holds for
 } Sweep;
 bool region_outline(Region *r, Path path, Matrix m, bool even);
@@ -54,8 +55,10 @@ typedef struct {
     double first, step;  // the parameter of the first one, and from one to the next
     bool alike;          // the former
 } Field;
-bool field_load(Field *f, Arena *arena, File *file, Obj shading, Matrix ctm, bool compile);
+bool field_load(Field *f, Arena *arena, File *file, Obj shading, Matrix ctm);
+// The same shading at another place, which shares all that was loaded for the first one. Not dropped.
+bool field_again(Field *f, const Field *first, File *file, Matrix ctm);
 void field_drop(Field *f);
 bool field_ends(Field *f, Region *r);
-bool field_row(const Field *f, int slot, int y, int x0, int x1, float (*rgba)[4]);
+bool field_row(const Field *f, int slot, int y, int x0, int x1, const float *cover, float (*rgba)[4]);
 void field_ahead(Field *f, Arena *arena, Pool *pool, const Region *r);

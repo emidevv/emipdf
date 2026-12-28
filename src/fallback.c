@@ -43,6 +43,8 @@ struct Fallback {
     void (*clip_stroke_text)(fz_context *, fz_device *, const fz_text *, const fz_stroke_state *stroke, fz_matrix m,
                              fz_rect clip);
     void (*fill_image)(fz_context *, fz_device *, fz_image *, fz_matrix, float, fz_color_params);
+    void (*fill_image_mask)(fz_context *, fz_device *, fz_image *, fz_matrix, fz_colorspace *, const float *, float,
+                            fz_color_params);
     void (*clip_image_mask)(fz_context *, fz_device *, fz_image *, fz_matrix, fz_rect);
     ImageCache image, mask;
     Bytes file;
@@ -669,10 +671,11 @@ static void repair_frame(fz_context *ctx, pdf_obj *page)
         if (v && (!is_box(ctx, v, &crop) || fz_is_empty_rect(fz_intersect_rect(crop, media))))
             pdf_dict_put_rect(ctx, page, PDF_NAME(CropBox), media);
         v = pdf_dict_get_inheritable(ctx, page, PDF_NAME(Rotate));
-        if (v && (!pdf_is_number(ctx, v) || fmod(pdf_to_real(ctx, v), 90)))
-            pdf_dict_put_int(ctx, page, PDF_NAME(Rotate), 0);
+        const double angle = pdf_is_int(ctx, v) ? (double)pdf_to_int64(ctx, v) : pdf_to_real(ctx, v);
+        if (v && (!pdf_is_number(ctx, v) || fmod(angle, 90))) pdf_dict_put_int(ctx, page, PDF_NAME(Rotate), 0);
         v = pdf_dict_get(ctx, page, PDF_NAME(UserUnit));
-        if (v && !(pdf_to_real(ctx, v) > 0)) pdf_dict_put_int(ctx, page, PDF_NAME(UserUnit), 1);
+        const double unit = pdf_to_real(ctx, v);
+        if (v && !(unit > 1e-9 && unit < 1e9)) pdf_dict_put_int(ctx, page, PDF_NAME(UserUnit), 1);
     }
     fz_catch(ctx) fz_report_error(ctx);
 }
@@ -779,250 +782,35 @@ static void compact_fonts(fz_context *ctx, pdf_page *page)
 }
 #endif
 
-// For a deeply downscaled JPEG 2000 image use its wavelet pyramid.
-// MuPDF's public image loader always decodes JPX at full resolution,
-// even when Fitz will immediately discard most of the samples. Use
-// the OpenJPEG decoder already bundled in libmupdf-third. The public
-// OpenJPEG 2.x declarations below have MuPDF's symbol prefix (the
-// separate openjpeg.h isn't installed with the MuPDF headers).
-/*
-* The copyright in this software is being made available under the 2-clauses
-* BSD License, included below. This software may be subject to other third
-* party and contributor rights, including patent rights, and no such rights
-* are granted under this license.
-*
-* Copyright (c) 2002-2014, Universite catholique de Louvain (UCL), Belgium
-* Copyright (c) 2002-2014, Professor Benoit Macq
-* Copyright (c) 2001-2003, David Janssens
-* Copyright (c) 2002-2003, Yannick Verschueren
-* Copyright (c) 2003-2007, Francois-Olivier Devaux
-* Copyright (c) 2003-2014, Antonin Descampe
-* Copyright (c) 2005, Herve Drolon, FreeImage Team
-* Copyright (c) 2006-2007, Parvatha Elangovan
-* Copyright (c) 2008, Jerome Fimes, Communications & Systemes <jerome.fimes@c-s.fr>
-* Copyright (c) 2010-2011, Kaori Hagihara
-* Copyright (c) 2011-2012, Centre National d'Etudes Spatiales (CNES), France
-* Copyright (c) 2012, CS Systemes d'Information, France
-* All rights reserved.
-*
-* Redistribution and use in source and binary forms, with or without
-* modification, are permitted provided that the following conditions
-* are met:
-* 1. Redistributions of source code must retain the above copyright
-*    notice, this list of conditions and the following disclaimer.
-* 2. Redistributions in binary form must reproduce the above copyright
-*    notice, this list of conditions and the following disclaimer in the
-*    documentation and/or other materials provided with the distribution.
-*
-* THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS `AS IS'
-* AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-* IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-* ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-* LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-* CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-* SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-* INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-* CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-* ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-* POSSIBILITY OF SUCH DAMAGE.
-*/
-enum COLOR_SPACE {
-    OPJ_CLRSPC_UNKNOWN = -1,
-    OPJ_CLRSPC_UNSPECIFIED,
-    OPJ_CLRSPC_SRGB,
-    OPJ_CLRSPC_GRAY,
-    OPJ_CLRSPC_SYCC,
-    OPJ_CLRSPC_EYCC,
-    OPJ_CLRSPC_CMYK
-};
-enum CODEC_FORMAT { OPJ_CODEC_UNKNOWN = -1, OPJ_CODEC_J2K, OPJ_CODEC_JPT, OPJ_CODEC_JP2, OPJ_CODEC_JPP, OPJ_CODEC_JPX };
-struct opj_dparameters {
-    uint32_t cp_reduce, cp_layer;
-    char infile[4096], outfile[4096];
-    int decod_format, cod_format;
-    uint32_t DA_x0, DA_x1, DA_y0, DA_y1;
-    int m_verbose;
-    uint32_t tile_index, nb_tile_to_decode;
-    int jpwl_correct, jpwl_exp_comps, jpwl_max_tiles;
-    unsigned flags;
-};
-struct opj_image_comp {
-    uint32_t dx, dy, w, h, x0, y0, prec, bpp, sgnd, resno_decoded, factor;
-    int32_t *data;
-    uint16_t alpha;
-};
-struct opj_image {
-    uint32_t x0, y0, x1, y1, numcomps;
-    enum COLOR_SPACE color_space;
-    struct opj_image_comp *comps;
-    Byte *icc_profile_buf;
-    uint32_t icc_profile_len;
-};
-typedef void *opj_codec_t;
-typedef void *opj_stream_t;
-
-// Some shared builds export only Fitz itself. Let the usual Fitz
-// image path handle JPX when the bundled codec API isn't exported.
-#if defined(__APPLE__) && defined(__clang__)
-#define OPJ_OPTIONAL __attribute__((weak_import))
-#elif defined(__GNUC__)
-#define OPJ_OPTIONAL __attribute__((weak))
-#else
-#define OPJ_OPTIONAL
-#endif
-extern OPJ_OPTIONAL opj_codec_t *fz_opj_create_decompress(enum CODEC_FORMAT);
-extern OPJ_OPTIONAL void fz_opj_destroy_codec(opj_codec_t *);
-extern OPJ_OPTIONAL void fz_opj_set_default_decoder_parameters(struct opj_dparameters *);
-extern OPJ_OPTIONAL int fz_opj_setup_decoder(opj_codec_t *, struct opj_dparameters *);
-extern OPJ_OPTIONAL opj_stream_t *fz_opj_stream_default_create(int);
-extern OPJ_OPTIONAL void fz_opj_stream_destroy(opj_stream_t *);
-extern OPJ_OPTIONAL void fz_opj_stream_set_user_data(opj_stream_t *, void *, void (*)(void *));
-extern OPJ_OPTIONAL void fz_opj_stream_set_user_data_length(opj_stream_t *, uint64_t);
-extern OPJ_OPTIONAL void fz_opj_stream_set_read_function(opj_stream_t *, size_t (*)(void *, size_t, void *));
-extern OPJ_OPTIONAL void fz_opj_stream_set_skip_function(opj_stream_t *, int64_t (*)(int64_t, void *));
-extern OPJ_OPTIONAL void fz_opj_stream_set_seek_function(opj_stream_t *, int (*)(int64_t, void *));
-extern OPJ_OPTIONAL int fz_opj_read_header(opj_stream_t *, opj_codec_t *, struct opj_image **);
-extern OPJ_OPTIONAL int fz_opj_decode(opj_codec_t *, opj_stream_t *, struct opj_image *);
-extern OPJ_OPTIONAL void fz_opj_image_destroy(struct opj_image *);
-#undef OPJ_OPTIONAL
-
-static bool has_jpx_decoder(void)
-{
-#if defined(__GNUC__)
-    return fz_opj_create_decompress && fz_opj_destroy_codec && fz_opj_set_default_decoder_parameters &&
-           fz_opj_setup_decoder && fz_opj_stream_default_create && fz_opj_stream_destroy &&
-           fz_opj_stream_set_user_data && fz_opj_stream_set_user_data_length && fz_opj_stream_set_read_function &&
-           fz_opj_stream_set_skip_function && fz_opj_stream_set_seek_function && fz_opj_read_header && fz_opj_decode &&
-           fz_opj_image_destroy;
-#else
-    return true;
-#endif
-}
-
-typedef struct {
-    const Byte *src;
-    size_t size, pos;
-} JpxInput;
-
-static size_t jpx_read(void *out, size_t count, void *arg)
-{
-    JpxInput *s = arg;
-    size_t left = s->size - s->pos;
-    if (!left) return SIZE_MAX;
-    if (count > left) count = left;
-    memcpy(out, s->src + s->pos, count);
-    s->pos += count;
-    return count;
-}
-
-static int64_t jpx_skip(int64_t delta, void *arg)
-{
-    JpxInput *s = arg;
-    if (delta < 0 || (uint64_t)delta > s->size - s->pos) return -1;
-    s->pos += (size_t)delta;
-    return delta;
-}
-
-static int jpx_seek(int64_t pos, void *arg)
-{
-    JpxInput *s = arg;
-    if (pos < 0 || (uint64_t)pos > s->size) return 0;
-    s->pos = (size_t)pos;
-    return 1;
-}
-
-// No throwing calls in the codec callbacks. The Fitz lock routes all
-// OpenJPEG allocations through this document's checked allocator.
-// Without a width any size will do. A caller with an indexed colour space
-// wants the values themselves, not the palette of the file.
-static struct opj_image *read_level(JpxInput *input, int level, unsigned w, unsigned h, bool indexed)
-{
-    enum CODEC_FORMAT format = input->src[0] == 255 && input->src[1] == 79 ? OPJ_CODEC_J2K : OPJ_CODEC_JP2;
-    opj_codec_t *codec = fz_opj_create_decompress(format);
-    if (!codec) return NULL;
-    opj_stream_t *stream = fz_opj_stream_default_create(1);
-    struct opj_image *img = NULL;
-    if (stream) {
-        struct opj_dparameters params;
-        fz_opj_set_default_decoder_parameters(&params);
-        params.cp_reduce = level;
-        params.flags |= indexed;  // OPJ_DPARAMETERS_IGNORE_PCLR_CMAP_CDEF_FLAG
-        fz_opj_stream_set_user_data(stream, input, NULL);
-        fz_opj_stream_set_user_data_length(stream, input->size);
-        fz_opj_stream_set_read_function(stream, jpx_read);
-        fz_opj_stream_set_skip_function(stream, jpx_skip);
-        fz_opj_stream_set_seek_function(stream, jpx_seek);
-        if (!fz_opj_setup_decoder(codec, &params) || !fz_opj_read_header(stream, codec, &img) || !img || img->x0 ||
-            img->y0 || (w && (img->x1 != w || img->y1 != h)) || img->numcomps > 32 ||
-            !fz_opj_decode(codec, stream, img)) {
-            if (img) fz_opj_image_destroy(img);
-            img = NULL;
-        }
-        fz_opj_stream_destroy(stream);
-    }
-    fz_opj_destroy_codec(codec);
-    return img;
-}
-
-static fz_pixmap *jpx_pixels(fz_context *ctx, fz_image *source, struct opj_image *img, int level)
-{
-    unsigned n = source->n, channels = img->numcomps;
-    if (!img->comps || channels < n || channels > n + 1 ||
-        (img->color_space != OPJ_CLRSPC_UNSPECIFIED &&
-         img->color_space != (n == 3 ? OPJ_CLRSPC_SRGB : OPJ_CLRSPC_GRAY)))
-        return NULL;
-    unsigned step = 1u << level;
-    unsigned w = ((unsigned)source->w + step - 1) / step;
-    unsigned h = ((unsigned)source->h + step - 1) / step;
-    for (unsigned i = 0; i < channels; ++i) {
-        struct opj_image_comp *c = &img->comps[i];
-        if (!c->data || c->dx != 1 || c->dy != 1 || c->x0 || c->y0 || c->w != w || c->h != h || c->prec != 8 ||
-            c->sgnd || c->factor != (unsigned)level || (i < n ? c->alpha != 0 : c->alpha != 1))
-            return NULL;
-    }
-    // Wavelets filter straight color components and alpha separately.
-    // These are poor estimates of premultiplied samples near transparency
-    // edges. Leave such images to the full decoder.
-    if (channels > n) {
-        const int32_t *a = img->comps[n].data;
-        for (size_t i = 0; i < (size_t)w * h; ++i)
-            if (a[i] != 255) return NULL;
-    }
-    fz_pixmap *pix = fz_new_pixmap(ctx, source->colorspace, w, h, NULL, 0);
-    for (unsigned i = 0; i < n; ++i) {
-        const int32_t *plane = img->comps[i].data;
-        for (unsigned y = 0; y < h; ++y) {
-            Byte *row = pix->samples + y * pix->stride;
-            for (unsigned x = 0; x < w; ++x) row[n * x + i] = (Byte)*plane++;
-        }
-    }
-    return pix;
-}
-
+// MuPDF decodes all samples of a JPEG 2000 picture, even if few of them are seen. This is the same
+// picture with fewer of them. One with opacity stays as it is.
 static fz_image *reduce_jpx(fz_context *ctx, fz_image *source, fz_buffer *buf, int level)
 {
     Byte *data;
-    size_t size = fz_buffer_storage(ctx, buf, &data);
-    if (size < 2 || size > (256u << 20)) return NULL;
-    JpxInput input = {data, size, 0};
-    struct opj_image *img = NULL;
+    const size_t size = fz_buffer_storage(ctx, buf, &data);
+    JpxPicture q;
+    Buffer samples = {0};
+    Jpx *j = jpx_open(NULL, (Bytes){data, size}, level, false, &q);
+    const double step = 1 << q.level;
+    const bool ok = j && q.n == source->n && !q.x0 && !q.y0 && q.x1 * step == source->w && q.y1 * step == source->h &&
+                    jpx_samples(j, q.n, &samples);
+    jpx_close(j);
+    if (!ok) return NULL;
     fz_pixmap *pix = NULL;
     fz_image *reduced = NULL;
-    fz_var(img);
     fz_var(pix);
     fz_var(reduced);
     fz_try(ctx)
     {
-        fz_opj_lock(ctx);
-        img = read_level(&input, level, (unsigned)source->w, (unsigned)source->h, false);
-        if (img) pix = jpx_pixels(ctx, source, img, level);
-        if (pix) reduced = fz_new_image_from_pixmap(ctx, pix, NULL);
+        const size_t row = (size_t)q.w * q.n;
+        pix = fz_new_pixmap(ctx, source->colorspace, q.w, q.h, NULL, 0);
+        for (int y = 0; y < q.h; ++y) memcpy(pix->samples + y * pix->stride, samples.data + y * row, row);
+        reduced = fz_new_image_from_pixmap(ctx, pix, NULL);
     }
     fz_always(ctx)
     {
-        if (img) fz_opj_image_destroy(img);
-        fz_opj_unlock(ctx);
         fz_drop_pixmap(ctx, pix);
+        discard(&samples);
     }
     fz_catch(ctx) fz_report_error(ctx);
     return reduced;
@@ -1066,10 +854,10 @@ typedef struct {
     Press *press;      // for the samples of four inks
 } Plane;
 
-enum { NO_CODEC, JPEG_CODEC, FAX_CODEC, BILEVEL_CODEC, WAVELET_CODEC };
 typedef struct {
-    int kind, transform, level;
-    int k, eol, align, cols, rows, end, black;
+    Packing kind;
+    int transform, level;
+    Fax fax;
 } Codec;
 enum { MAX_PICTURE = 512u << 20, CUBE = 33 };
 
@@ -1092,21 +880,6 @@ static Obj entry(const Source *s, const char *key, const char *brief)
     return word(v, "null") ? (Obj){0} : v;
 }
 
-static bool flag(File *file, Obj dict, const char *key, int fallback, int *out)
-{
-    Obj v = get(file, dict, key);
-    *out = v.kind ? word(v, "true") : fallback;
-    return !v.kind || *out || word(v, "false");
-}
-
-static bool whole(File *file, Obj dict, const char *key, int fallback, int *out)
-{
-    Obj v = get(file, dict, key);
-    bool good = v.kind == NUMBER && v.integer && fabs(v.num) <= 1000000;
-    *out = good ? (int)v.num : fallback;
-    return !v.kind || good;
-}
-
 // Exactly count bytes, or nothing. What the codec has beyond them is ignored.
 static bool run_codec(const Codec *c, Bytes in, Byte *out, size_t count)
 {
@@ -1121,8 +894,9 @@ static bool run_codec(const Codec *c, Bytes in, Byte *out, size_t count)
     fz_try(ctx)
     {
         source = fz_open_memory(ctx, in.data, in.len);
-        if (c->kind == JPEG_CODEC) stream = fz_open_dctd(ctx, source, c->transform, 0, c->level, NULL);
-        else stream = fz_open_faxd(ctx, source, c->k, c->eol, c->align, c->cols, c->rows, c->end, c->black);
+        const Fax *f = &c->fax;
+        if (c->kind == BY_DCT) stream = fz_open_dctd(ctx, source, c->transform, 0, c->level, NULL);
+        else stream = fz_open_faxd(ctx, source, f->k, f->eol, f->align, f->cols, f->rows, f->end, f->black);
         ok = fz_read(ctx, stream, out, count) == count && !stream->error && !source->error;
     }
     fz_always(ctx)
@@ -1163,138 +937,35 @@ static bool jpeg_size(Bytes raw, int *w, int *h, int *n)
     return false;
 }
 
-static void from_ycc(Byte *c, size_t size)
+// All samples of a wavelet picture
+static bool fetch_plane(Plane *p)
 {
-    for (const Byte *end = c + size; c < end; c += 3) {
-        double y = c[0] / 255., b = c[1] / 255. - .5, r = c[2] / 255. - .5;
-        c[0] = channel(y + 1.402 * r);
-        c[1] = channel(y - .344136 * b - .714136 * r);
-        c[2] = channel(y + 1.772 * b);
-    }
-}
-
-// JPEG 2000 with the decoder of the library, for what our own one does not read.
-static bool library_samples(Plane *p, Bytes raw, int level, bool indexed, int parts, int *found)
-{
-    if (!has_jpx_decoder() || raw.len < 12 || raw.len > (256u << 20)) return false;
-    fz_alloc_context allocator;
-    fz_context *ctx = native_fitz(&allocator);
-    if (!ctx) return false;
-    bool ok = false;
-    struct opj_image *img = NULL;
-    fz_var(img);
-    fz_var(ok);
-    fz_try(ctx)
-    {
-        fz_opj_lock(ctx);
-        // A picture has fewer levels than asked for if this fails.
-        int used = level + 1;
-        while (!img && used > 0) {
-            JpxInput input = {raw.data, raw.len, 0};
-            img = read_level(&input, --used, 0, 0, indexed);
-        }
-        int n = 0, all = img ? (int)img->numcomps : 0;
-        ok = img && img->comps && all;
-        for (int i = 0; ok && i < all; ++i) {
-            struct opj_image_comp *c = img->comps + i;
-            ok = c->data && c->dx && c->dy && c->w && c->h && c->prec && c->prec <= 16 && !c->x0 && !c->y0;
-            if (!c->alpha) ok = ok && n++ == i;
-            // Transparency inside the codestream is only for /SMaskInData,
-            // so it has to be opaque.
-            else
-                for (size_t j = 0, count = (size_t)c->w * c->h; ok && j < count; ++j)
-                    ok = c->data[j] == (int)(1u << c->prec) - 1;
-        }
-        ok = ok && (parts ? n == parts : n == 1 || n == 3 || n == 4) && !img->x0 && !img->y0;
-        if (ok) {
-            unsigned step = 1u << used;
-            p->w = (int)((img->x1 + step - 1) / step);
-            p->h = (int)((img->y1 + step - 1) / step);
-            p->wide = (double)img->x1 / step;
-            p->high = (double)img->y1 / step;
-            // The filters keep every second sample in its place, the first one too.
-            p->shift = .5 * (1 - 1. / step);
-            p->n = n;
-            p->bits = 8;
-            p->stride = (size_t)p->w * n;
-            size_t size = p->stride * p->h;
-            ok = reserve(&p->hold, size, MAX_PICTURE);
-            p->hold.len = ok ? size : 0;
-        }
-        for (int i = 0; ok && i < n; ++i) {
-            struct opj_image_comp *c = img->comps + i;
-            int shift = c->sgnd ? 1 << (c->prec - 1) : 0, top = (int)(1u << c->prec) - 1;
-            for (int y = 0; y < p->h; ++y) {
-                const int32_t *row = c->data + (size_t)((uint64_t)y * c->h / p->h) * c->w;
-                Byte *out = p->hold.data + (size_t)y * p->stride + i;
-                for (int x = 0; x < p->w; ++x, out += n) {
-                    int v = row[c->w == (unsigned)p->w ? (size_t)x : (size_t)((uint64_t)x * c->w / p->w)] + shift;
-                    v = v < 0 ? 0 : v > top ? top : v;
-                    *out = (Byte)(indexed || top == 255 ? v
-                                  : top > 255           ? v >> (c->prec - 8)
-                                                        : (v * 255 + top / 2) / top);
-                }
-            }
-        }
-        if (ok && n == 3 && img->color_space == OPJ_CLRSPC_SYCC) from_ycc(p->hold.data, p->hold.len);
-        else if (ok && (img->color_space == OPJ_CLRSPC_EYCC ||
-                        (n == 3 && (img->comps[1].dx != img->comps[0].dx || img->comps[1].dy != img->comps[0].dy))))
-            ok = false;
-        if (ok) *found = img->color_space == OPJ_CLRSPC_CMYK ? 4 : n;
-    }
-    fz_always(ctx)
-    {
-        if (img) fz_opj_image_destroy(img);
-        fz_opj_unlock(ctx);
-    }
-    fz_catch(ctx)
-    {
-        fz_report_error(ctx);
-        ok = false;
-    }
-    fz_drop_context(ctx);
+    if (!p->jpx) return true;
+    bool ok = jpx_samples(p->jpx, p->n, &p->hold);
+    jpx_close(p->jpx);
+    p->jpx = NULL;
+    p->data = p->hold.data;
     return ok;
 }
 
-// JPEG 2000 at the lowest resolution that still has enough samples.
-static bool wavelet_samples(Plane *p, Pool *pool, Bytes raw, int level, bool indexed, int parts, int *found)
+// JPEG 2000 at the lowest resolution that still has enough samples. What it has beside the colours
+// is only for /SMaskInData (ISO 32000-2, table 87), which picture_layer() leaves to others.
+static bool wavelet_samples(Plane *p, Pool *pool, Bytes raw, int level, bool indexed, int parts)
 {
     JpxPicture q;
     Jpx *j = jpx_open(pool, raw, level, indexed, &q);
-    if (!j) return library_samples(p, raw, level, indexed, parts, found);
-    int n = q.inks;
-    bool ok = (parts ? n == parts : n == 1 || n == 3 || n == 4) && !q.x0 && !q.y0 && q.colors != JPX_FOREIGN &&
-              (n != 3 || !q.uneven || q.colors == JPX_YCC);
+    if (!j) return false;
+    p->n = jpx_inks(&q, parts);
     p->w = q.w;
     p->h = q.h;
     p->wide = q.x1;
     p->high = q.y1;
-    p->shift = .5 * (1 - 1. / (1 << q.level));  // as above
-    p->n = n;
+    // The filters keep every second sample in its place, the first one too.
+    p->shift = .5 * (1 - 1. / (1 << q.level));
     p->bits = 8;
-    p->stride = (size_t)q.w * n;
-    *found = q.colors == JPX_CMYK ? 4 : n;
-    if (ok && p->later && n == q.n && q.colors != JPX_YCC) {
-        p->jpx = j;
-        return true;
-    }
-    ok = ok && jpx_samples(j, &p->hold);
-    jpx_close(j);
-    // Transparency inside the codestream is only for /SMaskInData,
-    // so it has to be opaque.
-    Byte *out = p->hold.data;
-    for (size_t i = 0, count = q.n > n ? (size_t)q.w * q.h : 0; ok && i < count; ++i) {
-        const Byte *in = p->hold.data + i * q.n;
-        for (int k = 0; k < n; ++k) *out++ = in[k];
-        for (int k = n; k < q.n; ++k) ok = ok && in[k] == 255;
-    }
-    if (!ok) {
-        discard(&p->hold);
-        return false;
-    }
-    p->hold.len = p->stride * p->h;
-    if (n == 3 && q.colors == JPX_YCC) from_ycc(p->hold.data, p->hold.len);
-    return true;
+    p->stride = (size_t)q.w * p->n;
+    p->jpx = j;
+    return p->n && !q.x0 && !q.y0 && (p->later || fetch_plane(p));
 }
 
 static void sample_color(const Plane *p, const unsigned *raw, Byte *rgba)
@@ -1382,6 +1053,7 @@ static bool plane_colors(Plane *p, File *f, bool mask, Color ink, const double *
         p->cube = take(&p->arena, CUBE * CUBE * CUBE + 1, sizeof *p->cube);
         if (!p->cube || !parallel(file_pool(f), CUBE, cube_slice, p)) return false;
     }
+    if (!p->ready && !p->press && !p->cube) tint_translate(&p->tint, &p->arena);
     return true;
 }
 
@@ -1413,60 +1085,32 @@ static bool load_plane(Plane *p, const Source *s, bool mask, double across, doub
         depth = 1;
     } else if (bits.kind && (!natural(bits, 16, &depth) || !depth || (depth & (depth - 1)))) return false;
 
-    // Take off the lossless filters in front of a picture codec. A chain
-    // without a codec is left to the reader of streams.
+    // The lossless filters in front of a picture codec come off first, others when the size of the samples is known.
     Codec codec = {.transform = -1};
-    Bytes raw = s->raw;
-    Buffer step[2] = {0};
-    int links = 0;
-    Obj last = {0}, args = {0};
-    for (; links < 9; ++links) {
-        Obj one = filter.kind == ARRAY ? resolve(f, item(filter, links)) : links ? (Obj){0} : filter;
-        if (!one.kind) break;
-        last = one;
-    }
-    codec.kind = name(last, "DCTDecode") || name(last, "DCT")        ? JPEG_CODEC
-                 : name(last, "CCITTFaxDecode") || name(last, "CCF") ? FAX_CODEC
-                 : name(last, "JBIG2Decode")                         ? BILEVEL_CODEC
-                 : name(last, "JPXDecode")                           ? WAVELET_CODEC
-                                                                     : NO_CODEC;
-    bool ok = links < 9, simple = !codec.kind && !s->brief;
-    for (int i = 0; ok && !simple && i < links; ++i) {
-        Obj one = filter.kind == ARRAY ? resolve(f, item(filter, i)) : filter;
-        args = params.kind == ARRAY ? resolve(f, item(params, i)) : links == 1 ? params : (Obj){0};
-        if (word(args, "null")) args = (Obj){0};
-        ok = one.kind == NAME && (!args.kind || args.kind == DICT) &&
-             (links == 1 || !params.kind || params.kind == ARRAY);
-        if (!ok || (codec.kind && i == links - 1)) break;
-        Buffer *next = step + (i & 1);
-        discard(next);
-        ok = apply_filter(f, one, args, raw, next, MAX_PICTURE);
-        raw = bytes(next);
-    }
-    if (codec.kind == JPEG_CODEC)
-        ok = ok && whole(f, args, "ColorTransform", -1, &codec.transform) && codec.transform >= -1 &&
-             codec.transform <= 1;
-    else if (codec.kind == FAX_CODEC) {
-        ok = ok && whole(f, args, "K", 0, &codec.k) && whole(f, args, "Columns", 1728, &codec.cols) &&
-             whole(f, args, "Rows", 0, &codec.rows) && flag(f, args, "EndOfLine", 0, &codec.eol) &&
-             flag(f, args, "EncodedByteAlign", 0, &codec.align) && flag(f, args, "EndOfBlock", 1, &codec.end) &&
-             flag(f, args, "BlackIs1", 0, &codec.black) && codec.cols == (int)width && codec.rows >= 0;
-    }
-    if ((codec.kind == FAX_CODEC || codec.kind == BILEVEL_CODEC) && !bits.kind) depth = 1;
-    if (codec.kind == WAVELET_CODEC && p->stencil) ok = false;
+    Payload data;
+    if (!payload_open(f, s->raw, filter, params, &data)) return false;
+    codec.kind = stream_codec(&data);
+    const bool pressed = codec.kind > BY_RUNS;
+    const Obj args = pressed ? data.filter[data.count - 1].params : (Obj){0};
+    data.enough = stream_pressed((int)width, (int)height);
+    bool ok = !pressed || stream_strip(f, &data, 1, MAX_PICTURE);
+    const Bytes raw = data.data;
+    if (codec.kind == BY_DCT) ok = ok && jpeg_transform(f, args, &codec.transform);
+    if (codec.kind == BY_FAX) ok = ok && fax_open(f, args, &codec.fax) && (size_t)codec.fax.cols == width;
+    if ((codec.kind == BY_FAX || codec.kind == BY_JBIG2) && !bits.kind) depth = 1;
+    if (codec.kind == BY_JPX && p->stencil) ok = false;
     // There is nothing to see of a JPEG picture that never starts.
-    p->empty = ok && !mask && codec.kind == JPEG_CODEC && raw.len && !find(raw.data, raw.data + raw.len, "\377\330");
+    p->empty = ok && !mask && codec.kind == BY_DCT && raw.len && !find(raw.data, raw.data + raw.len, "\377\330");
     if (p->empty) {
-        discard(step);
-        discard(step + 1);
+        stream_close(&data);
         return true;
     }
 
     // Samples per pixel decide how far a codec may reduce the picture. Wavelets
     // are good filters, so that 1.5 are enough. JPEG only averages: 3.
     double ratio = fmin(width / fmax(across, 1), height / fmax(down, 1)) / 3;
-    int level = 0, found = 0;
-    while (level < 5 && ratio >= (codec.kind == WAVELET_CODEC ? 1 : 2) << level) ++level;
+    int level = 0;
+    while (level < 5 && ratio >= (codec.kind == BY_JPX ? 1 : 2) << level) ++level;
     Obj key = mask || p->stencil ? (Obj){0} : entry(s, "Mask", "Mask");
     p->keyed = key.kind == ARRAY && !entry(s, "SMask", "SMask").kind;
 
@@ -1485,16 +1129,17 @@ static bool load_plane(Plane *p, const Source *s, bool mask, double across, doub
         n = p->tint.parts;
         p->smooth = order == 3;
         ok = order != 0 && n >= 1 && n <= MAX_PARTS;
-    } else ok = codec.kind == WAVELET_CODEC;
+    } else ok = codec.kind == BY_JPX;
     double natural_range[2 * MAX_PARTS];
     memcpy(natural_range, p->decode, sizeof natural_range);
 
     if (!ok) (void)0;
-    else if (codec.kind == WAVELET_CODEC) {
+    else if (codec.kind == BY_JPX) {
         ok = wavelet_samples(p, file_pool(f), raw, order == 2 || p->keyed ? 0 : level, order == 2,
-                             space.kind || mask ? n : 0, &found);
+                             space.kind || mask ? n : 0);
         if (ok && !space.kind && !mask) {
-            ok = (found != 4 || !field(catalog(f), "OutputIntents").kind) && found == p->n && device_space(p, f, found);
+            n = p->n;
+            ok = (n == 1 || n == 3 || (n == 4 && !field(catalog(f), "OutputIntents").kind)) && device_space(p, f, n);
         }
         // By ISO 32000-2, 7.4.9 /Decode only holds for masks here. But programs write
         // it and readers follow it, except for the numbers of a palette.
@@ -1510,7 +1155,7 @@ static bool load_plane(Plane *p, const Source *s, bool mask, double across, doub
         p->h = (int)height;
         p->wide = p->w;
         p->high = p->h;
-        if (codec.kind == JPEG_CODEC) {
+        if (codec.kind == BY_DCT) {
             ok = jpeg_size(raw, &jw, &jh, &jn) && jw == p->w && jh == p->h && jn == n && !p->stencil &&
                  (!bits.kind || depth == 8);
             codec.level = level > 3 ? 3 : level;
@@ -1521,7 +1166,7 @@ static bool load_plane(Plane *p, const Source *s, bool mask, double across, doub
             p->wide /= unit;
             p->high /= unit;
             depth = 8;
-        } else if (codec.kind) ok = depth == 1 && n == 1;
+        } else if (pressed) ok = depth == 1 && n == 1;
         else ok = p->stencil || bits.kind;
         p->n = n;
         p->bits = (int)depth;
@@ -1529,22 +1174,22 @@ static bool load_plane(Plane *p, const Source *s, bool mask, double across, doub
         size_t size = p->stride * p->h;
         p->taken = size;
         ok = ok && size <= MAX_PICTURE;
-        if (ok && codec.kind == BILEVEL_CODEC) {
-            Jbig2Status status = jbig2_decode(f, s->dict, raw, p->w, p->h, &p->hold);
+        if (ok && codec.kind == BY_JBIG2) {
+            Jbig2Status status = jbig2_decode(f, args, raw, p->w, p->h, &p->hold);
             p->empty = status == JBIG2_EMPTY && !mask;
             ok = p->empty || (status == JBIG2_OK && p->hold.len == size);
-        } else if (ok && codec.kind) {
+        } else if (ok && pressed) {
             ok = reserve(&p->hold, size, size) && run_codec(&codec, raw, p->hold.data, size);
             p->hold.len = size;
-        } else if (ok && simple) {
-            // Some files have a line end or a few more rows behind the samples.
-            ok = decode_stream(f, s->dict, &p->hold, size + size / 8 + 65536) && p->hold.len >= size;
-        } else if (ok) {
+        } else if (ok && stream_plain(&data)) {
             ok = raw.len >= size && append(&p->hold, raw.data, size, size);
+        } else if (ok) {
+            // Some files have a line end or a few more rows behind the samples.
+            data.enough = size;
+            ok = stream_take(f, &data, 0, &p->hold, size + size / 8 + 65536) && p->hold.len >= size;
         }
     }
-    discard(step);
-    discard(step + 1);
+    stream_close(&data);
     if (!ok || p->empty) return ok;
 
     if (decode.kind && number_list(f, decode, p->decode, 2 * p->n) != 2 * p->n) return false;
@@ -1575,17 +1220,6 @@ static void drop_plane(Plane *p)
     jpx_close(p->jpx);
     discard(&p->hold);
     reset(&p->arena);
-}
-
-// All samples of a wavelet picture
-static bool fetch_plane(Plane *p)
-{
-    if (!p->jpx) return true;
-    bool ok = jpx_samples(p->jpx, &p->hold);
-    jpx_close(p->jpx);
-    p->jpx = NULL;
-    p->data = p->hold.data;
-    return ok;
 }
 
 static inline unsigned sample_at(const Plane *p, const Byte *row, size_t i)
@@ -1640,6 +1274,46 @@ static void cube_colors(const Plane *p, const Byte *row, int a, int b, Byte *q)
     }
 }
 
+// Colours that a program makes, for many samples at once. Where a sample is like the one before, so is its colour.
+static bool program_colors(const Plane *p, const Byte *row, int a, int b, Byte *q)
+{
+    enum { MANY = 4 * FUNC_LANES };
+    Registers *bank = tint_bank(&p->tint);
+    double *value = mem_new((size_t)p->n * MANY, sizeof *value);
+    float (*rgb)[4] = mem_new(MANY, sizeof *rgb);
+    bool ok = bank && value && rgb;
+    for (int x = a, end; ok && x < b; x = end) {
+        const double *in[MAX_PARTS];
+        int which[MANY], n = 0;
+        unsigned last[MAX_PARTS] = {0};
+        end = b - x < MANY ? b : x + MANY;
+        for (int i = x; i < end; ++i) {
+            bool same = i > x, hidden = p->keyed;
+            for (int k = 0; k < p->n; ++k) {
+                const unsigned v = sample_at(p, row, (size_t)i * p->n + k);
+                const double *d = p->decode + 2 * k;
+                value[k * MANY + n] = d[0] + v * (d[1] - d[0]) / ((1u << p->bits) - 1);
+                same &= v == last[k];
+                hidden = hidden && (int)v >= p->key[2 * k] && (int)v <= p->key[2 * k + 1];
+                last[k] = v;
+            }
+            n += !same;
+            which[i - x] = hidden ? -1 : n - 1;
+        }
+        for (int k = 0; k < p->n; ++k) in[k] = value + k * MANY;
+        ok = tint_row(&p->tint, bank, in, n, rgb);
+        for (int i = 0; ok && i < end - x; ++i, q += 4) {
+            const float *c = which[i] < 0 ? NULL : rgb[which[i]];
+            for (int k = 0; k < 3; ++k) q[k] = c ? channel(c[k]) : 0;
+            q[3] = c ? 255 : 0;
+        }
+    }
+    registers_drop(bank);
+    mem_free(value);
+    mem_free(rgb);
+    return ok;
+}
+
 // Samples from column a to b as premultiplied RGBA
 static void sample_colors(const Plane *p, const Byte *row, int a, int b, Byte *q)
 {
@@ -1654,7 +1328,7 @@ static void sample_colors(const Plane *p, const Byte *row, int a, int b, Byte *q
         }
     else if (p->press) press_colors(p, row, a, b, q);
     else if (p->cube && p->bits == 8 && !p->keyed) cube_colors(p, row, a, b, q);
-    else {
+    else if (!p->tint.slots || !program_colors(p, row, a, b, q)) {
         unsigned v[MAX_PARTS] = {0}, last[MAX_PARTS] = {0};
         size_t size = (size_t)p->n * sizeof *v;
         for (int x = a; x < b; ++x, q += 4) {
@@ -1795,12 +1469,22 @@ static void comb_drop(Comb *c)
     mem_free(c->cover);
 }
 
+// Whether a picture is smoothed along its rows and along its columns: if it asks for it, where it has fewer
+// samples than pixels.
+typedef struct {
+    bool x, y;
+} Smooth;
+
+static Smooth smoothed(bool asked, const Plane *p, double across, double down)
+{ return (Smooth){asked && p->wide < across, asked && p->high < down}; }
+
 typedef struct {
     const Plane *picture, *mask;  // both are reduced each for itself
     Axis x, y, mx, my;            // columns and rows of samples
-    bool turned, smooth;          // turned: a column of samples is a row of the page
+    Smooth smooth, mask_smooth;
+    bool turned;                  // a column of samples is a row of the page
     double opacity;
-    Frame *im;
+    Frame *im[2];          // the page, and another one that gets the same, or NULL
     int left, top, w, h;   // window of the page
     const uint64_t *bits;  // 8x8 points of each pixel inside the clip
     // For pictures that are not upright:
@@ -1818,8 +1502,10 @@ static inline void blend_pixel(const Lay *l, int px, int py, const float *rgba, 
     double a = k * rgba[3] / 255;
     if (!(a > 0)) return;
     if (a > 1) a = 1;
-    Byte *dst = l->im->data + 3 * ((size_t)py * l->im->w + px);
-    for (int c = 0; c < 3; ++c) dst[c] = channel((k * rgba[c] + (1 - a) * dst[c]) / 255);
+    for (int i = 0; i < 2 && l->im[i]; ++i) {
+        Byte *dst = l->im[i]->data + 3 * ((size_t)py * l->im[i]->w + px);
+        for (int c = 0; c < 3; ++c) dst[c] = channel((k * rgba[c] + (1 - a) * dst[c]) / 255);
+    }
 }
 
 // The parts of a tap with a zero and with a one below it, for single bits.
@@ -1959,14 +1645,14 @@ static bool plain_mask(const Plane *p)
 static bool lay_wavelets(Pool *pool, const Lay *l, const double box[4])
 {
     const Plane *p = l->picture, *m = l->mask;
-    ptrdiff_t line = 3 * (ptrdiff_t)l->im->w;
+    const ptrdiff_t line = 3 * (ptrdiff_t)l->im[0]->w, first = l->top * line + 3 * (ptrdiff_t)l->left;
     RowPicture r = {.jpx = p->jpx,
                     .parts = p->n,
                     .colors = plain_colors(p) ? NULL : row_colors,
                     .space = p,
-                    .twice = l->smooth,
+                    .twice = l->smooth.y,
                     .inside = l->bits,
-                    .page = l->im->data + l->top * line + 3 * (ptrdiff_t)l->left,
+                    .page = {l->im[0]->data + first, l->im[1] ? l->im[1]->data + first : NULL},
                     .across = l->turned ? line : 3,
                     .down = l->turned ? 3 : line};
     int16_t opacity[256];
@@ -2028,11 +1714,11 @@ static bool shrink_row(void *arg, int row, int slot)
     return true;
 }
 
-static inline void cell_color(const Byte *cells, Box area, Point q, bool smooth, float *sum, float weight)
+static inline void cell_color(const Byte *cells, Box area, Point q, Smooth smooth, float *sum, float weight)
 {
     int x0 = (int)area.x0, y0 = (int)area.y0, x1 = (int)area.x1, y1 = (int)area.y1;
     size_t w = (size_t)(x1 - x0);
-    if (!smooth) {
+    if (!smooth.x || !smooth.y) {
         int x = (int)floor(q.x), y = (int)floor(q.y);
         x = x < x0 ? x0 : x >= x1 ? x1 - 1 : x;
         y = y < y0 ? y0 : y >= y1 ? y1 - 1 : y;
@@ -2075,13 +1761,15 @@ static bool lay_points(void *arg, int row, int slot)
             }
             float c[4] = {0}, m[4] = {0};
             cell_color(l->cells, l->area, map(l->inverse, px, py), l->smooth, c, 1);
-            cell_color(l->mask_cells, l->mask_area, map(l->mask_inverse, px, py), l->smooth, m, 1);
+            cell_color(l->mask_cells, l->mask_area, map(l->mask_inverse, px, py), l->mask_smooth, m, 1);
             for (int i = 0; i < 4; ++i) sum[i] += weight * c[i] * m[3] / 255;
         }
         double k = l->opacity, a = fmin(1, k * sum[3] / 255);
         if (!(a > 0)) continue;
-        Byte *dst = l->im->data + 3 * ((size_t)(l->top + row) * l->im->w + l->left + x);
-        for (int c = 0; c < 3; ++c) dst[c] = channel((k * sum[c] + (1 - a) * dst[c]) / 255);
+        for (int i = 0; i < 2 && l->im[i]; ++i) {
+            Byte *dst = l->im[i]->data + 3 * ((size_t)(l->top + row) * l->im[i]->w + l->left + x);
+            for (int c = 0; c < 3; ++c) dst[c] = channel((k * sum[c] + (1 - a) * dst[c]) / 255);
+        }
     }
     return true;
 }
@@ -2158,7 +1846,7 @@ static void box_bits(uint64_t *bits, int w, int h, Box b)
         }
 }
 
-bool picture_layer(File *file, Frame *im, const Placed *op)
+bool picture_layer(File *file, Frame *im, Frame *other, const Placed *op)
 {
     const Draw *d = op->draw;
     Ink ink = d->ink;
@@ -2172,7 +1860,7 @@ bool picture_layer(File *file, Frame *im, const Placed *op)
     bool upright = axial(m);
     bounds = intersect(intersect(bounds, unit), (Box){0, 0, im->w, im->h});
     if (!nonempty(bounds)) return true;
-    Lay l = {.im = im, .opacity = ink.alpha, .turned = upright && !m.a};
+    Lay l = {.im = {im, other}, .opacity = ink.alpha, .turned = upright && !m.a};
     l.left = (int)floor(bounds.x0);
     l.top = (int)floor(bounds.y0);
     l.w = (int)ceil(bounds.x1) - l.left;
@@ -2183,7 +1871,7 @@ bool picture_layer(File *file, Frame *im, const Placed *op)
     uint64_t *bits = NULL;
     Pool *pool = file_pool(file);
     int threads = pool_threads(pool);
-    bool ok, masked = false, smooth = false;
+    bool ok, masked = false;
     if (d->samples) {
         const Samples *a = d->samples;
         picture = (Plane){.w = a->w,
@@ -2201,10 +1889,10 @@ bool picture_layer(File *file, Frame *im, const Placed *op)
         ok = a->stencil || device_space(&picture, file, a->n);
         memcpy(picture.decode, a->decode, sizeof a->decode);
         ok = ok && plane_colors(&picture, file, false, ink.color, natural);
+        l.smooth = smoothed(a->interpolate, &picture, across, down);
     } else {
         Obj dict = d->resource, soft = get(file, dict, "SMask"), hard = get(file, dict, "Mask");
         Source s = {.file = file, .dict = dict};
-        smooth = word(get(file, dict, "Interpolate"), "true");
         Obj inside = get(file, dict, "SMaskInData");
         picture.later = upright;
         ok = dict.kind == DICT && (!inside.kind || inside.num == 0) && stream_payload(file, dict, &s.raw) &&
@@ -2217,7 +1905,9 @@ bool picture_layer(File *file, Frame *im, const Placed *op)
             bool stencil = word(get(file, soft, "ImageMask"), "true");
             ok = !field(soft, "Matte").kind && (hard.kind != DICT || soft.raw.data != hard.raw.data || stencil) &&
                  stream_payload(file, soft, &t.raw) && load_plane(&mask, &t, true, across, down, (Color){0});
+            l.mask_smooth = smoothed(word(get(file, soft, "Interpolate"), "true"), &mask, across, down);
         }
+        l.smooth = smoothed(word(get(file, dict, "Interpolate"), "true"), &picture, across, down);
     }
     if (ok && picture.empty) {
         drop_plane(&picture);
@@ -2226,8 +1916,6 @@ bool picture_layer(File *file, Frame *im, const Placed *op)
     if (ok) {
         l.picture = &picture;
         if (masked) l.mask = &mask;
-        // Smoothing is for pictures with fewer samples than pixels.
-        l.smooth = smooth && picture.wide < across && picture.high < down;
         if (!picture.jpx || picture.keyed || (masked && !plain_mask(&mask))) ok = fetch_plane(&picture);
     }
     if (ok && (others || !upright)) {
@@ -2247,13 +1935,13 @@ bool picture_layer(File *file, Frame *im, const Placed *op)
         int cy = l.turned ? l.left : l.top, ch = l.turned ? l.w : l.h;
         double px = picture.wide / dx, py = picture.high / dy, qx = mask.wide / dx, qy = mask.high / dy;
         bool rows = picture.jpx;
-        ok = axis_load(&l.x, cx, cx + cw, x0, x1, ox - picture.shift / px, px, picture.w, picture.wide, l.smooth,
+        ok = axis_load(&l.x, cx, cx + cw, x0, x1, ox - picture.shift / px, px, picture.w, picture.wide, l.smooth.x,
                        rows) &&
-             axis_load(&l.y, cy, cy + ch, y0, y1, oy - picture.shift / py, py, picture.h, picture.high, l.smooth,
+             axis_load(&l.y, cy, cy + ch, y0, y1, oy - picture.shift / py, py, picture.h, picture.high, l.smooth.y,
                        rows) &&
              (!l.mask ||
-              (axis_load(&l.mx, cx, cx + cw, x0, x1, ox - mask.shift / qx, qx, mask.w, mask.wide, false, true) &&
-               axis_load(&l.my, cy, cy + ch, y0, y1, oy - mask.shift / qy, qy, mask.h, mask.high, false, true)));
+              (axis_load(&l.mx, cx, cx + cw, x0, x1, ox - mask.shift / qx, qx, mask.w, mask.wide, l.mask_smooth.x, true) &&
+               axis_load(&l.my, cy, cy + ch, y0, y1, oy - mask.shift / qy, qy, mask.h, mask.high, l.mask_smooth.y, true)));
         l.scratch = mem_zero((size_t)threads, sizeof *l.scratch);
         l.sum = mem_zero((size_t)threads, sizeof *l.sum);
         ok = ok && l.scratch && l.sum &&
@@ -2282,33 +1970,34 @@ bool picture_layer(File *file, Frame *im, const Placed *op)
     return ok;
 }
 
-// Short names in the colour space of an inline picture.
-static bool long_name(Obj v, Buffer *out)
+// Short names in the colour space of an inline picture, and what stands in for a space of the device.
+static bool long_name(Obj v, const Obj stead[3], Buffer *out)
 {
     static const char *const names[][2] = {
         {"G", "/DeviceGray"}, {"RGB", "/DeviceRGB"}, {"CMYK", "/DeviceCMYK"}, {"I", "/Indexed"}};
+    Bytes text = v.raw;
     if (v.kind == NAME)
         for (int i = 0; i < 4; ++i)
-            if (name(v, names[i][0]))
-                return append(out, names[i][1], strlen(names[i][1]), 1u << 20) && append(out, " ", 1, 1u << 20);
-    return append(out, v.raw.data, v.raw.len, 1u << 20) && append(out, " ", 1, 1u << 20);
+            if (name(v, names[i][0]) || name(v, names[i][1] + 1))
+                text = i < 3 && stead[i].kind ? stead[i].raw : (Bytes){(const Byte *)names[i][1], strlen(names[i][1])};
+    return append(out, text.data, text.len, 1u << 20) && append(out, " ", 1, 1u << 20);
 }
 
-static bool inline_space(File *file, Obj resources, Obj v, Buffer *out)
+static bool inline_space(File *file, Obj resources, Obj v, const Obj stead[3], Buffer *out)
 {
-    if (v.kind == NAME && !name(v, "G") && !name(v, "RGB") && !name(v, "CMYK") && !name(v, "DeviceGray") &&
-        !name(v, "DeviceRGB") && !name(v, "DeviceCMYK")) {
-        v = resource(file, resources, "ColorSpace", v);
-        if (v.kind != NAME && v.kind != ARRAY) return false;
+    if (v.kind == NAME && !name(v, "DeviceGray") && !name(v, "DeviceRGB") && !name(v, "DeviceCMYK")) {
+        const Obj own = resource(file, resources, "ColorSpace", v);
+        if (own.kind == NAME || own.kind == ARRAY) v = own;
+        else if (!name(v, "G") && !name(v, "RGB") && !name(v, "CMYK")) return false;
     }
-    if (v.kind != ARRAY) return long_name(v, out);
+    if (v.kind != ARRAY) return long_name(v, stead, out);
     if (!append(out, "[", 1, 1u << 20)) return false;
     Lexer t = elements(v);
     for (int i = 0;; ++i) {
         Obj part = object(&t);
         if (part.kind == END) return append(out, "] ", 2, 1u << 20);
         if (part.kind == INVALID ||
-            !(i < 2 ? long_name(part, out)
+            !(i < 2 ? long_name(part, stead, out)
                     : append(out, part.raw.data, part.raw.len, 1u << 20) && append(out, " ", 1, 1u << 20)))
             return false;
     }
@@ -2318,11 +2007,12 @@ static bool inline_space(File *file, Obj resources, Obj v, Buffer *out)
 // plain gray, RGB or stencil samples while the page is read. The lexer starts
 // after BI and ends after EI. Without a filter the size tells where the data
 // end, else the first EI does whose data can be decoded to the full size.
-Samples *inline_picture(File *file, Arena *arena, Lexer *s, Obj resources)
+Samples *inline_picture(File *file, Arena *arena, Lexer *s, Obj resources, const Obj stead[3])
 {
     Buffer text = {0};
     Samples *out = NULL;
     Plane p = {0};
+    Source source = {0};
     bool ok = file && append(&text, "<<", 2, 1u << 20), filtered = false;
     for (int i = 0; ok; ++i) {
         Obj k = token(s);
@@ -2331,7 +2021,7 @@ Samples *inline_picture(File *file, Arena *arena, Lexer *s, Obj resources)
         ok = v.kind > INVALID && v.kind != REF && append(&text, k.raw.data, k.raw.len, 1u << 20) &&
              append(&text, " ", 1, 1u << 20) &&
              (name(k, "ColorSpace") || name(k, "CS")
-                  ? inline_space(file, resources, v, &text)
+                  ? inline_space(file, resources, v, stead, &text)
                   : append(&text, v.raw.data, v.raw.len, 1u << 20) && append(&text, " ", 1, 1u << 20));
         filtered |= (name(k, "Filter") || name(k, "F")) && !(v.kind == ARRAY && !item(v, 0).kind);
     }
@@ -2340,7 +2030,7 @@ Samples *inline_picture(File *file, Arena *arena, Lexer *s, Obj resources)
         if (*s->p++ == '\r' && s->p < s->end && *s->p == '\n') ++s->p;
         const Byte *start = s->p;
         Lexer t = lexer(bytes(&text));
-        Source source = {.file = file, .dict = object(&t), .brief = true};
+        source = (Source){.file = file, .dict = object(&t), .brief = true};
         ok = source.dict.kind == DICT;
         if (ok && !filtered) {
             source.raw = (Bytes){start, (size_t)(s->end - start)};
@@ -2355,15 +2045,17 @@ Samples *inline_picture(File *file, Arena *arena, Lexer *s, Obj resources)
                 // Some writers leave out the white space in front of it.
                 if (s->end - q < 2 || q[1] != 'I' || (s->end - q > 2 && !white(q[2])) || q == start) continue;
                 ++tries;
-                const Byte *end = q;
-                if (white(end[-1])) --end;
-                if (end > start && end[-1] == '\r' && *end == '\n') --end;
-                source.raw = (Bytes){start, (size_t)(end - start)};
-                ok = load_plane(&p, &source, false, 1e9, 1e9, (Color){0});
-                if (ok) s->p = q + 2;
-                else {
-                    drop_plane(&p);
-                    p = (Plane){0};
+                const Byte *end = white(q[-1]) ? q - 1 : q;
+                // A line end of two characters, or a checksum with the first of them as its last byte
+                const bool two = end > start && end[-1] == '\r' && *end == '\n';
+                for (int cut = 0; !ok && cut <= two; ++cut) {
+                    source.raw = (Bytes){start, (size_t)(end - start) - (size_t)cut};
+                    ok = load_plane(&p, &source, false, 1e9, 1e9, (Color){0});
+                    if (ok) s->p = q + 2;
+                    else {
+                        drop_plane(&p);
+                        p = (Plane){0};
+                    }
                 }
             }
         }
@@ -2382,6 +2074,7 @@ Samples *inline_picture(File *file, Arena *arena, Lexer *s, Obj resources)
                              .n = p.stencil ? 1 : 3,
                              .bits = p.stencil ? 1 : 8,
                              .stencil = p.stencil,
+                             .interpolate = word(entry(&source, "Interpolate", "I"), "true"),
                              .decode = {0, 1, 0, 1, 0, 1}};
             if (p.stencil) {
                 out->decode[0] = p.decode[0];
@@ -2418,7 +2111,7 @@ typedef struct {
     bool linked, exact;  // its length is an object of its own, is right in the dictionary
 } Found;
 
-// An object stream with the objects in it. Pages have no length.
+// An object stream with the objects in it.
 typedef struct {
     int id;
     uint32_t crate, index, at, len;
@@ -2441,7 +2134,7 @@ typedef struct {
     Obj dict;
 } Trailer;
 typedef struct Scan {
-    const Byte *at;  // where it goes on
+    const Byte *from, *at, *held;  // where it began, where it goes on, and what of the file before is not given back
     Found *v;
     size_t n, cap;
     Trailer trailer[64];
@@ -2462,13 +2155,14 @@ typedef struct Scan {
 } Scan;
 
 enum {
-    MAX_OBJECTS = 1 << 21,
-    MAX_NUMBER = 1 << 23,
+    MAX_OBJECTS = 1 << 22,
+    MAX_NUMBER = 1 << 24,
     MAX_COPY = 768 << 20,
     MAX_WASTE = 256 << 20,
     HOPELESS = 1 << 30,
     MAX_TEXTS = 256 << 20
 };
+#define MAX_REWRITTEN ((size_t)8 << 30)
 
 static const Found *holder(const Scan *s, const Packed *p) { return s->v + s->crate[p->crate].stream; }
 
@@ -2509,13 +2203,11 @@ static const Packed *inside(const Scan *s, int id)
 
 static Obj found_object(const Scan *s, Obj v)
 {
-    static const Byte page[] = "<</Type/Page>>";
     for (int i = 0; v.kind == REF && i < 8; ++i) {
         const Found *f = found(s, v.id);
         const Packed *p = inside(s, v.id);
         v = f ? f->value : (Obj){0};
-        const Byte *text = p && p->len ? s->crate[p->crate].text.data + p->at : page;
-        if (p) v = object(&(Lexer){text, p->len ? text + p->len : page + sizeof page - 1});
+        if (p) v = object(&(Lexer){s->crate[p->crate].text.data + p->at, s->crate[p->crate].text.data + p->at + p->len});
     }
     return v.kind == REF ? (Obj){0} : v;
 }
@@ -2523,6 +2215,7 @@ static Obj found_object(const Scan *s, Obj v)
 static bool keep(Scan *s, const Found *f, size_t n)
 {
     if (n > MAX_OBJECTS - s->n) return false;
+    if (!n) return true;
     if (s->n + n > s->cap) {
         size_t cap = s->cap ? 2 * s->cap : 1024;
         while (cap < s->n + n) cap *= 2;
@@ -2785,34 +2478,51 @@ static Obj found_value(Lexer *t, bool *own)
     return object(t);
 }
 
+// All that another scan found from a place on.
+static bool take_over(Scan *s, const Scan *other, size_t order)
+{
+    size_t first = 0;
+    while (first < other->n && other->v[first].order < order) ++first;
+    for (int i = 0; i < other->trailers; ++i)
+        if (other->trailer[i].order >= order) keep_trailer(s, other->trailer[i]);
+    s->wasted += other->wasted;
+    s->at = s->held = other->at;
+    return first == other->n || keep(s, other->v + first, other->n - first);
+}
+
 // Go on to the first place from stop on where an object can begin. Another scan may have been here before.
-// It did not know whether it began in the middle of something, but where both begin with an object at the
-// same place they go on alike, and the rest is taken from there. Leave it to the next call to go on when
-// more than "most" bytes were wasted.
+// It did not know whether it began in the middle of something, but when this one arrives where it began, or
+// when both find an object at the same place, they go on alike, and the rest is taken from there. Leave it
+// to the next call to go on when more than "most" bytes were wasted.
 static bool scan_to(Scan *s, Bytes in, const Byte *stop, const Scan *other, size_t most)
 {
-    enum { HEAD = 2 * (10 + 256) };  // of an object at most, see above
+    enum { HEAD = 2 * (10 + 256), HELD = 1 << 20 };  // of an object at most, see above
     const Byte *p = s->at, *end = in.data + in.len, *mark = NULL;
+    const Byte *far = end - stop > HEAD + 3 ? stop + HEAD + 3 : end;  // the last mark that counts lies before
     size_t next = 0;
+    if (other && p == other->from) return take_over(s, other, 0);
     while (p < stop && s->wasted <= most) {
         if (s->wasted > HOPELESS) {
             p = end;
             break;
         }  // make do with what there is so far
-        if (!mark || p > mark) mark = next_mark(p, end);
+        if (!mark || p > mark) mark = next_mark(p, far);
         if (mark - p > HEAD) {
             // Nothing begins before.
-            p = mark == end || stop - p < mark - p - HEAD ? stop : mark - HEAD;
+            p = mark == far || stop - p < mark - p - HEAD ? stop : mark - HEAD;
             continue;
         }
         if (*p == 't' && end - p > 7 && !memcmp(p, "trailer", 7)) {
             Lexer t = lexer((Bytes){p + 7, (size_t)(end - p - 7)});
             size_t order = (size_t)(p - in.data);
-            Obj v = object(&t);
             p += 7;
-            if (v.kind != DICT) continue;
-            keep_trailer(s, (Trailer){order, v});
-            p = t.p;
+            spaces(&t);
+            if (t.end - t.p < 2 || *t.p != '<' || t.p[1] != '<') continue;
+            Obj v = object(&t);
+            if (v.kind == DICT) {
+                keep_trailer(s, (Trailer){order, v});
+                p = t.p;
+            } else s->wasted += (size_t)(t.p - p);
             continue;
         }
         Found f = {.order = (size_t)(p - in.data)};
@@ -2824,13 +2534,7 @@ static bool scan_to(Scan *s, Bytes in, const Byte *stop, const Scan *other, size
             continue;
         }
         while (other && next < other->n && other->v[next].order < f.order) ++next;
-        if (other && next < other->n && other->v[next].order == f.order) {
-            for (int i = 0; i < other->trailers; ++i)
-                if (other->trailer[i].order > f.order) keep_trailer(s, other->trailer[i]);
-            s->wasted += other->wasted;
-            s->at = other->at;
-            return keep(s, other->v + next, other->n - next);
-        }
+        if (other && next < other->n && other->v[next].order == f.order) return take_over(s, other, f.order);
         Lexer t = {q, readable_end(s, q, end)};
         bool own = false;  // can be a cross-reference or a stream of objects
         f.value = found_value(&t, &own);
@@ -2873,11 +2577,16 @@ static bool scan_to(Scan *s, Bytes in, const Byte *stop, const Scan *other, size
         // Its dictionary says what the trailer says, even if its data are cut off.
         if (name(type, "XRef")) keep_trailer(s, (Trailer){f.order, f.value});
         else if (!keep(s, &f, 1)) return false;
+        if (p - s->held > HELD) {
+            mem_past(s->held, (size_t)(p - s->held));
+            s->held = p;
+        }
     }
     s->at = p;
     return true;
 }
 
+enum { LARGE_PART = 1 << 24 };
 typedef struct {
     Bytes in;
     const Byte *from;
@@ -2890,11 +2599,38 @@ static bool search(void *context, int task, int slot)
     (void)slot;
     const Search *a = context;
     Scan *s = a->part + task;
-    s->at = a->from + (size_t)task * a->step;
+    s->at = s->from = s->held = a->from + (size_t)task * a->step;
     const Byte *stop = task + 1 < a->parts ? s->at + a->step : a->in.data + a->in.len;
     // What there is of a scan that failed is right as well.
     (void)scan_to(s, a->in, stop, NULL, (size_t)MAX_WASTE / (size_t)a->parts);
+    if (a->step >= LARGE_PART / 4) mem_past(s->from, a->step);
     return true;
+}
+
+// A length can be an object of its own, which is known only when all are found. What
+// seemed to be objects inside of the data are none then.
+static bool link_lengths(Scan *s, Bytes in)
+{
+    bool longer = false;
+    for (size_t i = 0; i < s->n; ++i) {
+        Found *f = s->v + i;
+        size_t length;
+        if (f->linked && natural(found_object(s, field(f->value, "Length")), in.len, &length) &&
+            length > f->stream.len && stream_end(f->stream.data, length, in.data + in.len)) {
+            f->stream.len = length;
+            longer = true;
+        }
+    }
+    if (!longer) return true;
+    size_t n = 0, to = 0;
+    for (size_t i = 0; i < s->n; ++i) {
+        const Found f = s->v[i];
+        if (f.order < to) continue;
+        if (f.data) to = (size_t)(f.stream.data - in.data) + f.stream.len;
+        s->v[n++] = f;
+    }
+    s->n = n;
+    return index_objects(s);
 }
 
 // All of the file, the rest of it by all threads once there is much to read. That does not pay where most
@@ -2904,7 +2640,7 @@ static bool scan_file(Scan *s, Bytes in, Pool *pool)
     enum { PIECE = 1 << 17 };
     const Byte *end = in.data + in.len;
     bool ok = true;
-    s->at = in.data;
+    s->at = s->held = in.data;
     while (ok && s->at < end) {
         size_t done = (size_t)(s->at - in.data), rest = in.len - done, looked = done - s->passed;
         if (s->part || pool_threads(pool) < 2 || rest < 4 * PIECE || looked < PIECE / 2 || looked < done / 16) {
@@ -2912,7 +2648,7 @@ static bool scan_file(Scan *s, Bytes in, Pool *pool)
             continue;
         }
         Search all = {.in = in, .from = s->at};
-        all.parts = (int)fmin((double)(rest / PIECE), 4 * pool_threads(pool));
+        all.parts = (int)fmin((double)(rest / PIECE), fmax(4 * pool_threads(pool), (double)(rest / LARGE_PART)));
         all.step = rest / (size_t)all.parts;
         all.part = s->part = mem_zero((size_t)all.parts, sizeof *s->part);
         if (!all.part) return false;
@@ -2922,19 +2658,11 @@ static bool scan_file(Scan *s, Bytes in, Pool *pool)
             const Byte *stop = i + 1 < all.parts ? all.from + (size_t)(i + 1) * all.step : end;
             if (s->at < stop) ok = scan_to(s, in, stop, all.part + i, SIZE_MAX);
             if (ok && s->at < stop) ok = scan_to(s, in, stop, NULL, SIZE_MAX);
+            mem_free(all.part[i].v);
+            all.part[i].v = NULL;
         }
     }
-    // A length can be an object of its own, which is known only now.
-    if (!ok || !s->n || !index_objects(s)) return false;
-    for (size_t i = 0; i < s->n; ++i) {
-        size_t length;
-        if (!s->v[i].linked) continue;
-        const Byte *q = s->v[i].stream.data;
-        if (natural(found_object(s, field(s->v[i].value, "Length")), in.len, &length) && length > s->v[i].stream.len &&
-            stream_end(q, length, end))
-            s->v[i].stream.len = length;
-    }
-    return true;
+    return ok && s->n && index_objects(s) && link_lengths(s, in);
 }
 
 static void scan_drop(Scan *s)
@@ -2958,24 +2686,22 @@ static Obj seen(void *scan, Obj v) { return found_object(scan, v); }
 
 static bool print(Buffer *out, const char *text) { return append(out, text, strlen(text), MAX_COPY); }
 
-// A page, and surely no node of the tree?
-static bool leaf_page(Bytes v)
+// Of damaged data what comes before the damage.
+static bool rescue(Bytes raw, Buffer *text, size_t limit)
 {
-    bool page = false;
-    for (const Byte *p = v.data, *end = p + v.len; (p = memchr(p, '/', (size_t)(end - p))); ++p) {
-        if (end - p < 6) break;
-        if (!memcmp(p, "/Kids", 5)) return false;
-        if (memcmp(p, "/Type", 5)) continue;
-        Lexer t = {p + 5, end};
-        spaces(&t);
-        page |= end - t.p > 5 && !memcmp(t.p, "/Page", 5) && delim(t.p[5]);
-    }
-    return page && v.len > 4 && v.data[0] == '<' && v.data[1] == '<' && v.data[v.len - 1] == '>' &&
-           v.data[v.len - 2] == '>';
+    const Passage all = {raw, true};
+    Pieces *p = pieces_open(&all, 1);
+    size_t used = 0;
+    bool more = p;
+    text->len = 0;
+    while (more && text->len < limit && pieces_next(p, text, &used, 1 << 20, &more)) {}
+    pieces_close(p);
+    return text->len < limit;
 }
 
 // Read an object stream, which is packed by Flate or not at all, and note the objects inside.
-static bool open_crate(const Scan *s, Crate *b, const Lock *lock, size_t limit, Pool *pool)
+// If it has to be whole nothing is done for a damaged one.
+static bool open_crate(const Scan *s, Crate *b, const Lock *lock, size_t limit, bool whole, Pool *pool)
 {
     const Found *c = s->v + b->stream;
     Obj filter = found_object(s, field(c->value, "Filter")), params = found_object(s, field(c->value, "DecodeParms"));
@@ -2985,12 +2711,12 @@ static bool open_crate(const Scan *s, Crate *b, const Lock *lock, size_t limit, 
     Bytes raw = c->stream;
     bool ok = !lock || lock_undo(lock, lock->streams, c->id, c->generation, raw, &clear, MAX_COPY);
     if (lock) raw = bytes(&clear);
-    if (ok && name(filter, "FlateDecode")) ok = flate(raw, &b->text, limit, pool);
+    if (ok && name(filter, "FlateDecode"))
+        ok = flate(raw, &b->text, limit, pool) || (!whole && rescue(raw, &b->text, limit));
     else ok = ok && !filter.kind && append(&b->text, raw.data, raw.len, limit);
     discard(&clear);
     const Bytes text = bytes(&b->text);
-    // Its objects are lost if a container is damaged. Leave that to others.
-    if (!ok || b->first > text.len) return false;
+    if (!ok || b->first > text.len) return ok && !whole;
     size_t count = b->count, n = 0;
     if (count > b->first / 3 + 1) count = b->first / 3 + 1;  // no number takes less room
     uint32_t *head = mem_new(2 * count + 1, sizeof *head);
@@ -3012,15 +2738,14 @@ static bool open_crate(const Scan *s, Crate *b, const Lock *lock, size_t limit, 
         while (from < to && white(*from)) ++from;
         while (to > from && white(to[-1])) --to;
         Bytes v = {from, (size_t)(to - from)};
-        bool page = leaf_page(v);
-        if (!page && !(v.len > 4 && from[0] == '<' && from[1] == '<' && to[-1] == '>' && to[-2] == '>')) {
+        if (!(v.len > 4 && from[0] == '<' && from[1] == '<' && to[-1] == '>' && to[-2] == '>')) {
             Obj value = object(&(Lexer){from, end});
             if (value.kind <= INVALID || value.kind > KEYWORD) continue;
             v = value.raw;
         }
         if (head[2 * j])
             b->v[b->n++] = (Packed){(int)head[2 * j], (uint32_t)(b - s->crate), (uint32_t)j,
-                                    (uint32_t)(v.data - text.data), page ? 0 : (uint32_t)v.len};
+                                    (uint32_t)(v.data - text.data), (uint32_t)v.len};
     }
     mem_free(head);
     return true;
@@ -3039,7 +2764,7 @@ static bool open_small(void *context, int task, int slot)
     const Opening *o = context;
     Crate *b = o->s->crate + task;
     if (o->s->v[b->stream].stream.len > SMALL_CRATE) return true;
-    b->done = open_crate(o->s, b, o->lock, SMALL_TEXT, NULL);
+    b->done = open_crate(o->s, b, o->lock, SMALL_TEXT, true, NULL);
     return true;
 }
 
@@ -3071,7 +2796,7 @@ static bool unpack_objects(Scan *s, const Lock *lock, Pool *pool)
             discard(&b->text);
             mem_free(b->v);
             b->v = NULL;
-            if (!open_crate(s, b, lock, MAX_TEXTS - total, pool)) return false;
+            if (!open_crate(s, b, lock, MAX_TEXTS - total, false, pool)) return false;
         }
         total += b->text.len;
         s->inside += b->n;
@@ -3088,27 +2813,6 @@ static bool unpack_objects(Scan *s, const Lock *lock, Pool *pool)
     return true;
 }
 
-// The leaves of the page tree. A tree that does not hold what it says is not for us.
-static int count_pages(const Scan *s, Obj node, int depth, int *budget)
-{
-    const Packed *page = node.kind == REF ? inside(s, node.id) : NULL;
-    if (page && !page->len && depth <= 32) return --*budget < 0 ? -1 : 1;
-    node = found_object(s, node);
-    if (node.kind != DICT || depth > 32 || --*budget < 0) return -1;
-    Obj kids = field(node, "Kids"), count = found_object(s, field(node, "Count"));
-    if (!kids.kind) return name(field(node, "Type"), "Page") ? 1 : -1;
-    kids = found_object(s, kids);
-    if (kids.kind != ARRAY) return -1;
-    int sum = 0;
-    Lexer t = elements(kids);
-    for (Obj kid; (kid = object(&t)).kind != END;) {
-        int n = kid.kind == REF ? count_pages(s, kid, depth + 1, budget) : -1;
-        if (n < 0) return -1;
-        sum += n;
-    }
-    return count.kind == NUMBER && count.num == sum ? sum : -1;
-}
-
 typedef struct {
     const Scan *s;
     const Lock *lock;
@@ -3119,8 +2823,8 @@ typedef struct {
 
 static bool write_value(Copy *c, Obj v, const Found *f)
 {
-    return c->lock && f ? lock_value(c->lock, f->id, f->generation, v, &c->to->text, MAX_COPY)
-                        : append(&c->to->text, v.raw.data, v.raw.len, MAX_COPY);
+    return c->lock ? lock_value(c->lock, f->id, f->generation, v, &c->to->text, MAX_COPY)
+                   : append(&c->to->text, v.raw.data, v.raw.len, MAX_COPY);
 }
 
 // Data that stay with the copy. Readers may look at some bytes behind them.
@@ -3216,29 +2920,46 @@ static bool write_row(Buffer *out, int kind, size_t where, int which)
                   8, MAX_COPY);
 }
 
+// Whether there can be a catalog in this text.
+static bool tells_catalog(Bytes text)
+{ return text.len && (find(text.data, text.data + text.len, "Catalog") || memchr(text.data, '#', text.len)); }
+
+static bool is_catalog(const Scan *s, int id, size_t i)
+{
+    const Obj v = s->last[id] == (int)i ? found_object(s, (Obj){.kind = REF, .id = id}) : (Obj){0};
+    return v.kind == DICT && name(field(v, "Type"), "Catalog");
+}
+
 // The last catalog is the root of a file without a trailer.
 static Obj last_catalog(const Scan *s)
 {
-    int best = 0;
-    for (int i = 1; i <= s->top; ++i) {
-        const Packed *p = inside(s, i);
-        Obj v = s->last[i] < 0 || (p && !p->len) ? (Obj){0} : found_object(s, (Obj){.kind = REF, .id = i});
-        if (v.kind == DICT && name(field(v, "Type"), "Catalog") &&
-            (!best || order_of(s, (size_t)s->last[i]) > order_of(s, (size_t)s->last[best])))
-            best = i;
+    int root = 0;
+    size_t order = 0, i = 0;
+    for (; i < s->n; ++i) {
+        const Found *f = s->v + i;
+        if (!tells_catalog(f->value.raw) || !is_catalog(s, f->id, i)) continue;
+        root = f->id;
+        order = f->order;
     }
-    return best ? (Obj){.kind = REF, .id = best} : (Obj){0};
+    for (size_t k = 0; k < s->crates; i += s->crate[k++].n) {
+        const Crate *b = s->crate + k;
+        if ((root && s->v[b->stream].order < order) || !tells_catalog(bytes(&b->text))) continue;
+        for (size_t j = 0; j < b->n; ++j)
+            if (is_catalog(s, b->v[j].id, i + j)) {
+                root = b->v[j].id;
+                order = s->v[b->stream].order;
+            }
+    }
+    return root ? (Obj){.kind = REF, .id = root} : (Obj){0};
 }
 
-static bool write_copy(Copy *c, Obj root, Obj catalog)
+static bool write_copy(Copy *c, Obj root)
 {
     const Scan *s = c->s;
     Buffer *out = &c->to->text;
     int size = s->top + 1;
     size_t *at = mem_zero((size_t)s->top + 1, sizeof *at), *place = mem_zero(s->crates + 1, sizeof *place);
     bool ok = at && place;
-    // The reader asks for the type of the catalog.
-    const bool bare = !field(catalog, "Type").kind;
     char line[128];
     size_t need = out->len + 65536;
     for (size_t i = 0; i < s->n; ++i) need += s->v[i].value.raw.len + 48;
@@ -3246,24 +2967,14 @@ static bool write_copy(Copy *c, Obj root, Obj catalog)
     for (int i = 0; ok && i <= s->top; ++i) {
         const Found *f = found(s, i);
         const Packed *p = inside(s, i);
-        if (p && !(bare && i == root.id)) {
+        if (p) {
             c->number[p->crate] = -1;
             continue;
         }
-        if (!p && (!f || f->crate)) continue;
+        if (!f || f->crate) continue;
         at[i] = out->len;
-        if (f && f->data) {
-            ok = write_stream(c, i, f);
-            continue;
-        }
-        ok = write_head(c, i, f ? f->generation : 0);
-        Obj v = f ? f->value : catalog;
-        if (bare && i == root.id) {
-            ok = ok && print(out, "<</Type/Catalog ");
-            v.raw.data += 2;
-            v.raw.len -= 2;
-        }
-        ok = ok && write_value(c, v, f) && print(out, "\nendobj\n");
+        ok = f->data ? write_stream(c, i, f)
+                     : write_head(c, i, f->generation) && write_value(c, f->value, f) && print(out, "\nendobj\n");
     }
     // The streams that still hold the last version of an object. Their own
     // numbers can belong to others by now.
@@ -3302,8 +3013,7 @@ bool rewrite_file(Bytes in, Pool *pool, Anew *out)
 {
     Scan s = {0};
     Obj root = {0}, sealed = {0}, from = {0};
-    if (in.len > (256u << 20)) return false;
-    bool ok = scan_file(&s, in, pool);
+    bool ok = in.len <= MAX_REWRITTEN && scan_file(&s, in, pool);
     for (int i = s.trailers - 1; ok && i >= 0; --i) {
         const Obj dict = s.trailer[i].dict, seal = field(dict, "Encrypt");
         if (!sealed.kind) sealed = seal;
@@ -3315,11 +3025,8 @@ bool rewrite_file(Bytes in, Pool *pool, Anew *out)
     Copy c = {.s = &s, .lock = sealed.kind ? &out->lock : NULL, .end = in.data + in.len, .to = out};
     ok = ok && unpack_objects(&s, c.lock, pool) && index_objects(&s) &&
          (c.number = mem_zero(s.crates + 1, sizeof *c.number));
-    if (ok && (root.kind != REF || found_object(&s, root).kind != DICT)) root = last_catalog(&s);
-    int budget = 1 << 20;
-    Obj catalog = root.kind == REF ? found_object(&s, root) : (Obj){0};
-    ok = ok && catalog.kind == DICT && count_pages(&s, field(catalog, "Pages"), 0, &budget) > 0 &&
-         print(&out->text, "%PDF-1.7\n") && write_copy(&c, root, catalog);
+    if (ok && (root.kind != REF || !field(found_object(&s, root), "Pages").kind)) root = last_catalog(&s);
+    ok = ok && root.kind == REF && print(&out->text, "%PDF-1.7\n") && write_copy(&c, root);
     // Strings are written in clear, streams are opened when somebody reads them.
     out->lock.strings = OPEN_DATA;
     if (!ok) anew_drop(out);
@@ -3417,30 +3124,23 @@ static fz_buffer *large_image_data(fz_context *ctx, fz_image *img, int type, int
     return c && c->params.type == type ? c->buffer : NULL;
 }
 
-static void clip_mask(fz_context *ctx, fz_device *dev, fz_image *img, fz_matrix m, fz_rect clip)
+static fz_image *simple_mask(fz_context *ctx, fz_image *img)
 {
-    Fallback *f = fz_user_context(ctx);
     fz_buffer *buf = large_image_data(ctx, img, FZ_IMAGE_RLD, 1 << 20);
-    if (buf && img->n == 1 && !img->colorspace) {
-        ImageCache *cache = &f->mask;
-        if (cache->source != img) {
-            clear_image(ctx, cache);
-            cache->source = fz_keep_image(ctx, img);
-            cache->reduced = constant_mask(ctx, img, uniform_mask(ctx, img, buf));
-        }
-        if (cache->reduced) img = cache->reduced;
+    if (!buf || img->n != 1 || img->colorspace) return img;
+    ImageCache *cache = &((Fallback *)fz_user_context(ctx))->mask;
+    if (cache->source != img) {
+        clear_image(ctx, cache);
+        cache->source = fz_keep_image(ctx, img);
+        cache->reduced = constant_mask(ctx, img, uniform_mask(ctx, img, buf));
     }
-    f->clip_image_mask(ctx, dev, img, m, clip);
+    return cache->reduced ? cache->reduced : img;
 }
 
-// Hook the color image callback. Explicit soft masks
-// are already separate clipping operations. All compositing, ICC color
-// conversion, clipping and final scaling remain with the draw device.
-static void draw_image(fz_context *ctx, fz_device *dev, fz_image *img, fz_matrix m, float alpha, fz_color_params params)
+static fz_image *simple_image(fz_context *ctx, fz_image *img, fz_matrix m, float alpha)
 {
-    Fallback *f = fz_user_context(ctx);
     fz_buffer *buf = large_image_data(ctx, img, FZ_IMAGE_JPX, 16 << 20);
-    if (buf && alpha > 0 && has_jpx_decoder() &&
+    if (buf && alpha > 0 &&
         ((img->n == 3 && fz_colorspace_type(ctx, img->colorspace) == FZ_COLORSPACE_RGB) ||
          (img->n == 1 && fz_colorspace_type(ctx, img->colorspace) == FZ_COLORSPACE_GRAY))) {
         // Leave at least 2.5 source samples per destination pixel in
@@ -3450,7 +3150,7 @@ static void draw_image(fz_context *ctx, fz_device *dev, fz_image *img, fz_matrix
         int level = 0;
         while (level < 6 && (img->w >> (level + 1)) >= w && (img->h >> (level + 1)) >= h) ++level;
         if (level && (int64_t)(img->w >> level) * (img->h >> level) <= (32 << 20)) {
-            ImageCache *cache = &f->image;
+            ImageCache *cache = &((Fallback *)fz_user_context(ctx))->image;
             if (cache->source != img || cache->level != level) {
                 clear_image(ctx, cache);
                 cache->source = fz_keep_image(ctx, img);
@@ -3460,7 +3160,56 @@ static void draw_image(fz_context *ctx, fz_device *dev, fz_image *img, fz_matrix
             if (cache->reduced) img = cache->reduced;
         }
     }
-    f->fill_image(ctx, dev, img, m, alpha, params);
+    return img;
+}
+
+// What cannot be read is left out: a picture, or the rest of the page if
+// the library does not find its way on.
+static void leave_out(fz_context *ctx)
+{
+    fz_rethrow_if(ctx, FZ_ERROR_ABORT);
+    fz_rethrow_if(ctx, FZ_ERROR_SYSTEM);
+    fz_report_error(ctx);
+}
+
+// Hooks of the drawing device. All compositing, ICC color conversion, clipping
+// and final scaling remain with it. An error that went on from here would stop it.
+static void draw_image(fz_context *ctx, fz_device *dev, fz_image *img, fz_matrix m, float alpha, fz_color_params params)
+{
+    Fallback *f = fz_user_context(ctx);
+    fz_try(ctx) f->fill_image(ctx, dev, simple_image(ctx, img, m, alpha), m, alpha, params);
+    fz_catch(ctx) leave_out(ctx);
+}
+
+static void draw_stencil(fz_context *ctx, fz_device *dev, fz_image *img, fz_matrix m, fz_colorspace *cs,
+                         const float *color, float alpha, fz_color_params params)
+{
+    Fallback *f = fz_user_context(ctx);
+    fz_try(ctx) f->fill_image_mask(ctx, dev, img, m, cs, color, alpha, params);
+    fz_catch(ctx) leave_out(ctx);
+}
+
+// A clip that fails has begun all the same. A soft mask that cannot be read
+// masks nothing then, but of a stencil nothing may be seen.
+static void clip_mask(fz_context *ctx, fz_device *dev, fz_image *img, fz_matrix m, fz_rect clip)
+{
+    Fallback *f = fz_user_context(ctx);
+    fz_path *nothing = NULL;
+    fz_var(nothing);
+    fz_try(ctx) f->clip_image_mask(ctx, dev, simple_mask(ctx, img), m, clip);
+    fz_catch(ctx)
+    {
+        leave_out(ctx);
+        if (!img->imagemask) return;
+        dev->pop_clip(ctx, dev);
+        fz_try(ctx)
+        {
+            nothing = fz_new_path(ctx);
+            dev->clip_path(ctx, dev, nothing, 0, m, clip);
+        }
+        fz_always(ctx) fz_drop_path(ctx, nothing);
+        fz_catch(ctx) fz_rethrow(ctx);
+    }
 }
 
 static bool draw_page(Fallback *f, int number, int side, Frame *im)
@@ -3500,11 +3249,17 @@ static bool draw_page(Fallback *f, int number, int side, Frame *im)
         dev->clip_stroke_text = clip_stroke_text;
         f->fill_image = dev->fill_image;
         dev->fill_image = draw_image;
+        f->fill_image_mask = dev->fill_image_mask;
+        dev->fill_image_mask = draw_stencil;
         f->clip_image_mask = dev->clip_image_mask;
         dev->clip_image_mask = clip_mask;
         shade_shapes(dev);
-        pdf_run_page(ctx, page, dev, m, NULL);
-        fz_close_device(ctx, dev);
+        fz_try(ctx)
+        {
+            pdf_run_page(ctx, page, dev, m, NULL);
+            fz_close_device(ctx, dev);
+        }
+        fz_catch(ctx) leave_out(ctx);
     }
     fz_always(ctx)
     {
@@ -3529,7 +3284,7 @@ bool fallback_page(Fallback *f, int number, int side, Frame *im)
 {
     bool ok = draw_page(f, number, side, im);
     // It took too long with our refinements: once more without them.
-    if (!ok && plain_page) ok = draw_page(f, number, side, im);
+    if (!ok && plain_page && !mem_page_over()) ok = draw_page(f, number, side, im);
     plain_page = false;
     return ok;
 }

@@ -193,7 +193,7 @@ static bool decode_bitmap(Bytes raw, Bytes globals_bytes, Byte *bits, size_t siz
     return ok;
 }
 
-Jbig2Status jbig2_decode(File *f, Obj d, Bytes raw, int width, int height, Buffer *out)
+Jbig2Status jbig2_decode(File *f, Obj params, Bytes raw, int width, int height, Buffer *out)
 {
     if (width <= 0 || height <= 0 || width > 32768 || height > 32768 || (size_t)width * (size_t)height > (1u << 29) ||
         raw.len > MAX_ENCODED)
@@ -205,17 +205,8 @@ Jbig2Status jbig2_decode(File *f, Obj d, Bytes raw, int width, int height, Buffe
     static const Byte file_id[] = {0x97, 'J', 'B', '2', 13, 10, 26, 10};
     if (raw.len >= sizeof file_id && !memcmp(raw.data, file_id, sizeof file_id)) return JBIG2_EMPTY;
 
-    Obj dp = get(f, d, "DecodeParms");
-    if (dp.kind == ARRAY) {
-        Lexer list = elements(dp);
-        Obj last = {0}, v;
-        while ((v = object(&list)).kind) last = v;
-        dp = resolve(f, last);
-    }
-    if (word(dp, "null")) dp = (Obj){0};
-    Obj gdict = dp.kind == DICT ? get(f, dp, "JBIG2Globals") : (Obj){0};
+    Obj gdict = get(f, params, "JBIG2Globals");
     if (word(gdict, "null")) gdict = (Obj){0};
-
     Buffer gdec = {0}, gadapted = {0}, local = {0};
     size_t stride = ((size_t)width + 7) / 8;
     size_t total = stride * (size_t)height;

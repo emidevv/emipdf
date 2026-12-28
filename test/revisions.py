@@ -123,7 +123,7 @@ def fixtures():
     yield "two links", table(loop, rows, len(BASE)), RED
     yield "supplement loop", table(BASE, rows, old, f"/XRefStm {len(BASE)}"), RED
     yield "bad offset", table(BASE, rows, 1 << 52), RED
-    yield "encrypted history", table(table(BASE, rows, old, "/Encrypt 8 0 R"), rows, len(BASE)), None
+    yield "no such encryption", table(table(BASE, rows, old, "/Encrypt 8 0 R"), rows, len(BASE)), RED
     for _ in range(1024):
         data = table(data, {4: rows[4]}, anchor(data))
     yield "chain limit", data, RED

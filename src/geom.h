@@ -38,11 +38,13 @@ static inline double longest(Matrix m) { return .5 * (hypot(m.a + m.d, m.b - m.c
 // that are finer yet are not made to be seen at this scale: thousands of them
 // may lie in one pixel. Nor does a line get wider than it is long, which is
 // given in pixels: dots and other specks that lie close together have to take
-// the area that they have. So do lines that follow each other in less than a
-// pixel: nobody sees one of them, only how dark all of them are.
+// the area that they have. So do lines that lie closer than APART on the average:
+// nobody sees one of them, only how dark all of them are, and as wide as this they
+// would take a third of the page and more. See fine_lines().
 #define THINNEST .2
-#define APART 1.
+#define APART .65
 #define UNSEEN .01
+static inline bool too_fine(double width, double scale) { return width * scale < THINNEST && width * scale >= UNSEEN; }
 static inline double visible_width(double width, double scale, double length)
 {
     double wide = width * scale, least = length < THINNEST ? length : THINNEST;

@@ -147,7 +147,7 @@ typedef struct {
 } Task;
 typedef struct {
     int part;
-    bool opaque;
+    enum { INK, OPACITY, OTHER } role;
     Byte *values;
 } Channel;
 // Components whose rows are made together since Annex G mixes them, or one by itself.
@@ -178,7 +178,7 @@ struct Jpx {
     Coding coding[MAX_PARTS];
     Sequence sequence;
     Input packed[256];  // PPM by index
-    bool has_packed, raw;
+    bool has_packed, raw, ycc;
     int level;
     Tile *tile;
     Piece *piece;
@@ -196,7 +196,7 @@ struct Jpx {
     size_t rows;  // the memory that a reader of rows needs
     JpxPicture picture;
     Byte *out;
-    int strips;
+    int strips, taken;
 };
 typedef struct Jpx Decoder;
 
@@ -592,6 +592,21 @@ static bool look_up(Decoder *d, const Boxes *b, unsigned part, unsigned column, 
     return true;
 }
 
+// I.5.3.3, and part 2 for the last three numbers. A profile says after 16 bytes what it is for.
+static void read_space(Decoder *d, Input s)
+{
+    const bool number = left(&s) && *s.p == 1;
+    if (left(&s) < (number ? 7 : 23)) return;
+    s.p += number ? 3 : 19;
+    const uint32_t v = get(&s, 4);
+    if (!number) d->picture.own = v == 0x47524159 ? 1 : v == 0x52474220 ? 3 : v == 0x434d594b ? 4 : 0;
+    else {
+        d->picture.own = v == 17 ? 1 : v == 16 || v == 18 ? 3 : v == 12 ? 4 : 0;
+        d->picture.foreign = v == 14 || v == 24;
+        d->ycc = v == 18 && d->picture.inks >= 3;
+    }
+}
+
 // Which component each channel of the picture is, and what stands for its values.
 static bool set_channels(Decoder *d, const Boxes *b)
 {
@@ -627,7 +642,7 @@ static bool set_channels(Decoder *d, const Boxes *b)
         while (n-- && left(&s) >= 6) {
             unsigned i = get(&s, 2), type = get(&s, 2), color = get(&s, 2);
             if (i >= (unsigned)d->channels) continue;
-            if (type) c[i].opaque = true;
+            if (type) c[i].role = type < 3 ? OPACITY : OTHER;
             else if (color && color <= (unsigned)d->channels) place[i] = (int)color - 1;
         }
     }
@@ -636,20 +651,12 @@ static bool set_channels(Decoder *d, const Boxes *b)
     int n = 0;
     for (int k = 0; k < d->channels; ++k)
         for (int i = 0; i < d->channels; ++i)
-            if (place[i] == k && !old[i].opaque) c[n++] = old[i];
+            if (place[i] == k && old[i].role == INK) c[n++] = old[i];
     d->picture.inks = n;
-    for (int i = 0; i < d->channels; ++i)
-        if (old[i].opaque) c[n++] = old[i];
-    d->picture.colors = JPX_PLAIN;
-    Input m = b->colors;
-    if (!d->raw && left(&m) >= 7 && *m.p == 1) {  // I.5.3.3, and part 2 for the last three
-        m.p += 3;
-        unsigned space = get(&m, 4);
-        d->picture.colors = space == 18                  ? JPX_YCC
-                            : space == 12                ? JPX_CMYK
-                            : space == 24 || space == 14 ? JPX_FOREIGN
-                                                         : JPX_PLAIN;
-    }
+    for (int role = OPACITY, at = n; role <= OTHER; ++role)
+        for (int i = 0; i < d->channels; ++i)
+            if (old[i].role == (unsigned)role) c[at++] = old[i];
+    if (!d->raw) read_space(d, b->colors);
     return n > 0;
 }
 
@@ -2527,12 +2534,20 @@ void jpx_next(JpxRows *r, const int16_t *row[])
         }
         row[i] = in;
     }
+    if (!d->ycc) return;
+    // IEC 61966-2-1, amendment 1: the middle of the second and third channel is 128.
+    for (int x = 0; x < w; ++x) {
+        const float luma = row[0][x] + .5f, blue = (float)(row[1][x] - 2048), red = (float)(row[2][x] - 2048);
+        const float to[3] = {luma + 1.402f * red, luma - .344136f * blue - .714136f * red, luma + 1.772f * blue};
+        for (int i = 0; i < 3; ++i) r->own[i][x] = (int16_t)(to[i] < 0 ? 0 : to[i] > 4080 ? 4080 : to[i]);
+    }
+    for (int i = 0; i < 3; ++i) row[i] = r->own[i];
 }
 
 static bool put_strip(void *arg, int index, int slot)
 {
     Decoder *d = arg;
-    int w = d->picture.w, h = d->picture.h, n = d->channels;
+    int w = d->picture.w, h = d->picture.h, n = d->taken;
     int a = (int)((int64_t)h * index / d->strips), b = (int)((int64_t)h * (index + 1) / d->strips);
     JpxRows *r = jpx_rows(d, slot, a);
     if (!r) return false;
@@ -2581,8 +2596,6 @@ static bool set_picture(Decoder *d)
         d->part[i].h = (int)(halved((d->y1 + dy - 1) / dy, d->level) - halved((d->y0 + dy - 1) / dy, d->level));
         if (d->part[i].used && (d->part[i].w < 1 || d->part[i].h < 1)) return false;
     }
-    int one = d->channel[0].part, two = d->channel[d->channels > 1].part;
-    p->uneven = d->part[one].dx != d->part[two].dx || d->part[one].dy != d->part[two].dy;
     return true;
 }
 
@@ -2657,22 +2670,23 @@ void jpx_close(Jpx *d)
     mem_free(d);
 }
 
-bool jpx_samples(Jpx *d, Buffer *out)
+int jpx_inks(const JpxPicture *q, int parts)
 {
-    size_t size = (size_t)d->picture.w * d->picture.h * d->channels;
-    if (!reserve(out, size, MAX_SAMPLES)) return false;
+    const int own = q->own && q->own < q->inks ? q->own : q->inks;
+    if (!parts) return q->foreign ? 0 : own;
+    // One more than there should be is opacity, even if the file does not say so.
+    return parts == q->inks || parts == own || (!q->own && parts == q->inks - 1) ? parts : 0;
+}
+
+bool jpx_samples(Jpx *d, int n, Buffer *out)
+{
+    size_t size = (size_t)d->picture.w * d->picture.h * n;
+    if (n < 1 || n > d->channels || !reserve(out, size, MAX_SAMPLES)) return false;
     out->len = size;
     d->out = out->data;
+    d->taken = n;
     d->strips = jpx_strips(d, d->picture.h, 0);
     if (parallel(d->pool, d->strips, put_strip, d)) return true;
     discard(out);
     return false;
-}
-
-bool jpx_decode(Pool *pool, Bytes file, int level, bool raw, JpxPicture *out)
-{
-    Jpx *d = jpx_open(pool, file, level, raw, out);
-    bool ok = d && jpx_samples(d, &out->samples);
-    jpx_close(d);
-    return ok;
 }

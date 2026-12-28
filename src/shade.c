@@ -4,6 +4,7 @@
 // pixel a set of clips leaves. Colours come from gradient.c. The painters are
 // in mesh.c, together with types 4 to 7.
 #include "shade.h"
+#include "rect.h"
 #include "region.h"
 #include <string.h>
 
@@ -39,21 +40,27 @@ static inline Point coordinates(const Field *f, double x, double y)
 bool shader_load(Shader *s, File *file, Obj d)
 {
     *s = (Shader){.domain = {0, 1, 0, 1}};
-    if (get(file, d, "ShadingType").num != 1 || !name(get(file, d, "ColorSpace"), "DeviceRGB")) return false;
+    if (get(file, d, "ShadingType").num != 1) return false;
     s->boxed = field(d, "BBox").kind != END;
     if (s->boxed && !read_box(get(file, d, "BBox"), &s->box)) return false;
     Obj dom = get(file, d, "Domain");
     if (dom.kind && !numbers(dom, s->domain, 4)) return false;
     if (!read_matrix(get(file, d, "Matrix"), &s->local) || !invert(s->local, &s->inverse)) return false;
-    s->fn = function_load(file, get(file, d, "Function"));
-    return s->fn != NULL;
+    if (name(get(file, d, "ColorSpace"), "DeviceRGB")) s->fn = function_load(file, get(file, d, "Function"));
+    if (s->fn) return true;
+    if (!tint_load(&s->tint, &s->arena, file, d, 2)) return false;
+    tint_translate(&s->tint, &s->arena);
+    return s->tint.slots > 0;
 }
 
 void shader_drop(Shader *s)
 {
     function_drop(s->fn);
     s->fn = NULL;
+    reset(&s->arena);
 }
+
+Registers *shader_bank(const Shader *s) { return s->fn ? registers_new(s->fn) : tint_bank(&s->tint); }
 
 bool shader_sample(const Shader *s, Registers *bank, const Point *points, int n, double (*colors)[3], bool *inside)
 {
@@ -69,7 +76,13 @@ bool shader_sample(const Shader *s, Registers *bank, const Point *points, int n,
             (points[i].x < s->box.x0 || points[i].x > s->box.x1 || points[i].y < s->box.y0 || points[i].y > s->box.y1))
             inside[i] = false;
     }
-    return evaluate(s->fn, bank, x, y, n, colors);
+    if (s->fn) return evaluate(s->fn, bank, x, y, n, colors);
+    const double *const in[] = {x, y};
+    float rgb[FUNC_LANES][4];
+    if (!tint_row(&s->tint, bank, in, n, rgb)) return false;
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < 3; ++j) colors[i][j] = rgb[i][j];
+    return true;
 }
 
 // ---- The area that clips leave of each pixel ----------------------------
@@ -112,7 +125,7 @@ bool region_outline(Region *r, Path path, Matrix m, bool even)
     }
     if (r->outlines == (int)(sizeof r->even / sizeof *r->even)) return false;
     Builder flat = {0};
-    bool ok = flatten(&flat, path, m, .03);
+    bool ok = flatten_fill(&flat, path, m, 1. / 128);
     b = (Box){INFINITY, INFINITY, -INFINITY, -INFINITY};
     for (int i = 0, first = 0; ok && i < flat.n; ++i) {
         if (flat.v[i].verb == MOVE) first = i;
@@ -210,7 +223,7 @@ bool sweep_begin(const Region *r, Sweep *w, int y)
 {
     size_t width = (size_t)(r->x1 - r->x0), n = (size_t)r->n + 1;
     if (!w->cover) {
-        w->cover = mem_new(width + 1, sizeof *w->cover);
+        w->cover = mem_zero(width + 1, sizeof *w->cover);
         if (!w->cover) return false;
         w->height = -1;
         if (r->outlines) {
@@ -407,6 +420,22 @@ static int sweep_group(const Region *r, double *delta, Side *v, int all, double 
     return n;
 }
 
+// There is nothing beyond the sides of a row.
+static void row_ends(const Region *r, Sweep *w, double bottom)
+{
+    double first = r->box.x1, last = r->box.x0;
+    for (int i = 0; i < w->n; ++i) {
+        const Side *v = w->live + i;
+        const double x = v->x, z = x + (fmin(v->end, bottom) - v->y) * v->slope;
+        first = fmin(first, fmin(x, z));
+        last = fmax(last, fmax(x, z));
+    }
+    w->from = (int)(fmax(first, r->box.x0) - r->x0 - 1e-6);
+    w->to = (int)(fmin(last, r->box.x1) - r->x0 + 1e-6) + 1;
+    if (w->to > r->x1 - r->x0) w->to = r->x1 - r->x0;
+    if (w->to < w->from) w->to = w->from;
+}
+
 // Rows follow each other from the one sweep_begin was given.
 //
 // A vertex splits the row for all sides that it is swept with. A row through a
@@ -418,6 +447,7 @@ bool sweep_row(const Region *r, Sweep *w, int y)
     double lo = fmax(y, r->box.y0), bottom = fmin(y + 1, r->box.y1);
     if (!r->outlines) {
         w->y = y + 1;
+        w->to = width;
         double height = fmax(0, bottom - lo);
         if (height == w->height) return true;
         w->height = height;
@@ -439,8 +469,10 @@ bool sweep_row(const Region *r, Sweep *w, int y)
     w->y = y + 1;
     int64_t budget = 1 << 26;
     int groups = lo < bottom && w->n > 8 ? group_sides(r, w, lo, bottom) : 1;
+    memset(w->cover + w->from, 0, (size_t)(w->to - w->from) * sizeof *w->cover);
+    row_ends(r, w, bottom);
     for (bool done = false; !done; groups = 1) {
-        memset(w->delta, 0, ((size_t)width + 2) * sizeof *w->delta);
+        memset(w->delta + w->from, 0, (size_t)(w->to - w->from + 2) * sizeof *w->delta);
         if (groups == 1) {
             memcpy(w->row, w->live, (size_t)w->n * sizeof *w->row);
             w->link[0] = w->n;
@@ -462,7 +494,7 @@ bool sweep_row(const Region *r, Sweep *w, int y)
             }
     }
     double sum = 0;
-    for (int i = 0; i < width; ++i) {
+    for (int i = w->from; i < w->to; ++i) {
         sum += w->delta[i];
         w->cover[i] = sum < 1e-6 ? 0 : sum > .99999 ? 1 : (float)sum;
     }
@@ -482,9 +514,74 @@ struct Neighborhood {
     Line lines[5];
 };
 
-// Programs run compiled if they can. Without `compile` they are interpreted,
-// which is slower and knows no limits for numbers.
-bool field_load(Field *f, Arena *arena, File *file, Obj d, Matrix ctm, bool compile)
+// A map or a chart shows a few shadings in thousands of places. The last curves are kept. A
+// dictionary with the same text names the same functions and has the same colours.
+enum { CURVES = 64, MOST_TEXT = 1024, MOST_KNOTS = 4096 };
+typedef struct {
+    Obj of;  // with a copy of the text
+    Curve curve;
+    Arena arena;
+} KeptCurve;
+typedef struct {
+    File *file;
+    unsigned next;
+    KeptCurve v[CURVES];
+} Curves;
+
+static void drop_curves(void *p)
+{
+    Curves *c = p;
+    for (int i = 0; i < CURVES; ++i) reset(&c->v[i].arena);
+    mem_free(c);
+}
+
+static Curves *kept_curves(File *file)
+{
+    Keepsake *keep = pool_keepsake(file_pool(file), KEEP_CURVES);
+    if (!keep) return NULL;
+    Curves *c = keep->data;
+    if (c && c->file != file) {
+        drop_curves(c);
+        c = NULL;
+    }
+    if (!c && (c = mem_zero(1, sizeof *c))) c->file = file;
+    *keep = (Keepsake){c, drop_curves};
+    return c;
+}
+
+static void keep_curve(Curves *all, Obj d, const Curve *curve)
+{
+    KeptCurve *k = all->v + all->next++ % CURVES;
+    reset(&k->arena);
+    *k = (KeptCurve){0};
+    Byte *text = take(&k->arena, d.raw.len, 1);
+    if (!text || !curve_copy(&k->curve, &k->arena, curve)) return;
+    memcpy(text, d.raw.data, d.raw.len);
+    k->of = d;
+    k->of.raw.data = text;
+}
+
+static bool load_curve(Curve *curve, Arena *arena, File *file, Obj d, double lo, double hi)
+{
+    Curves *all = d.raw.len && d.raw.len <= MOST_TEXT ? kept_curves(file) : NULL;
+    for (int i = 0; all && i < CURVES; ++i) {
+        const KeptCurve *k = all->v + i;
+        if (k->of.raw.len == d.raw.len && k->of.id == d.id && !memcmp(k->of.raw.data, d.raw.data, d.raw.len))
+            return curve_copy(curve, arena, &k->curve);
+    }
+    Tint t;
+    Arena work = {0};  // the functions are only needed for the table
+    bool ok = tint_load(&t, &work, file, d, 1);
+    if (ok) {
+        tint_translate(&t, &work);
+        ok = curve_build(curve, arena, &t, lo, hi, file_pool(file));
+    }
+    reset(&work);
+    if (ok && all && curve->n <= MOST_KNOTS) keep_curve(all, d, curve);
+    return ok;
+}
+
+bool field_load(Field *f, Arena *arena, File *file, Obj d, Matrix ctm)
 {
     Obj type = get(file, d, "ShadingType"), domain = get(file, d, "Domain");
     *f = (Field){.type = type.kind == NUMBER && type.num >= 1 && type.num <= 3 ? (int)type.num : 0,
@@ -505,19 +602,18 @@ bool field_load(Field *f, Arena *arena, File *file, Obj d, Matrix ctm, bool comp
         f->local = m;
         f->pixels = file_grid(file, ctm, &f->grid);
         if (!f->pixels) f->grid = ctm;
-        // Compiled programs take 256 points at once. Everything else goes
-        // through the interpreter of gradient.c, one point after another.
-        Obj fn = get(file, d, "Function");
-        if (compile && name(get(file, d, "ColorSpace"), "DeviceRGB")) f->fast = function_load(file, fn);
         f->threads = pool_threads(file_pool(file));
         // A pixel has the colour of the function at its centre. Only a file
         // that says /AntiAlias true gets an average (8.7.4.3).
         if (word(get(file, d, "AntiAlias"), "true") && !(f->nearby = mem_zero((size_t)f->threads, sizeof *f->nearby)))
             return false;
-        if (!f->fast) return tint_load(&f->tint, arena, file, d, 2);
+        // Colours that need no conversion come straight from the function.
+        if (name(get(file, d, "ColorSpace"), "DeviceRGB")) f->fast = function_load(file, get(file, d, "Function"));
+        if (!f->fast) {
+            if (!tint_load(&f->tint, arena, file, d, 2)) return false;
+            tint_translate(&f->tint, arena);
+        }
         f->bank = mem_zero((size_t)f->threads, sizeof *f->bank);
-        for (int i = 0; f->bank && i < f->threads; ++i)
-            if (!(f->bank[i] = registers_new(f->fast))) return false;
         return f->bank != NULL;
     }
     double v[6];
@@ -534,8 +630,28 @@ bool field_load(Field *f, Arena *arena, File *file, Obj d, Matrix ctm, bool comp
         f->dr = v[5] - v[2];
         if (v[2] < 0 || v[5] < 0) return false;
     }
-    Tint t;
-    return tint_load(&t, arena, file, d, 1) && curve_build(&f->curve, arena, &t, f->domain[0], f->domain[1]);
+    return load_curve(&f->curve, arena, file, d, f->domain[0], f->domain[1]);
+}
+
+bool field_again(Field *f, const Field *first, File *file, Matrix ctm)
+{
+    if (!first->type || first->nearby || !matrix_ok(ctm)) return false;
+    *f = *first;
+    f->closed = false;
+    f->ctm = f->type == 1 ? concat(ctm, f->local) : ctm;
+    if (f->type == 1) {
+        f->pixels = file_grid(file, ctm, &f->grid);
+        if (!f->pixels) f->grid = ctm;
+        if (fabs(determinant(ctm) * determinant(f->local)) < 1e-100) return false;
+    }
+    return invert(f->ctm, &f->inverse);
+}
+
+// Most marks are small, so that few threads paint one. Each gets its registers when it needs them.
+static Registers *own_bank(const Field *f, int slot)
+{
+    if (!f->bank[slot]) f->bank[slot] = f->fast ? registers_new(f->fast) : tint_bank(&f->tint);
+    return f->bank[slot];
 }
 
 void field_drop(Field *f)
@@ -550,18 +666,41 @@ void field_drop(Field *f)
     function_drop(f->fast);
 }
 
+// The box of all circles of a radial shading, with room for the pixels at their edges. An extended side has an
+// end only where the circles shrink to a point.
+static Box circles_box(const Field *f)
+{
+    const Matrix *m = &f->ctm;
+    Box all = {INFINITY, INFINITY, -INFINITY, -INFINITY};
+    for (int i = 0; i < 2; ++i) {
+        double s = i;
+        if (f->extend[i]) {
+            if (i ? !(f->dr < 0) : !(f->dr > 0)) return (Box){-INFINITY, -INFINITY, INFINITY, INFINITY};
+            s = -f->radius / f->dr;
+        }
+        const double r = f->radius + s * f->dr, w = r * hypot(m->a, m->c) + 2, h = r * hypot(m->b, m->d) + 2;
+        const Point p = map(*m, f->start.x + s * f->delta.x, f->start.y + s * f->delta.y);
+        all = hull(all, (Box){p.x - w, p.y - h, p.x + w, p.y + h});
+    }
+    return all;
+}
+
 // Where a shading ends in straight lines, make them part of the region. The
 // ends often lie on the edge of a clip or of the shape that is filled.
 bool field_ends(Field *f, Region *r)
 {
     Vertex v[4] = {{{0, 0}, MOVE}, {{0, 0}, LINE}, {{0, 0}, LINE}, {{0, 0}, LINE}};
     Matrix m = f->ctm;
+    if (f->type == 3) {
+        r->box = intersect(r->box, circles_box(f));
+        return true;
+    }
     if (f->type == 1) {
         const double *d = f->domain;
         for (int i = 0; i < 4; ++i) v[i].p = (Point){d[(i + 1) / 2 % 2], d[2 + i / 2]};
     } else {
         double far = 0, dx = f->delta.x, dy = f->delta.y;
-        if (f->type == 3 || (f->extend[0] && f->extend[1]) || !(dx * dx + dy * dy > 0)) return true;
+        if ((f->extend[0] && f->extend[1]) || !(dx * dx + dy * dy > 0)) return true;
         // A band across the axis, long enough for every corner of the box.
         for (int i = 0; i < 4; ++i) {
             Point p = map(f->inverse, i & 1 ? r->box.x1 : r->box.x0, i & 2 ? r->box.y1 : r->box.y0);
@@ -579,43 +718,45 @@ bool field_ends(Field *f, Region *r)
     return region_outline(r, (Path){v, 4}, m, false);
 }
 
-static bool calculator_row(const Field *f, int slot, int y, int x0, int x1, float (*out)[4])
+static inline bool within(const double *domain, double x, double y)
+{ return x >= domain[0] && x <= domain[1] && y >= domain[2] && y <= domain[3]; }
+
+// Only pixels with cover need a colour. Those outside the domain have none.
+static bool calculator_row(const Field *f, int slot, int y, int x0, int x1, const float *cover, float (*out)[4])
 {
-    const double *d = f->domain;
     enum { CHUNK = 4 * FUNC_LANES };
-    double u[CHUNK], v[CHUNK], rgb[FUNC_LANES][3];
-    for (int x = x0; x < x1;) {
-        int n = x1 - x < CHUNK ? x1 - x : CHUNK;
-        float (*p)[4] = out + (x - x0);
+    const double *d = f->domain;
+    Registers *bank = own_bank(f, slot);
+    if (f->fast && !bank) return false;
+    double u[CHUNK], v[CHUNK];
+    const double *const in[] = {u, v};
+    Pixel color[CHUNK];
+    int at[CHUNK];
+    for (int n; x0 < x1; x0 += n, out += n, cover = cover ? cover + n : NULL) {
+        n = x1 - x0 < CHUNK ? x1 - x0 : CHUNK;
         for (int i = 0; i < n; ++i) {
-            Point q = coordinates(f, x + i + .5, y + .5);
+            Point q = coordinates(f, x0 + i + .5, y + .5);
             u[i] = q.x;
             v[i] = q.y;
         }
-        x += n;
-        // A straight row lies in the shading domain if both endpoints do.
-        if (f->fast && u[0] >= d[0] && u[0] <= d[1] && v[0] >= d[2] && v[0] <= d[3] && u[n - 1] >= d[0] &&
-            u[n - 1] <= d[1] && v[n - 1] >= d[2] && v[n - 1] <= d[3] &&
-            function_row(f->fast, f->bank[slot], u, v, n, p))
-            continue;
-        for (int i = 0; i < n; ++i) {
-            bool in = u[i] >= d[0] && u[i] <= d[1] && v[i] >= d[2] && v[i] <= d[3];
-            p[i][3] = in || f->closed;
-            u[i] = fmin(d[1], fmax(d[0], u[i]));
-            v[i] = fmin(d[3], fmax(d[2], v[i]));
+        int count = 0;
+        for (int i = 0; cover && i < n; ++i) count += cover[i] > 0;
+        // A straight row lies in the domain if both of its ends do.
+        bool all = (!cover || count == n) && within(d, u[0], v[0]) && within(d, u[n - 1], v[n - 1]);
+        for (int i = count = 0; i < n && !all; ++i) {
+            if ((cover && !(cover[i] > 0)) || (!f->closed && !within(d, u[i], v[i]))) continue;
+            at[count] = i;
+            u[count] = fmin(d[1], fmax(d[0], u[i]));
+            v[count++] = fmin(d[3], fmax(d[2], v[i]));
         }
-        if (f->fast) {
-            for (int i = 0; i < n;) {
-                int k = n - i < FUNC_LANES ? n - i : FUNC_LANES;
-                if (!evaluate(f->fast, f->bank[slot], u + i, v + i, k, rgb)) return false;
-                for (int h = 0; h < k; ++h)
-                    for (int j = 0; j < 3; ++j) p[i + h][j] = (float)fmin(1, fmax(0, rgb[h][j])) * p[i + h][3];
-                i += k;
-            }
-        } else
-            for (int i = 0; i < n; ++i)
-                if (!(p[i][3] > 0)) p[i][0] = p[i][1] = p[i][2] = 0;
-                else if (!tint_try(&f->tint, (double[]){u[i], v[i]}, p[i])) return false;
+        if (all) count = n;
+        Pixel *row = all ? out : color;
+        if (f->fast ? !function_row(f->fast, bank, u, v, count, row) : !tint_row(&f->tint, bank, in, count, row))
+            return false;
+        for (int i = 0; i < count && !f->fast; ++i) row[i][3] = 1;
+        if (all) continue;
+        memset(out, 0, (size_t)n * sizeof *out);
+        for (int i = 0; i < count; ++i) memcpy(out[at[i]], color[i], sizeof *color);
     }
     return true;
 }
@@ -632,7 +773,7 @@ static const Pixel *center_row(const Field *f, int slot, int y, int x0, int x1)
         r->capacity = n;
     }
     r->x1 = r->x0;
-    if (!calculator_row(f, slot, y, x0, x1, r->data)) return NULL;
+    if (!calculator_row(f, slot, y, x0, x1, NULL, r->data)) return NULL;
     r->x0 = x0;
     r->x1 = x1;
     r->y = y;
@@ -727,13 +868,13 @@ static bool filtered_row(const Field *f, int slot, int y, int x0, int x1, Pixel 
         }
         if (!k) continue;
         if (f->fast) {
-            if (!evaluate(f->fast, f->bank[slot], u, v, count, rgb)) return false;
-        } else
-            for (int j = 0; j < count; ++j) {
-                float color[3];
-                if (!tint_try(&f->tint, (double[]){u[j], v[j]}, color)) return false;
-                for (int t = 0; t < 3; ++t) rgb[j][t] = color[t];
-            }
+            if (!evaluate(f->fast, own_bank(f, slot), u, v, count, rgb)) return false;
+        } else {
+            Pixel color[FUNC_LANES];
+            if (!tint_row(&f->tint, own_bank(f, slot), (const double *[]){u, v}, count, color)) return false;
+            for (int j = 0; j < count; ++j)
+                for (int t = 0; t < 3; ++t) rgb[j][t] = color[j][t];
+        }
         for (int j = 0; j < k; ++j)
             for (int t = 0; t < 3; ++t) {
                 double sum = inside[j] ? row[index[j]][t] : 0;
@@ -834,31 +975,21 @@ static void axial_row(const Field *f, int y, int x0, int x1, float (*out)[4])
         }
         return;
     }
-    const double a = .5 * fabs(v.sx), b = .5 * fabs(v.sy), reach = a + b;
-    const bool *extend = ends_of(f), single = a * n <= 1e-3 * b;
-    if (single || f->curve.n != 1) {
-        for (int i = 0; i < n; ++i) {
-            if (single && i) memcpy(out[i], out[0], sizeof *out);
-            else curve_mean(&f->curve, v.s + i * v.sx, a, b, extend, out[i]);
-        }
+    const double a = .5 * fabs(v.sx), b = .5 * fabs(v.sy);
+    if (a * n <= 1e-3 * b) {
+        curve_mean(&f->curve, v.s, a, b, ends_of(f), out[0]);
+        for (int i = 1; i < n; ++i) memcpy(out[i], out[0], sizeof *out);
         return;
     }
-    const Piece *only = f->curve.piece;
-    float end[2][4] = {{0}, {0}}, more[3];
-    for (int i = 0; i < 2; ++i)
-        if (extend[i]) {
-            memcpy(end[i], f->curve.end[i], 3 * sizeof(float));
-            end[i][3] = 1;
-        }
-    for (int j = 0; j < 3; ++j) more[j] = only->hi[j] - only->lo[j];
-    for (int i = 0; i < n; ++i) {
-        const double u = v.s + i * v.sx;
-        if (u + reach <= 0) memcpy(out[i], end[0], sizeof *out);
-        else if (u - reach >= 1) memcpy(out[i], end[1], sizeof *out);
-        else if (u - reach >= 0 && u + reach <= 1) {
-            for (int j = 0; j < 3; ++j) out[i][j] = only->lo[j] + (float)u * more[j];
-            out[i][3] = 1;
-        } else curve_mean(&f->curve, u, a, b, extend, out[i]);
+    Course c;
+    for (int i = 0; i < COURSE; ++i) {
+        c.a[i] = a;
+        c.b[i] = b;
+    }
+    for (int from = 0; from < n; from += COURSE) {
+        const int m = n - from < COURSE ? n - from : COURSE;
+        for (int i = 0; i < m; ++i) c.s[i] = v.s + (from + i) * v.sx;
+        curve_row(&f->curve, &c, m, ends_of(f), out + from);
     }
 }
 
@@ -897,143 +1028,116 @@ static inline void circles(const Field *f, double x, double y, double grow, Circ
         if (r + root[i] * dr >= 0 && isfinite(root[i])) c->s[c->n++] = root[i];
 }
 
-static void radial_point(const Field *f, double x, double y, float *rgba)
+typedef double Reals __attribute__((vector_size(32)));
+typedef int64_t Tests __attribute__((vector_size(32)));
+static inline Reals pick(Tests test, Reals yes, Reals no) { return (Reals)((test & (Tests)yes) | (~test & (Tests)no)); }
+
+// The mean colour of a pixel next to the apex of a cone or along its border, where the parameter has no useful
+// slope. Every sample has a row and a column for itself. The parameters come from the equation of circles().
+static void radial_samples(const Field *f, double qx, double qy, float *rgba)
 {
+    enum { SAMPLES = 64 };
+    const Matrix m = f->inverse;
+    const double dx = f->delta.x, dy = f->delta.y, dr = f->dr, r = f->radius, square = dx * dx + dy * dy;
+    const double least = f->extend[0] ? -1e300 : 0, most = f->extend[1] ? 1e300 : 1;
+    const bool one = fabs(square - dr * dr) <= 1e-12 * (square + dr * dr);
+    const double a = one ? 0 : square - dr * dr;
+    const Reals zero = {0};
+    Reals s[SAMPLES / 4], column = {.5, 1.5, 2.5, 3.5}, row = {.5, 37.5, 10.5, 47.5};
+    for (int i = 0; i < SAMPLES / 4; ++i) {
+        const Reals u = column / SAMPLES - .5, w = row / SAMPLES - .5;
+        const Reals x = qx + u * m.a + w * m.c, y = qy + u * m.b + w * m.d;
+        const Reals b = x * dx + y * dy + r * dr, k = x * x + y * y - r * r, disc = b * b - a * k;
+        Reals root;
+        for (int j = 0; j < 4; ++j) root[j] = sqrt(disc[j]);
+        const Reals sum = pick((Tests)(b < 0), b - root, b + root), p = k / sum, q = one ? p : sum / a;
+        const Reals hi = pick((Tests)(p > q), p, q), lo = pick((Tests)(p > q), q, p);
+        const Tests upper = (Tests)(r + hi * dr >= 0) & (Tests)(hi >= least) & (Tests)(hi <= most);
+        const Tests lower = (Tests)(r + lo * dr >= 0) & (Tests)(lo >= least) & (Tests)(lo <= most);
+        s[i] = pick(upper, hi, pick(lower, lo, zero + NAN));
+        column += 4;
+        row += pick((Tests)(row > 44), zero - 44, zero + 20);  // 37 rows on for each column
+    }
+    curve_samples(&f->curve, (const double *)s, SAMPLES, rgba);
+}
+
+// The mean colour of a pixel, whatever the circles are like. grow is the distance in the shading's space
+// from its centre to everything within a pixel and a half.
+static void radial_pixel(const Field *f, double qx, double qy, double grow, float *rgba)
+{
+    const Matrix *m = &f->inverse;
+    float sum[4] = {0}, v[4];
     Circles c;
-    circles(f, x, y, 0, &c);
-    for (int i = 0; i < c.n; ++i) {
-        double s = c.s[i];
-        if ((s < 0 && !f->extend[0]) || (s > 1 && !f->extend[1])) continue;
-        curve_color(&f->curve, s, rgba);
-        rgba[3] = 1;
+    circles(f, qx, qy, grow, &c);
+    if (c.slack > 0) {
+        // A smooth place. The parameter is close to linear over the pixel, with the slope n/(n.d + dr) along
+        // the normal n of the circle. Paint the smaller solution first.
+        for (int i = c.n - 1; i >= 0; --i) {
+            double s = c.s[i], nx = qx - s * f->delta.x, ny = qy - s * f->delta.y;
+            double length = sqrt(nx * nx + ny * ny), k = nx * f->delta.x + ny * f->delta.y + length * f->dr;
+            nx /= k;
+            ny /= k;
+            double a = .5 * fabs(nx * m->a + ny * m->b), b = .5 * fabs(nx * m->c + ny * m->d);
+            if (!(a + b < 1e6)) a = b = 0;
+            curve_mean(&f->curve, s, a, b, f->extend, v);
+            for (int j = 0; j < 4; ++j) sum[j] = v[j] + (1 - v[3]) * sum[j];
+        }
+        memcpy(rgba, sum, sizeof sum);
         return;
     }
-    memset(rgba, 0, 4 * sizeof *rgba);
+    // Next to the apex of a cone and along its border the parameter has no useful slope.
+    radial_samples(f, qx, qy, rgba);
+}
+
+// Circles inside each other have a tip, where the radius is 0, and through any other point goes just one with a
+// positive radius. With p seen from the tip its parameter there, t, solves k t^2 + 2 t (p.d) - p^2 = 0.
+static void nested_row(const Field *f, Point p, double tip, double k, int from, int to, float (*out)[4])
+{
+    const double dx = f->delta.x, dy = f->delta.y, side = f->dr > 0 ? 1 : -1, part = 1 / k;
+    const Matrix m = f->inverse;
+    Course c;
+    for (; from < to; from += COURSE) {
+        const int n = to - from < COURSE ? to - from : COURSE;
+        for (int i = 0; i < n; ++i) {
+            const double x = p.x + (from + i) * m.a, y = p.y + (from + i) * m.b, along = x * dx + y * dy;
+            const double root = side * sqrt(along * along + k * (x * x + y * y)), t = (root - along) * part;
+            const double gx = x - t * dx, gy = y - t * dy, half = .5 / root;
+            c.s[i] = tip + t;
+            c.a[i] = fabs((gx * m.a + gy * m.b) * half);
+            c.b[i] = fabs((gx * m.c + gy * m.d) * half);
+        }
+        curve_row(&f->curve, &c, n, f->extend, out + from);
+    }
 }
 
 static void radial_row(const Field *f, int y, int x0, int x1, float (*out)[4])
 {
-    const Matrix *m = &f->inverse;
-    // The distance in the shading's space from the centre of a pixel to
-    // everything within a pixel and a half.
-    double grow = 1.1 * fmax(hypot(m->a, m->b) + hypot(m->c, m->d), 1e-300);
-    if (f->delta.x == 0 && f->delta.y == 0 && fabs(f->dr) > 1e-12) {
-        // Concentric circles have one nonnegative-radius root s = (R - r0)/dr,
-        // and slack > 0 holds iff R > (1 + sqrt(2)) * grow.
-        const double inv_dr = 1.0 / f->dr, half_inv = 0.5 * fabs(inv_dr);
-        const double thresh = 2.4142135623730951 * grow, thresh2 = thresh * thresh;
-        const double ma = m->a, mb = m->b, mc = m->c, md = m->d, r0 = f->radius;
-        // Cauchy-Schwarz upper bound on pixel parameter half-span a + b.
-        const double max_reach = (hypot(ma, mb) + hypot(mc, md)) * half_inv;
-        const double r_hi = f->dr > 0 ? r0 + (1. + max_reach) * f->dr : -1.;
-        const double r_hi2 = r_hi > 0 ? r_hi * r_hi : INFINITY;
-        Point p0 = map(*m, x0 + .5, y + .5);
-        const double qx0 = p0.x - f->start.x, qy0 = p0.y - f->start.y;
-        const bool one = f->curve.n == 1;
-        const Piece *pc = f->curve.piece;
-        const float l0 = pc->lo[0], l1 = pc->lo[1], l2 = pc->lo[2];
-        const float d0 = pc->hi[0] - l0, d1 = pc->hi[1] - l1, d2 = pc->hi[2] - l2;
-        const float end0[4] = {f->extend[0] ? f->curve.end[0][0] : 0, f->extend[0] ? f->curve.end[0][1] : 0,
-                               f->extend[0] ? f->curve.end[0][2] : 0, (float)f->extend[0]};
-        const float end1[4] = {f->extend[1] ? f->curve.end[1][0] : 0, f->extend[1] ? f->curve.end[1][1] : 0,
-                               f->extend[1] ? f->curve.end[1][2] : 0, (float)f->extend[1]};
-        int n = x1 - x0;
-        for (int i = 0; i < n; ++i) {
-            float *rgba = out[i];
-            double qx = qx0 + i * ma, qy = qy0 + i * mb;
-            double r2 = qx * qx + qy * qy;
-            if (r2 > thresh2) {
-                if (r2 >= r_hi2) {
-                    memcpy(rgba, end1, sizeof end1);
-                    continue;
-                }
-                double R = sqrt(r2);
-                double s = (R - r0) * inv_dr;
-                if (s + max_reach <= 0) {
-                    memcpy(rgba, end0, sizeof end0);
-                    continue;
-                }
-                if (s - max_reach >= 1) {
-                    memcpy(rgba, end1, sizeof end1);
-                    continue;
-                }
-                if (one && s - max_reach >= 0 && s + max_reach <= 1) {
-                    float t = (float)s;
-                    rgba[0] = l0 + t * d0;
-                    rgba[1] = l1 + t * d1;
-                    rgba[2] = l2 + t * d2;
-                    rgba[3] = 1.f;
-                    continue;
-                }
-                double inv = half_inv / R;
-                double a = fabs(qx * ma + qy * mb) * inv, b = fabs(qx * mc + qy * md) * inv;
-                if (!(a + b < 1e6)) { a = b = 0; }
-                double reach = a + b;
-                if (s + reach <= 0) memcpy(rgba, end0, sizeof end0);
-                else if (s - reach >= 1) memcpy(rgba, end1, sizeof end1);
-                else if (one && s - reach >= 0 && s + reach <= 1) {
-                    float t = (float)s;
-                    rgba[0] = l0 + t * d0;
-                    rgba[1] = l1 + t * d1;
-                    rgba[2] = l2 + t * d2;
-                    rgba[3] = 1.f;
-                } else curve_mean(&f->curve, s, a, b, f->extend, rgba);
-                continue;
-            }
-            enum { SAMPLES = 64 };
-            float sum[4] = {0}, v[4];
-            for (int k = 0; k < SAMPLES; ++k) {
-                double u = (k + .5) / SAMPLES - .5, w = ((k * 37) % SAMPLES + .5) / SAMPLES - .5;
-                radial_point(f, qx + u * ma + w * mc, qy + u * mb + w * md, v);
-                for (int j = 0; j < 4; ++j) sum[j] += v[j];
-            }
-            for (int j = 0; j < 4; ++j) rgba[j] = sum[j] / SAMPLES;
-        }
-        return;
+    const Matrix m = f->inverse;
+    const double dx = f->delta.x, dy = f->delta.y, dd = dx * dx + dy * dy, rr = f->dr * f->dr, k = rr - dd,
+                 grow = 1.1 * fmax(hypot(m.a, m.b) + hypot(m.c, m.d), 1e-300), tip = rr > 0 ? -f->radius / f->dr : 0;
+    const int n = x1 - x0;
+    Point p = map(m, x0 + .5, y + .5);
+    p.x -= f->start.x;
+    p.y -= f->start.y;
+    int from = 0, to = n;  // where every pixel is looked at by itself
+    const Point q = {p.x - tip * dx, p.y - tip * dy};
+    if (k > 1e-6 * (rr + dd) && fabs(tip) < 1e6) {
+        // Only those next to the tip.
+        const double near = grow * (rr + sqrt(2 * rr * rr - dd * dd)) / k, uu = m.a * m.a + m.b * m.b,
+                     half = -(q.x * m.a + q.y * m.b) / uu, w = half * half - (q.x * q.x + q.y * q.y - near * near) / uu;
+        const double reach = w > 0 ? sqrt(w) : -1;
+        from = (int)fmin(n, fmax(0, ceil(half - reach)));
+        to = (int)fmin(n, fmax(from, floor(half + reach) + 1));
+        nested_row(f, q, tip, k, 0, from, out);
+        nested_row(f, q, tip, k, to, n, out);
     }
-    for (int x = x0; x < x1; ++x) {
-        float *rgba = out[x - x0];
-        Point p = map(*m, x + .5, y + .5);
-        double qx = p.x - f->start.x, qy = p.y - f->start.y;
-        Circles c;
-        circles(f, qx, qy, grow, &c);
-        if (c.slack > 0) {
-            // A smooth place. The parameter is close to linear over the
-            // pixel, with the slope n/(n.d + dr) along the normal n of the
-            // circle. Paint the smaller solution first.
-            float sum[4] = {0};
-            for (int i = c.n - 1; i >= 0; --i) {
-                double s = c.s[i], nx = qx - s * f->delta.x, ny = qy - s * f->delta.y;
-                double length = sqrt(nx * nx + ny * ny);
-                double k = nx * f->delta.x + ny * f->delta.y + length * f->dr;
-                nx /= k;
-                ny /= k;
-                float top[4];
-                double a = .5 * fabs(nx * m->a + ny * m->b), b = .5 * fabs(nx * m->c + ny * m->d);
-                if (!(a + b < 1e6)) { a = b = 0; }
-                curve_mean(&f->curve, s, a, b, f->extend, top);
-                for (int j = 0; j < 4; ++j) sum[j] = top[j] + (1 - top[3]) * sum[j];
-            }
-            memcpy(rgba, sum, sizeof sum);
-            continue;
-        }
-        // Next to the apex of a cone and along its border the parameter has
-        // no useful slope. Every sample has a row and a column for itself.
-        enum { SAMPLES = 64 };
-        float sum[4] = {0}, v[4];
-        for (int i = 0; i < SAMPLES; ++i) {
-            double u = (i + .5) / SAMPLES - .5, w = ((i * 37) % SAMPLES + .5) / SAMPLES - .5;
-            radial_point(f, qx + u * m->a + w * m->c, qy + u * m->b + w * m->d, v);
-            for (int j = 0; j < 4; ++j) sum[j] += v[j];
-        }
-        for (int j = 0; j < 4; ++j) rgba[j] = sum[j] / SAMPLES;
-    }
+    for (int i = from; i < to; ++i) radial_pixel(f, p.x + i * m.a, p.y + i * m.b, grow, out[i]);
 }
 
-bool field_row(const Field *f, int slot, int y, int x0, int x1, float (*rgba)[4])
+bool field_row(const Field *f, int slot, int y, int x0, int x1, const float *cover, float (*rgba)[4])
 {
     if (f->type == 1)
-        return f->nearby ? filtered_row(f, slot, y, x0, x1, rgba) : calculator_row(f, slot, y, x0, x1, rgba);
+        return f->nearby ? filtered_row(f, slot, y, x0, x1, rgba) : calculator_row(f, slot, y, x0, x1, cover, rgba);
     if (f->type == 2) axial_row(f, y, x0, x1, rgba);
     else radial_row(f, y, x0, x1, rgba);
     return true;

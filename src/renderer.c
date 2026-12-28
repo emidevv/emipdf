@@ -8,10 +8,12 @@
 #include "clip.h"
 #include "codec.h"
 #include "mesh.h"
+#include "nest.h"
 #include "sweep.h"
 #include "tile.h"
 #include "repeat.h"
 #include "blend.h"
+#include "layer.h"
 #include "transparency.h"
 #include "album.h"
 #include "image.h"
@@ -19,9 +21,9 @@
 #include "points.h"
 #include "batch.h"
 #include "text.h"
+#include "gradient.h"
 #include <limits.h>
 #include <string.h>
-#include <time.h>
 
 // The contours of the path that was the last clip, each with its box. They are
 // sorted by y0, and none up to this one ends beyond reach.
@@ -37,6 +39,15 @@ typedef struct {
     size_t left;  // vertices that may still be copied for this page
 } Contours;
 
+// A program and a copy of it without blend modes, or with nothing but the shapes of its marks.
+typedef struct Bared {
+    struct Bared *next;
+    const Program *from;
+    Program *to;
+    bool shape;
+} Bared;
+enum { BARED = 64 };
+
 struct Renderer {
     File *file;
     Pool *pool;
@@ -49,30 +60,17 @@ struct Renderer {
     bool rewritten;
     Contours contours;
     size_t cells, copied;  // pattern cells and pixels of copies drawn for this page
-    double begun[3];       // the clocks below when this page began
     int together;          // marks at most that the geometric clipper gets at once
-    bool crowded;          // it gave up on the way because they overlap too often
-    unsigned steps;
-    int layers;  // for clips, one in the other
+    int64_t spare;         // work that it may still do for this page beyond a share for each mark
+    int layers;            // for clips, one in the other
+    bool nested;           // these marks lie in a long chain of clips
+    unsigned read;         // marks of this page so far
+    Arena *marks;          // where they are
+    Arena kept;            // marks that were made while painting, and last as long as those of the page
+    Bared *bared[BARED];
+    int bares;  // marks in them
 };
-enum { FEW = 64, CLIPS = 16 };
-
-// Our painters are quick with what they were made for, and can be slower than
-// the library by any factor with a hundred thousand marks of another kind. So
-// stop between two marks after a few seconds, and let it have the rest of the
-// time. Processor time does not depend on what else the machine is doing, but
-// this thread can also wait for the others to do the work.
-static double spent(const Renderer *r, int i)
-{
-    static const clockid_t clocks[] = {CLOCK_MONOTONIC, CLOCK_THREAD_CPUTIME_ID, CLOCK_PROCESS_CPUTIME_ID};
-    struct timespec t;
-    return clock_gettime(clocks[i], &t) ? 0 : t.tv_sec + t.tv_nsec * 1e-9 - r->begun[i];
-}
-static bool weary(const Renderer *r)
-{
-    double t = spent(r, 0);
-    return t > 5 && (spent(r, 1) > 5 || (t > 8 && spent(r, 2) > 8));
-}
+enum { FEW = 64, RUN = 1 << 16, CLIPS = 16, MOST_COMPOSED = 1 << 16 };
 
 static void drop_file(Renderer *r)
 {
@@ -197,6 +195,7 @@ static bool little(const Placed *v, int n)
 // Keep geometry in its own coordinate system. The pattern always starts
 // from the enclosing default space, independently of path construction.
 static bool direct_pattern_fill(Renderer *, Frame *, const Placed *);
+static bool page_layer(Renderer *r, Frame *im, Placed op);
 
 static bool pattern_fill(Renderer *r, Frame *im, Placed op)
 {
@@ -272,71 +271,6 @@ static bool pattern_stroke(Renderer *r, Frame *im, Placed op)
     }
     clear_path(&path);
     return ok;
-}
-
-// Small fill-and-stroke groups need just two vector masks. Retire
-// overlaps in page order, but let disjoint windows run concurrently.
-// While these tickets are live, their inner row jobs run inline.
-enum { PAIR_LIMIT = 512, PAIR_MIN = 8 };
-typedef struct {
-    File *file;
-    Frame *im;
-    const Placed *ops;
-    Box windows[PAIR_LIMIT];
-} PairRun;
-
-static bool pair_job(void *arg, int index, int slot)
-{
-    (void)slot;
-    PairRun *run = arg;
-    Placed op = run->ops[index];
-    op.bounds = intersect(op.bounds, run->windows[index]);
-    return transparency_form(run->file, run->im, op);
-}
-
-static int paint_pairs(Renderer *r, Frame *im, const Placed *ops, int count)
-{
-    if (pool_threads(r->pool) < 2) return 0;
-    PairRun run;
-    run.file = r->file;
-    run.im = im;
-    run.ops = ops;
-    int n = 0;
-    for (; n < count && n < PAIR_LIMIT; ++n) {
-        const Draw *d = ops[n].draw;
-        // A synthesized pair has no source dictionary. Its two marks
-        // share a path and transform, so the pen bounds enclose both.
-        // Mask evaluation can resolve objects and must stay on the owner.
-        if (d->kind != FORM || !d->child->knockout || d->child->object.kind) break;
-        const Draw *fill = d->child->first, *pen = d->child->last;
-        if (!fill || !pen || fill->kind != FILL || pen->kind != STROKE || fill->next != pen ||
-            fill->path.v != pen->path.v || d->ink.mask || pen->ink.mask || fill->ink.mask)
-            break;
-        Placed stroke = {pen, concat(ops[n].ctm, pen->ctm), ops[n].ctm, ops[n].bounds};
-        Box b;
-        if (!mark_bounds(stroke, &b)) break;
-        b = nonempty(b) ? (Box){floor(b.x0), floor(b.y0), ceil(b.x1), ceil(b.y1)} : (Box){0};
-        if ((b.x1 - b.x0) * (b.y1 - b.y0) > 65536) break;
-        run.windows[n] = b;
-    }
-    if (n < PAIR_MIN || !begin_stream(r->pool)) return 0;
-    enum { SLOTS = 32 };
-    Ticket tickets[SLOTS];
-    bool ok = true;
-    for (int i = 0; ok && i < n; ++i) {
-        // Wait for a slot before reuse, and for every previous write
-        // which touches one of our pixels. Even fractional edges count.
-        for (int j = i > SLOTS ? i - SLOTS : 0; j < i; ++j) {
-            if (i - j < SLOTS && !nonempty(intersect(run.windows[i], run.windows[j]))) continue;
-            if (!receive_ticket(r->pool, &tickets[j % SLOTS])) {
-                ok = false;
-                break;
-            }
-            run.windows[j] = (Box){0};
-        }
-        if (ok) submit(r->pool, &tickets[i % SLOTS], pair_job, &run, i, false);
-    }
-    return finish_stream(r->pool) && ok ? n : -1;
 }
 
 static int by_y0(const void *a, const void *b)
@@ -436,9 +370,13 @@ static bool exchange_clip(Renderer *r, Arena *arena, Placed *op)
 
 static bool render_marks(Renderer *r, Frame *im, List list, Arena *arena, bool clear, const Byte *initial);
 static bool blended(const Program *p, bool multiplied, int depth, int *left);
-static bool copy_layer(Renderer *r, Frame *im, Placed op);
+static bool blend_or_not(Renderer *r, Frame *im, const Placed *op);
+static bool paint_sheet(Renderer *r, Sheet *s, List list, Arena *arena);
+static void lay_papers(Sheet *s, Byte paper);
+static void forget_kept(Renderer *r);
 static Box reached(const Placed *op, Box page);
 static bool clip_layer(Renderer *r, Frame *im, const Placed *ops, int count, const Clip *outer, bool heavy);
+static bool paint_others(void *arg, Frame *im, const Placed *ops, int count, const Clip *inside, Box part);
 
 // Whether a clip is one of those of a mark, at most so many clips further out. The colours
 // of a batch have been counted for its place on the page: it does not go with others.
@@ -474,7 +412,7 @@ typedef struct {
 
 // The clip that the marks before and after some place in a list have in common, and
 // all marks around that place that it cuts.
-static Shared shared_clip(const Placed *ops, int at, int count)
+static Shared shared_clip(const Placed *ops, int at, int count, int most)
 {
     Shared s = {NULL, at, at};
     if (at < 1 || at >= count) return s;
@@ -488,38 +426,16 @@ static Shared shared_clip(const Placed *ops, int at, int count)
     }
     // A painted edge must cover the whole stack. Cutting it into
     // shorter runs would apply the same coverage again at every break.
-    const int steps = s.first ? NEAR : INT_MAX;
+    const int steps = s.first ? most : INT_MAX;
     Draw all = {.clip = c};
     Placed cut = {&all, ops[at].base, ops[at].base, ops[at].bounds};
     Box b;
-    if (!c || (s.first && !within(ops + at - 1, c, cut.base, NEAR)) ||
+    if (!c || (s.first && !within(ops + at - 1, c, cut.base, steps)) ||
         !within(ops + at, c, cut.base, steps) || rectangular_clip(&cut, &b))
         return s;
     s.clip = c;
-    while (s.first && within(ops + s.first - 1, c, cut.base, NEAR)) --s.first;
+    while (s.first && within(ops + s.first - 1, c, cut.base, steps)) --s.first;
     while (s.end < count && within(ops + s.end, c, cut.base, steps)) ++s.end;
-    return s;
-}
-
-// The quick painters of a stack of clips, one within the other with a mark in each, know only
-// boxes around it. Below other clips the general sweep cuts all areas exactly, but it takes up
-// to a third of a millisecond for each level. A longer stack goes into a layer below its first
-// clip: the share of a pixel that this one and those around it leave is found in one go.
-static Shared shared_frame(const Placed *ops, int count)
-{
-    enum { LONG = 1000 };
-    Shared s = {NULL, 0, count};
-    const Clip *first = ops->draw->clip;
-    int i = 1;
-    if (count <= LONG || !first || !first->parent) return s;
-    while (i < count && ops[i].draw->clip == first) ++i;
-    Draw all = {.clip = first->parent};
-    Placed frame = {&all, ops->base, ops->base, ops->bounds};
-    Box b;
-    if (i == count || !ops[i].draw->clip || ops[i].draw->clip->parent != first || rectangular_clip(&frame, &b)) return s;
-    for (; i < count; ++i)
-        if (!within(ops + i, first, ops->base, INT_MAX)) return s;
-    s.clip = first;
     return s;
 }
 
@@ -535,13 +451,36 @@ static bool boxed(const Placed *op, const Placed **last)
     return true;
 }
 
+// Whether there are not too many marks in a form for those that have been read. In others each is
+// drawn again and again.
+static bool bounded(const Renderer *r, const Program *form) { return form->drawn <= 65536 + 4. * r->read; }
+
 // Count the work an opened form would expose. A smooth shading
 // does not repeat a pattern cell, and a group alone can be tiny.
 static bool heavy_form(const Program *form, int *left)
 {
     for (const Draw *d = form->first; d; d = d->next) {
+        for (const Letters *l = d->kind == LETTERS ? d->letters : NULL; l && *left > 0; l = l->next) *left -= l->n;
         if (--*left <= 0 || d->path.n > 8192 || (d->ink.pattern && !d->ink.pattern->shading.kind)) return true;
         if (d->kind == FORM && heavy_form(d->child, left)) return true;
+    }
+    return false;
+}
+
+// Whether a form is not for the compositor, which gets the marks one by one: many that only cover what lies below them
+// are painted together on a page. It has either too many of them in a row or too many marks at all. In a knockout group
+// each mark is a matter of its own.
+static bool long_form(const Program *form, int *left)
+{
+    int row = FEW;
+    if (form->drawn > *left) return true;
+    for (const Draw *d = form->first; d; d = d->next) {
+        const bool alone = form->knockout || d->kind == FORM || d->ink.mode != NORMAL || d->ink.mask;
+        for (const Letters *l = d->kind == LETTERS ? d->letters : NULL; l && row > 0; l = l->next) row -= l->n;
+        if (--*left <= 0 || --row <= 0 || d->path.n > 8192 || (d->ink.pattern && !d->ink.pattern->shading.kind) ||
+            (d->kind == FORM && long_form(d->child, left)))
+            return true;
+        if (alone) row = FEW;
     }
     return false;
 }
@@ -558,6 +497,9 @@ static bool heavy_layer(const Placed *v, int count)
         const Draw *d = v[i].draw;
         if (d->clip != clip || d->kind == BATCH || memcmp(&v[i].base, &v->base, sizeof v->base)) break;
         if ((d->kind == FILL && d->path.n > 8192) || (fine_dash(v + i) && ++dashes >= 16)) return true;
+        // A shading has a colour for each pixel, but thousands of letters can cut it.
+        const bool shade = d->kind == SHADING || (d->ink.pattern && d->ink.pattern->shading.kind);
+        if (shade && clip->path.n > 8192) return true;
         int left = 64;
         if (d->kind == FORM && plain(d->ink) && d->stroke_alpha == 1 && heavy_form(d->child, &left)) return true;
     }
@@ -572,33 +514,36 @@ static bool page_marks(Renderer *r, Frame *im, List list, Arena *arena, bool cle
     return true;
 }
 
-// Whether a shading has a colour everywhere: between two different points, or two
-// circles one inside the other, and on beyond them.
-static bool endless(File *file, Obj shading)
-{
-    double type = get(file, shading, "ShadingType").num, v[6];
-    int n = type == 2 ? 2 : 3;
-    Obj extend = get(file, shading, "Extend");
-    if ((type != 2 && type != 3) || field(shading, "BBox").kind || extend.kind != ARRAY ||
-        !word(item(extend, 0), "true") || !word(item(extend, 1), "true") ||
-        !numbers(get(file, shading, "Coords"), v, 2 * n))
-        return false;
-    double x = v[n] - v[0], y = v[n + 1] - v[1], far = x * x + y * y;
-    return n == 2 ? far > 0 : v[2] >= 0 && v[5] >= 0 && (v[5] - v[2]) * (v[5] - v[2]) > far;
-}
-
 // A mark that hides whatever has been painted before it.
-static bool hides_all(File *file, const Frame *im, const Placed *op, int *points)
+static bool covering_cell(File *file, const Program *p, int *points);
+static bool hides_box(File *file, const Placed *op, Box all, int *points)
 {
     const Draw *d = op->draw;
-    const Box all = {1e-6, 1e-6, im->w - 1e-6, im->h - 1e-6};
-    if ((d->kind != FILL && d->kind != SHADING) || d->ink.alpha != 1 || d->ink.mode != NORMAL || d->ink.mask ||
-        d->ink.pattern || !contains(op->bounds, all))
-        return false;
-    if (d->kind == FILL && ((*points -= d->path.n) < 0 || !surrounds(d->path, op->ctm, d->even, all))) return false;
+    if (d->ink.pattern) {
+        Draw outline = *d;
+        outline.ink.pattern = NULL;
+        return hides(&(Placed){&outline, op->ctm, op->base, op->bounds}, all, points) &&
+               covering_cell(file, d->ink.pattern, points);
+    }
+    if (d->kind != SHADING) return hides(op, all, points);
+    if (--*points < 0 || !plain(d->ink) || !contains(op->bounds, all) || !shading_endless(file, d->resource)) return false;
     for (const Clip *c = d->clip; c; c = c->parent)
-        if ((*points -= c->path.n) < 0 || !surrounds(c->path, concat(op->base, c->ctm), c->even, all)) return false;
-    return d->kind == FILL || endless(file, d->resource);
+        if (!surrounds_within(c->path, concat(op->base, c->ctm), c->even, all, points)) return false;
+    return true;
+}
+static bool hides_all(File *file, const Frame *im, const Placed *op, int *points)
+{ return hides_box(file, op, (Box){1e-6, 1e-6, im->w - 1e-6, im->h - 1e-6}, points); }
+
+// Whether the copies of a cell, each cut to its box, leave no place of the plane free.
+static bool covering_cell(File *file, const Program *p, int *points)
+{
+    if (p->shading.kind) return shading_endless(file, p->shading);
+    const double x = 1e-6 * p->dx, y = 1e-6 * p->dy;
+    const Box all = {p->box.x0 + x, p->box.y0 + y, p->box.x1 - x, p->box.y1 - y};
+    if (!p->complete || all.x1 - all.x0 < p->dx - 3 * x || all.y1 - all.y0 < p->dy - 3 * y) return false;
+    for (const Draw *d = p->first; d && *points > 0; d = d->next)
+        if (!d->ink.pattern && hides_box(file, &(Placed){d, d->ctm, IDENTITY, p->box}, all, points)) return true;
+    return false;
 }
 
 // The marks from the last one on that hides all others.
@@ -629,7 +574,10 @@ static bool over_group(Renderer *r, Frame *im, List list, Arena *arena, bool fil
         if (d->kind == FORM) {
             if (!d->child->group || !d->child->isolated || d->ink.mode != NORMAL) return false;
             group = true;
-        } else if (d->kind != FILL && d->kind != STROKE && d->kind != IMAGE) return false;
+        } else if (d->kind == SHADING) {
+            // The compositor does not paint meshes.
+            if (get(r->file, d->resource, "ShadingType").num >= 4) return false;
+        } else if (d->kind != FILL && d->kind != STROKE && d->kind != IMAGE && d->kind != LETTERS) return false;
         if (d->ink.mode != NORMAL || (d->ink.pattern && d->ink.pattern->blends)) {
             if (i < first) first = i;
             end = i + 1;
@@ -664,7 +612,10 @@ static bool over_group(Renderer *r, Frame *im, List list, Arena *arena, bool fil
              (!n || (render_marks(r, im, (List){prefix + group_at + 1, n, n, 0}, arena, false, NULL) &&
                      render_marks(r, &black, (List){list.v + group_at + 1, n, n, 0}, arena, false, NULL)));
     }
-    if (ok) ok = transparency_over(r->file, im, &black, (List){list.v + first, end - first, end - first, 0});
+    for (int n; ok && first < end; first += n) {
+        n = transparency_run(r->file, im, &black, list.v + first, end - first);
+        ok = n > 0;
+    }
     mem_free(black.data);
     int tail = list.n - end;
     return ok && (!tail || render_marks(r, im, (List){list.v + end, tail, tail, 0}, arena, false, NULL));
@@ -672,32 +623,46 @@ static bool over_group(Renderer *r, Frame *im, List list, Arena *arena, bool fil
 
 static bool opaque_image(File *file, const Draw *d)
 {
-    return !d->samples && !field(d->resource, "SMask").kind && !field(d->resource, "Mask").kind &&
-           !(get(file, d->resource, "SMaskInData").num > 0) && !word(get(file, d->resource, "ImageMask"), "true");
+    return !d->samples && !picture_masked(file, d->resource) && !field(d->resource, "Mask").kind &&
+           !word(get(file, d->resource, "ImageMask"), "true");
 }
 
-// The pixels that one mark surely fills with opaque paint. What is less than a
-// pixel from the edge of the page is on it.
-static Box filled(File *file, const Placed *op, Box page)
+// Pixels that are filled with opaque paint, as far as a clip that is no box lets them be seen.
+typedef struct {
+    Box box;
+    const Clip *clip;
+    Matrix base;
+} Solid;
+
+// Those that one mark surely fills. What is less than a pixel from the edge of the page is on it.
+static Solid filled(File *file, const Placed *op, Box page)
 {
     const Draw *d = op->draw;
     const Ink ink = d->ink;
-    const Box none = {0};
-    Box b = {0, 0, 1, 1}, clip;
-    if (ink.mode != NORMAL || ink.alpha != 1 || ink.mask || ink.pattern || !matrix_ok(op->ctm) ||
-        !rectangular_clip(op, &clip))
-        return none;
+    const Solid none = {.clip = NULL};
+    Solid s = {op->bounds, NULL, op->base};
+    Box b = {0, 0, 1, 1}, frame;
+    int budget = 128;
+    if (ink.mode != NORMAL || ink.alpha != 1 || ink.mask || ink.pattern || !matrix_ok(op->ctm)) return none;
     if (d->kind == SHADING) {
-        if (!endless(file, d->resource)) return none;
+        if (!shading_endless(file, d->resource)) return none;
     } else if (axial(op->ctm) && (d->kind == IMAGE ? opaque_image(file, d) : d->kind == FILL && path_box(d->path, &b)))
-        clip = intersect(clip, mapped_box(op->ctm, b));
+        s.box = intersect(s.box, mapped_box(op->ctm, b));
     else return none;
-    b = (Box){ceil(clip.x0 - 1e-6), ceil(clip.y0 - 1e-6), floor(clip.x1 + 1e-6), floor(clip.y1 + 1e-6)};
+    for (const Clip *c = d->clip; c; c = c->parent) {
+        const Matrix m = concat(op->base, c->ctm);
+        if (--budget < 0 || !matrix_ok(m)) return none;
+        if (axial(m) && path_box(c->path, &frame)) s.box = intersect(s.box, clip_area(m, frame));
+        else if (!s.clip) s.clip = c;
+    }
+    b = s.box;
+    b = (Box){ceil(b.x0 - 1e-6), ceil(b.y0 - 1e-6), floor(b.x1 + 1e-6), floor(b.y1 + 1e-6)};
     if (b.x0 <= 1) b.x0 = page.x0;
     if (b.y0 <= 1) b.y0 = page.y0;
     if (b.x1 >= page.x1 - 1) b.x1 = page.x1;
     if (b.y1 >= page.y1 - 1) b.y1 = page.y1;
-    return nonempty(b) ? b : none;
+    s.box = b;
+    return nonempty(b) ? s : none;
 }
 
 // No other pixels than these are changed by a mark.
@@ -716,11 +681,15 @@ static Box reached(const Placed *op, Box page)
     return intersect((Box){floor(b.x0), floor(b.y0), ceil(b.x1), ceil(b.y1)}, page);
 }
 
-enum { ZONES = 8 };
+enum { ZONES = 8, SOLIDS = 16 };
 typedef struct {
     Box box[ZONES];
     int n;
 } Zones;
+typedef struct {
+    Solid v[SOLIDS];
+    int n;
+} Solids;
 
 static double extent(Box b) { return nonempty(b) ? (b.x1 - b.x0) * (b.y1 - b.y0) : 0; }
 
@@ -746,6 +715,58 @@ static void add_zone(Zones *z, Box b)
     }
 }
 
+// Two boxes that make up one become that, and the smallest gives way if there are too many.
+static void add_solid(Solids *s, Solid new)
+{
+    if (!nonempty(new.box)) return;
+    int small = 0;
+    for (int i = 0; i < s->n; ++i) {
+        const Box b = new.box, c = s->v[i].box, all = hull(b, c);
+        if (s->v[i].clip != new.clip || memcmp(&s->v[i].base, &new.base, sizeof new.base)) continue;
+        if (contains(c, b)) return;
+        if (extent(all) <= extent(b) + extent(c) - extent(intersect(b, c))) {
+            s->v[i] = s->v[--s->n];
+            new.box = all;
+            i = -1;
+        }
+    }
+    if (s->n < SOLIDS) {
+        s->v[s->n++] = new;
+        return;
+    }
+    for (int i = 1; i < s->n; ++i)
+        if (extent(s->v[i].box) < extent(s->v[small].box)) small = i;
+    if (extent(new.box) > extent(s->v[small].box)) s->v[small] = new;
+}
+
+// Those below a mark, for what lies within its clips.
+static Solids solid_below(const Solids *s, const Placed *op)
+{
+    Solids own = {.n = 0};
+    for (int i = 0; i < s->n; ++i)
+        if (!s->v[i].clip || within(op, s->v[i].clip, s->v[i].base, INT_MAX)) {
+            own.v[own.n] = s->v[i];
+            own.v[own.n++].clip = NULL;
+        }
+    return own;
+}
+
+// The parts of a box that have nothing opaque below them.
+static void add_bare(Zones *open, Box b, const Solids *solid, int i)
+{
+    Box c = {0};
+    if (!nonempty(b)) return;
+    while (i < solid->n && !nonempty(c = intersect(b, solid->v[i].box))) ++i;
+    if (i++ == solid->n) {
+        add_zone(open, b);
+        return;
+    }
+    add_bare(open, (Box){b.x0, b.y0, b.x1, c.y0}, solid, i);
+    add_bare(open, (Box){b.x0, c.y1, b.x1, b.y1}, solid, i);
+    add_bare(open, (Box){b.x0, c.y0, c.x0, c.y1}, solid, i);
+    add_bare(open, (Box){c.x1, c.y0, b.x1, c.y1}, solid, i);
+}
+
 // Whether a mark shows pictures, which take long to load.
 static bool pictured(const Draw *d, int depth, int *left)
 {
@@ -756,42 +777,59 @@ static bool pictured(const Draw *d, int depth, int *left)
     return false;
 }
 
+typedef struct {
+    File *file;
+    Box page;
+    Zones *open;
+    int left, pictures, work;
+} Paper;
+
+// Finds the marks of a list that are blended with what lies below them, and where that may be the paper.
+static bool find_open(Paper *p, List list, Solids solid, Box around, int depth)
+{
+    enum { DEEPEST = 8, CALL = 256, MOST_WORK = 1 << 20 };
+    for (int i = 0, seen = 0; i < list.n; ++i) {
+        const Placed *op = list.v + i;
+        const Draw *d = op->draw;
+        const Program *form = d->child;
+        if ((d->ink.mode == NORMAL || d->ink.mode == MULTIPLY) &&
+            (!form || (form->group && form->isolated) || !blended(form, true, 0, &p->left)))
+            continue;
+        if (d->ink.mode == DIFFERENCE && fine_backdrop(list)) return false;
+        for (; seen < i; ++seen) add_solid(&solid, filled(p->file, list.v + seen, p->page));
+        const Solids below = solid_below(&solid, op);
+        const Box b = intersect(reached(op, p->page), around);
+        if (form && d->ink.mode == NORMAL && !form->knockout && depth < DEEPEST && p->work < MOST_WORK) {
+            // Its marks may have something opaque below them in the form itself.
+            const Matrix m = concat(op->ctm, form->matrix);
+            List own = {0};
+            const bool placed = matrix_ok(m) && place(&own, form, m, b);
+            p->work += placed ? own.n + CALL : MOST_WORK / 4;
+            const bool found = placed && find_open(p, own, below, b, depth + 1);
+            mem_free(own.v);
+            if (placed && !found) return false;
+            if (placed) continue;
+        }
+        int some = 256;
+        const bool picture = pictured(d, 0, &some);
+        if (picture && ++p->pictures > 1) return false;
+        Zones bare = {0};
+        add_bare(picture ? &bare : p->open, b, &below, 0);
+        if (bare.n) add_zone(p->open, b);
+    }
+    return true;
+}
+
 // To multiply with white paper is the same as to paint on nothing that is laid
 // on the paper later. The other modes only need to know that where nothing opaque
 // is below them. So all else can go straight onto the paper. False if only the
-// compositor should paint: fine strokes, see transparency_required(), and marks that
-// may have pictures in common, which it loads once.
+// compositor should paint: fine strokes, see fine_backdrop(), and marks that may
+// have pictures in common, which it loads once.
 static bool on_paper(File *file, List list, Box page, Zones *open)
 {
-    int left = 65536, pictures = 0;
-    Box solid = {0};
+    Paper p = {.file = file, .page = page, .open = open, .left = 65536};
     *open = (Zones){0};
-    for (int i = 0, seen = 0; i < list.n; ++i) {
-        const Draw *d = list.v[i].draw;
-        bool apart = d->child && d->child->group && d->child->isolated;
-        if ((d->ink.mode == NORMAL || d->ink.mode == MULTIPLY) &&
-            (!d->child || apart || !blended(d->child, true, 0, &left)))
-            continue;
-        if (d->ink.mode == DIFFERENCE) return false;
-        for (; seen < i; ++seen) {
-            Box b = filled(file, list.v + seen, page);
-            if (extent(b) > extent(solid)) solid = b;
-        }
-        Box b = reached(list.v + i, page), c = intersect(b, solid);
-        int some = 256;
-        bool picture = pictured(d, 0, &some);
-        if (picture && ++pictures > 1) return false;
-        if (contains(solid, b)) continue;
-        if (!nonempty(c) || picture) {
-            add_zone(open, b);
-            continue;
-        }
-        add_zone(open, (Box){b.x0, b.y0, b.x1, c.y0});
-        add_zone(open, (Box){b.x0, c.y1, b.x1, b.y1});
-        add_zone(open, (Box){b.x0, c.y0, c.x0, c.y1});
-        add_zone(open, (Box){c.x1, c.y0, b.x1, c.y1});
-    }
-    return true;
+    return find_open(&p, list, (Solids){0}, page, 0);
 }
 
 // Without the marks that will be painted again as a whole.
@@ -812,6 +850,31 @@ static List outside(List list, Box page, const Zones *open, Arena *arena)
     return (List){v, n, n, 0};
 }
 
+// The page is a group that begins with nothing. On white paper it is what is seen in the end.
+static bool page_sheet(Renderer *r, Frame *im, List list, Arena *arena)
+{
+    Sheet s = {.white = *im, .black = {.w = im->w, .h = im->h, .data = mem_new((size_t)im->w * im->h, 3)}};
+    if (s.black.data) lay_papers(&s, 255);
+    const bool ok = s.black.data && paint_sheet(r, &s, list, arena);
+    mem_free(s.black.data);
+    return ok;
+}
+
+// Whether a page has a field that forms repeat, which gets its tone only where all of it is painted at once
+static bool has_field(File *file, List list)
+{
+    const Program *known = NULL;
+    int left = 1024;
+    for (int i = 0; i < list.n && left > 0; ++i) {
+        const Program *p = list.v[i].draw->child;
+        if (!p || p == known) continue;
+        if (repeated_field(file, list.v + i)) return true;
+        known = p;
+        --left;
+    }
+    return false;
+}
+
 static bool render_list(Renderer *r, Frame *im, List list, Arena *arena)
 {
     list = uncovered(r, im, list);
@@ -828,7 +891,7 @@ static bool render_list(Renderer *r, Frame *im, List list, Arena *arena)
         bool stack = shader_stack(list), direct = on_paper(r->file, list, page, &open), paper = direct && !open.n;
         double size = 0;
         for (int i = 0; i < open.n; ++i) size += extent(open.box[i]);
-        if (direct && !stack && 2 * size <= extent(page) &&
+        if (direct && !stack && 2 * size <= extent(page) && !(open.n && has_field(r->file, list)) &&
             page_marks(r, im, open.n ? outside(list, page, &open, arena) : list, arena, true, NULL)) {
             bool ok = true;
             for (int i = 0; ok && i < open.n; ++i) ok = transparency_page(r->file, im, list, open.box + i);
@@ -838,8 +901,8 @@ static bool render_list(Renderer *r, Frame *im, List list, Arena *arena)
         if (over_group(r, im, list, arena, true) || transparency_page(r->file, im, list, NULL)) return true;
         // Shadings and patterns of them, with paths between them.
         if (mesh_layers(r->file, im, list.v, list.n, true, NULL)) return true;
-        if (!paper) return over_group(r, im, list, arena, false);
-        if (!stack) return false;
+        if (!paper) return over_group(r, im, list, arena, false) || page_sheet(r, im, list, arena);
+        if (!stack) return page_sheet(r, im, list, arena);
     }
     // Both caches are document-local. Repeated viewports and renderings
     // of the same page can reuse them just as successive pages can.
@@ -1053,7 +1116,7 @@ static bool picture_fill(Renderer *r, Frame *im, const Placed *op)
 static int one_by_one(List list, int i)
 {
     const Placed *box = NULL;
-    while (++i < list.n && (boxed(list.v + i, &box) || !shared_clip(list.v + i, 1, list.n - i).clip)) {}
+    while (++i < list.n && (boxed(list.v + i, &box) || !shared_clip(list.v + i, 1, list.n - i, NEAR).clip)) {}
     return i;
 }
 
@@ -1064,29 +1127,170 @@ static int pictures(Renderer *r, Frame *im, List list, int i, int end, Album **a
     if (album_picture(album, r->file, im, list.v, i, end)) return 1;
     const int n = list.n - i >= 4 ? image_run(r->file, im, list.v + i, list.n - i) : 0;
     if (n) return n > 0 ? n : 0;
-    return image_layer(r->file, im, list.v + i) || (list.v[i].draw->ink.mask && copy_layer(r, im, list.v[i]));
+    return image_layer(r->file, im, list.v + i) || page_layer(r, im, list.v[i]);
+}
+
+// A form that is no group, with a picture and nothing else. Others keep what it looks like, for when it comes again.
+static bool only_picture(const Draw *d)
+{
+    const Draw *own = d->child->first;
+    return plain(d->ink) && !d->child->group && own && own == d->child->last && own->kind == IMAGE && plain(own->ink);
+}
+
+// How many of the next marks the compositor should get together: groups of few marks, marks with a blend mode or a
+// soft mask, and some others that lie between two of those.
+static int composed_run(Renderer *r, const Placed *ops, int count)
+{
+    enum { BETWEEN = 1024 };  // points, or as much work
+    const Program *known = NULL;
+    int end = 0;
+    for (int k = 0, left = BETWEEN; k < count && left > 0; ++k) {
+        const Draw *d = ops[k].draw;
+        int most = MOST_COMPOSED;
+        if (d->kind == LETTERS)
+            for (const Letters *l = d->letters; l && left > 0; l = l->next) left -= 32 * l->n;
+        else if (d->kind == FORM) {
+            if (only_picture(d)) break;
+            if (d->child != known && (long_form(d->child, &most) || repeated_field(r->file, ops + k))) break;
+            known = d->child;
+        } else if ((d->kind != FILL && d->kind != STROKE) || d->ink.pattern || d->path.n > 8192) break;
+        else if (d->ink.mode == NORMAL && !d->ink.mask) left -= 32 + d->path.n;
+        if (d->kind != FORM && d->ink.mode == NORMAL && !d->ink.mask) continue;
+        left = BETWEEN;
+        end = k + 1;
+    }
+    return end;
+}
+
+// A fill with its outline that goes with the plain marks, as neither of the two needs a painter of its own.
+static bool easy_pair(const Placed *op)
+{
+    Placed part[2];
+    return plain_pair(op, part) && !sweep_preferred(part) && !sweep_preferred(part + 1) && !fine_dash(part + 1) &&
+           !dotted_stroke(part + 1);
+}
+
+// Whether two chains have a clip of the same outline at the same depth, and not the very same clip
+static bool alike(const Clip *a, const Clip *b)
+{
+    if (!a || !b) return false;
+    a = clip_up(a, b->depth);
+    b = clip_up(b, a->depth);
+    for (int up = 0; a != b && up < CLIPS; ++up, a = a->parent, b = b->parent)
+        if (a->even == b->even && !memcmp(&a->ctm, &b->ctm, sizeof a->ctm) && same_path(a->path, b->path)) return true;
+    return false;
+}
+
+// Whether many of these marks mix with what lies below them
+static bool often_mixed(const Placed *v, int n)
+{
+    enum { SOME = 8 };
+    int mixed = 0;
+    for (int i = 0; i < n; ++i) mixed += v[i].draw->ink.mode != NORMAL || v[i].draw->ink.alpha != 1;
+    return SOME * mixed > n;
+}
+
+// Whether most marks lie within clips of their own: not within those of the mark before, and at another place than the
+// last few, or their edges would add up.
+static bool clips_apart(const Placed *v, int n)
+{
+    enum { LAST = 8 };
+    int apart = 0;
+    for (int i = 1; i < n; ++i) {
+        const Clip *c = v[i].draw->clip, *before = v[i - 1].draw->clip;
+        for (int up = 0; c && c != before && up < CLIPS; ++up) c = c->parent;
+        bool again = c != NULL;
+        for (int k = i - 1; !again && k >= 0 && k >= i - LAST; --k) again = alike(v[i].draw->clip, v[k].draw->clip);
+        apart += !again;
+    }
+    return 2 * apart > n;
+}
+
+// Whether the clips of marks have corners in common, as the parts of one area do. Of very many corners a share is
+// looked at, chosen by where they lie, so that those in common are in it together.
+static bool corners_meet(const Placed *v, int n)
+{
+    enum { SLOTS = 1 << 16, MOST = 1 << 22, FINE = 64 };  // places in a pixel
+    int64_t points = 0;
+    for (int i = 0; i < n; ++i) points += v[i].draw->clip ? v[i].draw->clip->path.n : 0;
+    uint64_t *seen = points > MOST ? NULL : mem_zero(SLOTS, sizeof *seen);
+    if (!seen) return true;
+    const uint64_t share = (uint64_t)points / (SLOTS / 2) + 1, prime = UINT64_C(0x9E3779B97F4A7C15);
+    int all = 0, met = 0;
+    for (int i = 0; i < n; ++i) {
+        const Clip *c = v[i].draw->clip;
+        if (!c || (i && c == v[i - 1].draw->clip)) continue;
+        const Matrix m = concat(v[i].base, c->ctm);
+        const Vertex *p = c->path.v;
+        for (int k = 0; k < c->path.n; ++k) {
+            const Point at = map(m, p[k].p.x, p[k].p.y);
+            if (p[k].verb == CONTROL || p[k].verb == CLOSE || (k && p[k].p.x == p->p.x && p[k].p.y == p->p.y)) continue;
+            if (!(fabs(at.x) < 1e6 && fabs(at.y) < 1e6)) continue;
+            const int x = (int)floor(FINE * at.x + .5), y = (int)floor(FINE * at.y + .5);
+            uint64_t h = ((uint64_t)(uint32_t)x << 32 | (uint32_t)y) * prime + 1;
+            h = (h ^ h >> 32) * prime;
+            if (h % share) continue;
+            uint64_t *slot = seen + (h >> 48);
+            met += *slot == h;
+            *slot = h;
+            ++all;
+        }
+    }
+    mem_free(seen);
+    return 3 * met > all;
+}
+
+// All of these marks, if they lie within one clip that is no upright box, and not far inside.
+static Shared one_clip(const Placed *v, int n)
+{
+    const Clip *c = v->draw->clip;
+    for (int i = 1; c && i < n; ++i) c = clip_common(c, v[i].draw->clip);
+    for (int i = 0; c && i < n; ++i) c = within(v + i, c, v->base, NEAR) ? c : NULL;
+    const Draw all = {.clip = c};
+    const Placed cut = {&all, v->base, v->base, v->bounds};
+    Box b;
+    return (Shared){c && !rectangular_clip(&cut, &b) ? c : NULL, 0, n};
 }
 
 static bool render_in_order(Renderer *r, Frame *im, List list, Arena *arena, bool clear, const Byte *initial,
                             Waiting *wait)
 {
-    int first = initial ? list.prefix : 0, ordinary = 0, large = 0, next_mask = 0, single = 0, alone = 0;
+    int first = initial ? list.prefix : 0, ordinary = 0, large = 0, next_mask = 0, single = 0, alone = 0, composed = 0;
+    int vain = 0;   // runs that were too much work for the joint sweep, since the last one that was not
+    int known = 0;  // the end of the marks that have been tried from the front
+    Chain chain = {.inner = r->nested};
     const Clip *intricate = NULL;
     const Placed *box = NULL;
     for (int i = first; i < list.n;) {
-        if (!(++r->steps & 15) && weary(r)) return false;
-        bool layer = i >= large && !boxed(list.v + i, &box) && heavy_layer(list.v + i, list.n - i);
+        if (pool_weary(r->pool)) return false;
+        int seen = 0;
+        Box crowd;
+        const int front = i < known ? 0 : front_run(im, list.v, i, list.n, &seen, &crowd);
+        if (i >= known) known = i + seen;
+        nest_find(&chain, list.v, list.n, i);
+        const bool deep = chain.marks && i == chain.begin;
+        bool layer = !deep && i >= large && !boxed(list.v + i, &box) && heavy_layer(list.v + i, list.n - i);
         bool skip_clip = layer || i < ordinary || (intricate && list.v[i].draw->clip == intricate);
-        int clipped = skip_clip ? 0 : clip_run(list.v + i, list.n - i);
-        // The joint sweep stops at a mark that it does not know. If that one has a
+        const int rest = (chain.marks ? chain.begin : list.n) - i;
+        int clipped = front       ? front
+                      : deep      ? chain.marks
+                      : skip_clip ? 0
+                                  : clip_run(list.v + i, rest < r->together ? rest : r->together);
+        if (clipped < 0) {
+            ordinary = i - clipped;
+            clipped = 0;
+        }
+        // Chains and joint sweeps stop at a mark that they do not know. If that one has a
         // clip in common with those before it, they go into a layer together.
         Shared shared = {0};
-        if (i >= large) {
-            shared = shared_frame(list.v + i, clipped);
-            if (!shared.clip) shared = shared_clip(list.v + i, clipped ? clipped : 1, list.n - i);
-        }
+        if (i >= large && !front)
+            shared = shared_clip(list.v + i, clipped ? clipped : 1, list.n - i, deep ? INT_MAX : NEAR);
+        // Within one clip a layer does as well, and a joint sweep of many marks takes longer.
+        enum { LONG = 1000 };
+        const bool one = clipped > FEW && !deep && !front && i >= large && !shared.clip;
+        const Shared all = one ? one_clip(list.v + i, clipped) : (Shared){0};
+        if (clipped > LONG && all.clip) shared = all;
         if (shared.clip) clipped = shared.first;
-        if (clipped > r->together) clipped = r->together;
         if (clipped) {
             pool_quiet(r->pool, !clear && !initial && !wait->n && little(list.v + first, i - first));
             bool painted = paint_waiting(r, im, wait, list.v + first, i - first, clear, initial);
@@ -1101,20 +1305,56 @@ static bool render_in_order(Renderer *r, Frame *im, List list, Arena *arena, boo
                     continue;
                 }
             }
-            int done = clipped == 1 ? repeat_run(r->pool, im, list.v + i, 1) : 0;
-            if (!done && (done = clip_sequence(r->pool, im, list.v + i, clipped)) == 2) {
-                // It would be too much work for the next marks as well.
-                intricate = list.v[i].draw->clip;
-                done = 0;
-            }
-            if (done < 0) r->crowded = clipped > FEW;
-            if (done < 0) return false;
             clear = false;
             initial = NULL;
-            // A form can contain marks that only the ordinary painters know.
-            if (done) i += clipped;
-            else ordinary = i + clipped;
             first = i;
+            if (front) {
+                if (front_paint(r->pool, im, list.v + i, front, crowd)) first = (i += front);
+                continue;
+            }
+            if (deep) {
+                chain.marks = clipped;
+                // A joint sweep is more exact, if it knows them all and they are not too many.
+                enum { MOST = 1024 };
+                const bool simple = chain.tangled && !r->nested && clipped <= MOST &&
+                                    clip_run(list.v + i, clipped) == clipped;
+                const int done = simple ? clip_sequence(r->pool, im, list.v + i, clipped, &r->spare, SPARE_WORK) : 2;
+                if (done < 0) return false;
+                if (done == 1) {
+                    chain.marks = 0;
+                    first = i = chain.begin += clipped;
+                } else if (nest_paint(r->pool, im, list.v, &chain, (Others){paint_others, r})) first = i = chain.begin;
+                continue;
+            }
+            enum { MANY = 8192 };
+            const bool mixed = often_mixed(list.v + i, clipped);
+            const bool apart = (mixed || clipped > MANY) && clips_apart(list.v + i, clipped);
+            // One by one is quicker for very many, and as good unless they are the parts of one area.
+            if (apart && clipped > MANY && !corners_meet(list.v + i, clipped)) {
+                ordinary = i + clipped;
+                continue;
+            }
+            int done = clipped == 1 ? repeat_run(r->pool, im, list.v + i, 1) : 0;
+            const int64_t most = (apart && mixed) || all.clip ? SOME_WORK : SPARE_WORK;
+            if (!done) done = clip_sequence(r->pool, im, list.v + i, clipped, &r->spare, most);
+            if (done < 0) return false;
+            if (done == 1) {
+                vain = 0;
+                first = (i += clipped);
+                continue;
+            }
+            if (done == 2 && clipped > FEW && !(apart && mixed)) {
+                r->together = clipped / 4;
+                continue;
+            }
+            // A form can contain marks that only the ordinary painters know.
+            ordinary = i + clipped;
+            // It would be too much work for the next marks as well: for twice as many each time.
+            if (done == 2) {
+                intricate = list.v[i].draw->clip;
+                ordinary = clipped > (list.n - i) >> vain ? list.n : i + (clipped << vain);
+                if (vain < 16) ++vain;
+            }
             continue;
         }
         if (!shared.clip && layer) shared = (Shared){list.v[i].draw->clip, 0, 1};
@@ -1133,7 +1373,7 @@ static bool render_in_order(Renderer *r, Frame *im, List list, Arena *arena, boo
             continue;
         }
         if (list.v[i].draw->clip && !exchange_clip(r, arena, list.v + i)) return false;
-        bool form = list.v[i].draw->kind == FORM;
+        bool form = list.v[i].draw->kind == FORM && !easy_pair(list.v + i);
         bool batch = list.v[i].draw->kind == BATCH;
         bool points = list.v[i].draw->kind == POINTS;
         bool dotted = dotted_stroke(list.v + i);
@@ -1211,32 +1451,32 @@ static bool render_in_order(Renderer *r, Frame *im, List list, Arena *arena, boo
         if (pattern && (image || (composite && d->ink.mode == NORMAL) ||
                         (!d->ink.pattern->shading.kind && d->ink.pattern->rich))) {
             if (!picture_fill(r, im, list.v + i) && !repeat_box(r->pool, r, pattern_cells, im, list.v + i) &&
-                !direct_pattern_fill(r, im, list.v + i) && !copy_layer(r, im, list.v[i]))
+                !direct_pattern_fill(r, im, list.v + i) && !page_layer(r, im, list.v[i]))
                 return false;
             first = ++i;
             continue;
         }
         if (image) {
-            const double before = spent(r, 0);
+            const double before = pool_clock(r->pool);
             if (i >= alone) alone = i < large ? large : one_by_one(list, i);
             const int n = pictures(r, im, list, i, alone, &wait->album);
             if (!n) return false;
             // Whoever reads a huge picture needs that long. It says nothing about our painters.
-            const double time = spent(r, 0) - before;
-            if (time > .1) r->begun[0] += time;
+            const double time = pool_clock(r->pool) - before;
+            if (time > .1) pool_excuse(r->pool, time);
             first = (i += n);
             continue;
         }
+        if (form || composite) {
+            if (i >= composed) composed = i + composed_run(r, list.v + i, rest);
+            const int n = composed - i > 1 ? transparency_run(r->file, im, NULL, list.v + i, composed - i) : 0;
+            if (n) {
+                first = (i += n);
+                continue;
+            }
+        }
         if (form) {
             const Program *p = d->child;
-            if (p->knockout && !p->object.kind && list.n - i >= PAIR_MIN) {
-                int n = paint_pairs(r, im, list.v + i, list.n - i);
-                if (n < 0) return false;
-                if (n) {
-                    first = (i += n);
-                    continue;
-                }
-            }
             if (i >= single) {
                 int n = blend_run(r->file, im, list.v + i, list.n - i);
                 if (n > 0) {
@@ -1247,24 +1487,29 @@ static bool render_in_order(Renderer *r, Frame *im, List list, Arena *arena, boo
             }
             // Replay ordinary groups in a bounded window. A repeated
             // field needs a filtered graph even when it would fit.
-            // What blends nothing can be painted like the page itself.
-            int left = 65536;
-            bool simple = p->group && d->ink.mode == NORMAL && !p->knockout && !blended(p, false, 0, &left) &&
-                          !repeated_field(r->file, list.v + i);
-            if (simple && copy_layer(r, im, list.v[i])) {
+            // What blends nothing can be painted like the page itself, and what is
+            // much is painted faster that way. A knockout group needs papers for each mark there.
+            int most = MOST_COMPOSED;
+            const bool simple = p->group && d->ink.mode == NORMAL && !p->mixes;
+            const bool page = !p->knockout && bounded(r, p) && (simple || long_form(p, &most)) &&
+                              !repeated_field(r->file, list.v + i);
+            if (page && page_layer(r, im, list.v[i])) {
                 first = ++i;
                 continue;
             }
-            if (!(p->group && transparency_form(r->file, im, list.v[i])) && !blend_form(r->file, im, list.v + i) &&
-                !copy_layer(r, im, list.v[i]) && (p->group || !transparency_form(r->file, im, list.v[i])))
+            // What is drawn again and again is first of all a matter for blend.c, which keeps pictures of it.
+            const bool compose = p->group && bounded(r, p);
+            if (!(compose && transparency_form(r->file, im, list.v[i])) && !blend_or_not(r, im, list.v + i) &&
+                (page || !page_layer(r, im, list.v[i])) &&
+                (compose || !transparency_form(r->file, im, list.v[i])))
                 return false;
             first = ++i;
             continue;
         }
         if (composite) {
             if (pattern && d->ink.pattern->shading.kind) {
-                if (!shade_pattern(r->file, im, list.v + i)) return false;
-            } else if (!blend_shape(r->file, im, list.v + i) && !copy_layer(r, im, list.v[i])) return false;
+                if (!shade_pattern(r->file, im, list.v + i) && !page_layer(r, im, list.v[i])) return false;
+            } else if (!blend_shape(r->file, im, list.v + i) && !page_layer(r, im, list.v[i])) return false;
             first = ++i;
             continue;
         }
@@ -1291,19 +1536,19 @@ static bool render_in_order(Renderer *r, Frame *im, List list, Arena *arena, boo
             continue;
         }
         if (shading && triangle_mesh(r->file, d)) {
-            // Only copy_layer() knows all kinds of masks.
+            // Only layer() knows all kinds of masks.
             first = i++;
             while (i < list.n && !d->ink.mask_options && !list.v[i].draw->ink.mask_options &&
                    triangle_mesh(r->file, list.v[i].draw))
                 ++i;
             if (!mesh_layers(r->file, im, list.v + first, i - first, false, NULL) &&
-                !(i - first == 1 && d->ink.mask && copy_layer(r, im, list.v[first])))
+                !(i - first == 1 && page_layer(r, im, list.v[first])))
                 return false;
             first = i;
             continue;
         }
         if (shading) {
-            if (!shade_layer(r->file, im, list.v + i) && !(d->ink.mask && copy_layer(r, im, list.v[i]))) return false;
+            if (!shade_layer(r->file, im, list.v + i) && !page_layer(r, im, list.v[i])) return false;
             first = ++i;
             continue;
         }
@@ -1388,8 +1633,7 @@ static bool direct_pattern_fill(Renderer *r, Frame *im, const Placed *op)
     clip = intersect(intersect(clip, mapped_box(op->ctm, fbox)), (Box){0, 0, im->w, im->h});
     if (!nonempty(clip)) return true;
     Matrix world = concat(op->base, p->matrix), back;
-    int left = 65536;
-    if (!axial(world) || !matrix_ok(world) || !invert(world, &back) || blended(p, false, 0, &left)) return false;
+    if (!axial(world) || !matrix_ok(world) || !invert(world, &back) || p->mixes) return false;
     Box seen = mapped_box(back, clip);
     double i0 = ceil((seen.x0 - p->box.x1) / p->dx), i1 = floor((seen.x1 - p->box.x0) / p->dx);
     double j0 = ceil((seen.y0 - p->box.y1) / p->dy), j1 = floor((seen.y1 - p->box.y0) / p->dy);
@@ -1462,16 +1706,41 @@ static bool direct_pattern_fill(Renderer *r, Frame *im, const Placed *op)
     return ok;
 }
 
+// Cells that need nothing but their box as a clip, or not even that, are marks like others, one after the other.
+// The last argument says from which to which.
+static bool cells_in_turn(Renderer *r, Frame *im, const Program *p, Matrix world, bool cut, Box cells)
+{
+    enum { MANY = 1 << 16 };
+    const Box page = {0, 0, im->w, im->h};
+    List list = {0};
+    Arena arena = {0};
+    bool ok = true;
+    for (double j = cells.y0; ok && j <= cells.y1; ++j)
+        for (double i = cells.x0; ok && i <= cells.x1; ++i) {
+            const Matrix m = concat(world, (Matrix){1, 0, 0, 1, i * p->dx, j * p->dy});
+            const Box b = cut ? intersect(mapped_box(m, p->box), page) : page;
+            const bool last = i == cells.x1 && j == cells.y1;
+            // Nested patterns multiply.
+            ok = !nonempty(b) || (++r->cells <= 1 << 16 && place(&list, p, m, b));
+            if (!ok || (!last && list.n < MANY)) continue;
+            ok = mark_cell_images(&arena, &list) &&
+                 render_marks(r, im, uncovered(r, im, list), &arena, false, NULL);
+            list.n = list.prefix = 0;
+            reset(&arena);
+        }
+    mem_free(list.v);
+    reset(&arena);
+    return ok;
+}
+
 // Draw the cells of a pattern one after the other over what is in the frame.
 // Cells that do not overlap are added up, each against the same backdrop:
 // then no seam shows where two of them share a pixel.
 static bool pattern_cells(Renderer *r, Frame *im, const Program *p, Matrix world)
 {
     enum { MAX_CELLS = 4096 };
-    int left = 65536;
     Matrix back;
-    if (!p->complete || !p->pattern || !matrix_ok(world) || blended(p, false, 0, &left) || !invert(world, &back))
-        return false;
+    if (!p->complete || !p->pattern || !matrix_ok(world) || !invert(world, &back)) return false;
     Box seen = mapped_box(back, (Box){0, 0, im->w, im->h});
     double i0 = ceil((seen.x0 - p->box.x1) / p->dx), i1 = floor((seen.x1 - p->box.x0) / p->dx);
     double j0 = ceil((seen.y0 - p->box.y1) / p->dy), j1 = floor((seen.y1 - p->box.y0) / p->dy);
@@ -1480,32 +1749,14 @@ static bool pattern_cells(Renderer *r, Frame *im, const Program *p, Matrix world
     if (image_repeat(r->file, im, p, world, (Box){0, 0, im->w, im->h}, 1) ||
         repeat_picture(r->pool, r, pattern_cells, im, p, world))
         return true;
+    const bool narrow = p->box.x1 - p->box.x0 <= p->dx && p->box.y1 - p->box.y0 <= p->dy;
+    const bool apart = p->box.x1 - p->box.x0 <= p->dx * (1 + 1e-6) && p->box.y1 - p->box.y0 <= p->dy * (1 + 1e-6);
+    const bool upright = axial(world);
+    bool ok = true;
+    if (narrow && contains(p->box, seen)) return cells_in_turn(r, im, p, world, false, (Box){0, 0, 0, 0});
+    if (upright && (!apart || (i0 == i1 && j0 == j1)))
+        return (i1 - i0 + 1) * (j1 - j0 + 1) <= 1 << 16 && cells_in_turn(r, im, p, world, true, (Box){i0, j0, i1, j1});
     if (!(i1 - i0 < MAX_CELLS && j1 - j0 < MAX_CELLS && (i1 - i0 + 1) * (j1 - j0 + 1) <= MAX_CELLS)) return false;
-    bool apart = p->box.x1 - p->box.x0 <= p->dx * (1 + 1e-6) && p->box.y1 - p->box.y0 <= p->dy * (1 + 1e-6);
-    bool upright = axial(world), ok = true;
-    // A single upright cell (or one uncut cell covering the frame) needs
-    // neither a backdrop copy nor an accumulator.
-    if (i0 == i1 && j0 == j1 && upright) {
-        Matrix m = concat(world, (Matrix){1, 0, 0, 1, i0 * p->dx, j0 * p->dy});
-        Box b = intersect(mapped_box(m, p->box), (Box){0, 0, im->w, im->h});
-        if (!nonempty(b)) return true;
-        List list = {0};
-        Arena arena = {0};
-        ok = ++r->cells <= 1 << 16 && place(&list, p, m, b) && mark_cell_images(&arena, &list) &&
-             render_marks(r, im, list, &arena, false, NULL);
-        mem_free(list.v);
-        reset(&arena);
-        return ok;
-    }
-    if (p->box.x1 - p->box.x0 <= p->dx && p->box.y1 - p->box.y0 <= p->dy && contains(p->box, seen)) {
-        List list = {0};
-        Arena arena = {0};
-        ok = ++r->cells <= 1 << 16 && place(&list, p, world, (Box){0, 0, im->w, im->h}) &&
-             render_marks(r, im, list, &arena, false, NULL);
-        mem_free(list.v);
-        reset(&arena);
-        return ok;
-    }
     size_t size = 3 * (size_t)im->w * im->h;
     float *sum = apart ? mem_zero(size, sizeof *sum) : NULL;
     if (apart && !sum) return false;
@@ -1572,301 +1823,579 @@ static bool pattern_cells(Renderer *r, Frame *im, const Program *p, Matrix world
     return ok;
 }
 
-// The light of a soft mask at each pixel of a window, whatever its group holds.
-// blend.c reads the usual ones, the others are drawn like any group: on the
-// colour that /BC gives, or on black and on white to find the opacity.
-static bool all_white_marks(const List *list)
-{
-    for (int i = 0; i < list->n; ++i) {
-        const Draw *d = list->v[i].draw;
-        if (d->ink.mode != NORMAL || d->ink.mask || d->ink.pattern) return false;
-        if (d->kind == FILL || d->kind == STROKE) {
-            if (d->ink.color.r != 1 || d->ink.color.g != 1 || d->ink.color.b != 1) return false;
-        } else if (d->kind == LETTERS) {
-            for (const Letters *l = d->letters; l; l = l->next)
-                for (int k = 0; k < l->n; ++k) {
-                    Color c = l->v[k].hand->color;
-                    if (c.r != 1 || c.g != 1 || c.b != 1) return false;
-                }
-        } else return false;
-    }
-    return true;
-}
+// ---- Layers --------------------------------------------------------------
+// Groups, soft masks and blend modes, and what shows through an outline: whatever is seen only in
+// part or changes what lies below it is painted like a page of its own first, see layer.h.
 
-static bool mask_light(Renderer *r, Frame *light, const Ink *ink, Matrix base, float lut[256])
+// The marks of a plain form with what the form is drawn with. The parser has made groups of the
+// fills with outlines.
+static bool hand_down(List *list, const Placed *op, Arena *arena)
 {
-    size_t size = 3 * (size_t)light->w * light->h;
-    memset(light->data, 0, size);
-    if (blend_mask(r->file, light, *ink, base, lut)) return true;
-    const Program *p = ink->mask;
-    Obj o = ink->mask_options ? *ink->mask_options : (Obj){0};
-    Obj transfer = get(r->file, o, "TR");
-    bool alpha = name(get(r->file, o, "S"), "Alpha");
-    int left = 65536;
-    if ((transfer.kind && !name(transfer, "Identity")) || p->knockout || blended(p, false, 0, &left)) return false;
-    double v[3] = {0};
-    if (!alpha) mask_paper(r->file, *ink, v);
-    for (int i = 0; i < 256; ++i) lut[i] = i / 255.f;
-    Byte vr = channel(v[0]), vg = channel(v[1]), vb = channel(v[2]);
-    if (vr == vg && vg == vb) {
-        if (vr) memset(light->data, vr, size);
-    } else
-        for (size_t i = 0; i < size; i += 3) {
-            light->data[i] = vr;
-            light->data[i + 1] = vg;
-            light->data[i + 2] = vb;
-        }
-    Matrix inside = concat(base, concat(ink->mask_ctm, p->matrix));
-    if (p->complete && axial(inside) && matrix_ok(inside)) {
-        Box box = intersect(mapped_box(inside, p->box), (Box){0, 0, light->w, light->h});
-        if (!nonempty(box)) return true;
-        List list = {0};
-        Arena arena = {0};
-        bool ok = place(&list, p, inside, box);
-        if (ok && (!alpha || all_white_marks(&list))) {
-            ok = render_marks(r, light, list, &arena, false, NULL);
-            mem_free(list.v);
-            reset(&arena);
-            return ok;
-        }
-        if (ok) {
-            Frame white = {.w = light->w, .h = light->h, .data = mem_new(size, 1)};
-            ok = white.data != NULL;
-            if (ok) {
-                memset(white.data, 255, size);
-                ok = render_marks(r, light, list, &arena, false, NULL) &&
-                     render_marks(r, &white, list, &arena, false, NULL);
-            }
-            for (size_t i = 0; ok && i < size; i += 3)
-                light->data[i] = light->data[i + 1] = light->data[i + 2] =
-                    (Byte)(255 - (white.data[i + 1] - light->data[i + 1]));
-            mem_free(white.data);
-        }
-        mem_free(list.v);
-        reset(&arena);
-        return ok;
-    }
-    Draw group = {.kind = FORM, .ctm = ink->mask_ctm, .child = (Program *)p, .ink = {.alpha = 1}, .stroke_alpha = 1};
-    Placed op = {&group, concat(base, ink->mask_ctm), base, {0, 0, light->w, light->h}};
-    if (!alpha) return copy_layer(r, light, op);
-    Frame white = {.w = light->w, .h = light->h, .data = mem_new(size, 1)};
-    bool ok = white.data != NULL;
-    if (ok) {
-        memset(white.data, 255, size);
-        ok = copy_layer(r, light, op) && copy_layer(r, &white, op);
-    }
-    for (size_t i = 0; ok && i < size; i += 3)
-        light->data[i] = light->data[i + 1] = light->data[i + 2] =
-            (Byte)(255 - (white.data[i + 1] - light->data[i + 1]));
-    mem_free(white.data);
-    return ok;
-}
-
-// Whether the marks of a plain form without an opacity of their own surely
-// have that of the form. A state that sets an opacity of 1 leaves no trace.
-static bool inherits(File *f, const Draw *d, const Program *p, int depth, int *left)
-{
-    if (depth > 64 || !unambiguous(f, p, &d->ink, d->stroke_alpha)) return false;
-    for (const Draw *q = p->first; q; q = q->next)
-        if (--*left < 0 || (q->kind == FORM && !q->child->group && !inherits(f, d, q->child, depth + 1, left)))
-            return false;
-    return true;
-}
-
-// Give the opacity of a plain form to its marks. The parser has made groups of
-// the fills with outlines.
-static bool dim(List *list, const Draw *form, Arena *arena)
-{
+    const Draw *form = op->draw;
+    Ink from = form->ink;
+    from.mask_ctm = concat(op->base, from.mask_ctm);
     Draw *own = take(arena, (size_t)list->n + 1, sizeof *own);
     for (int i = 0; own && i < list->n; ++i) {
         Draw *q = own + i;
+        Ink ink = from;
+        Matrix back;
         *q = *list->v[i].draw;
-        if (q->kind == POINTS || q->kind == BATCH) return false;
-        if (q->ink.alpha == 1) q->ink.alpha = q->kind == STROKE ? form->stroke_alpha : form->ink.alpha;
-        if (q->stroke_alpha == 1)
-            q->stroke_alpha = q->kind == FORM && q->child->glyph ? form->ink.alpha : form->stroke_alpha;
+        if (q->kind == POINTS || q->kind == BATCH || (from.mask && !invert(list->v[i].base, &back))) return false;
+        if (from.mask) ink.mask_ctm = concat(back, from.mask_ctm);
+        const double stroke = form->child->glyph ? ink.alpha : form->stroke_alpha;
+        inherit_ink(&q->ink, &q->stroke_alpha, q->kind == STROKE, &ink, stroke);
+        if (q->kind == FORM && is_pair(q->child)) {
+            Program *pair = take(arena, 1, sizeof *pair);
+            if (!pair) return false;
+            *pair = *q->child;
+            pair->first = pair->last = NULL;
+            for (const Draw *part = q->child->first; part; part = part->next) {
+                Draw *d = take(arena, 1, sizeof *d);
+                if (!d) return false;
+                *d = *part;
+                d->next = NULL;
+                const Ink opacity = {.alpha = form->ink.alpha};
+                inherit_ink(&d->ink, &d->stroke_alpha, d->kind == STROKE, &opacity, form->stroke_alpha);
+                if (pair->last) pair->last->next = d;
+                else pair->first = d;
+                pair->last = d;
+            }
+            q->child = pair;
+        }
         list->v[i].draw = q;
     }
     return own != NULL;
 }
 
-// A part of the page, a copy of it with other marks on top, and how much of the copy
-// is to be seen: also by a picture of the outline, and by a mask.
-enum { REVEALED = 32 };
-typedef struct {
-    Frame *im, *copy;
-    const Frame *shape, *light;
-    int x0, y0;
-    float alpha;
-    const float *lut;
-} Reveal;
-
-static bool copy_rows(void *arg, int band, int slot)
+// The clips of a mark within others, moved into the space of another program.
+static bool clip_onto(Arena *arena, const Clip *around, const Clip **clip, Matrix move)
 {
-    (void)slot;
-    const Reveal *r = arg;
-    const size_t w = (size_t)r->copy->w;
-    for (int y = band * REVEALED; y < r->copy->h && y < (band + 1) * REVEALED; ++y)
-        memcpy(r->copy->data + 3 * (size_t)y * w, r->im->data + 3 * ((size_t)(y + r->y0) * r->im->w + r->x0), 3 * w);
+    enum { MOST = 256 };
+    const Clip *chain[MOST];
+    int n = 0;
+    for (const Clip *c = *clip; c; c = c->parent) {
+        if (n == MOST) return false;
+        chain[n++] = c;
+    }
+    while (n--) {
+        Clip *own = take(arena, 1, sizeof *own);
+        if (!own) return false;
+        *own = clip_within(around, chain[n]->path, concat(move, chain[n]->ctm), chain[n]->even);
+        around = own;
+    }
+    *clip = around;
     return true;
 }
 
-static bool reveal_rows(void *arg, int band, int slot)
+// The marks of a plain form as marks of the program around it: with the state, the clips and the box of the form.
+static bool unfold(const Placed *op, List *list, Arena *arena)
 {
-    (void)slot;
-    const Reveal *r = arg;
-    const int w = r->copy->w;
-    for (int y = band * REVEALED; y < r->copy->h && y < (band + 1) * REVEALED; ++y) {
-        const size_t at = 3 * (size_t)y * w;
-        const Byte *c = r->copy->data + at, *s = r->shape->data ? r->shape->data + at : NULL,
-                   *l = r->light->data ? r->light->data + at : NULL;
-        Byte *q = r->im->data + 3 * ((size_t)(y + r->y0) * r->im->w + r->x0);
-        float a = r->alpha;
-        if (!s && !l) {
-            if (a == 1) memcpy(q, c, 3 * (size_t)w);
-            else
-                for (int i = 0; i < 3 * w; ++i) q[i] = (Byte)(q[i] + a * (c[i] - q[i]) + .5f);
-            continue;
+    const Program *form = op->draw->child;
+    const Matrix m = concat(op->ctm, form->matrix);
+    const Box b = form->box;
+    Box seen;
+    if (!form->complete || !matrix_ok(m)) return false;
+    const bool cut = !rectangular_clip(op, &seen) || !axial(m);
+    if (axial(m)) seen = intersect(seen, clip_area(m, b));
+    if (!nonempty(seen)) return true;
+    if (!place_whole(list, form, m, seen) || !hand_down(list, op, arena)) return false;
+    Vertex *v = cut ? take(arena, 4, sizeof *v) : NULL;
+    if (!v) return !cut;
+    v[0] = (Vertex){{b.x0, b.y0}, MOVE};
+    v[1] = (Vertex){{b.x1, b.y0}, LINE};
+    v[2] = (Vertex){{b.x1, b.y1}, LINE};
+    v[3] = (Vertex){{b.x0, b.y1}, LINE};
+    const Clip *around = NULL;
+    for (int i = 0; i < list->n; ++i) {
+        const Placed *at = list->v + i;
+        if (!i || memcmp(&at->base, &at[-1].base, sizeof at->base)) {
+            Clip *frame = take(arena, 1, sizeof *frame);
+            Matrix back;
+            around = op->draw->clip;
+            if (!frame || !invert(at->base, &back) || !clip_onto(arena, NULL, &around, concat(back, op->base)))
+                return false;
+            *frame = clip_within(around, (Path){v, 4}, concat(back, m), false);
+            around = frame;
         }
-        if (s && !l && a == 1.f) {
-            for (int x = 0; x < w; ++x) {
-                Byte sv = s[3 * x];
-                if (!sv) continue;
-                int i = 3 * x;
-                if (sv == 255) {
-                    q[i] = c[i];
-                    q[i + 1] = c[i + 1];
-                    q[i + 2] = c[i + 2];
-                } else {
-                    float f = sv * (1.f / 255.f);
-                    q[i] = (Byte)(q[i] + f * (c[i] - q[i]) + .5f);
-                    q[i + 1] = (Byte)(q[i + 1] + f * (c[i + 1] - q[i + 1]) + .5f);
-                    q[i + 2] = (Byte)(q[i + 2] + f * (c[i + 2] - q[i + 2]) + .5f);
-                }
-            }
-            continue;
-        }
-        for (int x = 0; x < w; ++x) {
-            a = r->alpha * (s ? s[3 * x] / 255.f : 1);
-            if (l) a *= r->lut[(30 * l[3 * x] + 59 * l[3 * x + 1] + 11 * l[3 * x + 2] + 50) / 100];
-            if (a > 0)
-                for (int i = 3 * x; i < 3 * x + 3; ++i) q[i] = (Byte)(q[i] + a * (c[i] - q[i]) + .5f);
-        }
+        Draw *d = take(arena, 1, sizeof *d);
+        if (!d) return false;
+        *d = *at->draw;
+        if (!clip_onto(arena, around, &d->clip, IDENTITY)) return false;
+        list->v[i].draw = d;
     }
     return true;
 }
 
-// What nothing else can draw, as long as it is not blended: groups and marks
-// with any soft mask, patterns with pictures or shadings in their cells, and
-// patterns that show through a picture. It is drawn on a copy of the
-// backdrop. Shape, opacity and mask then say how much of the copy is seen.
-static bool copy_layer(Renderer *r, Frame *im, Placed op)
+static void forget_kept(Renderer *r)
 {
-    const Draw *d = op.draw;
-    const Program *p = d->ink.pattern;
+    memset(r->bared, 0, sizeof r->bared);
+    r->bares = 0;
+    reset(&r->kept);
+}
+
+// A copy of a mark without blend modes and, if only its shape counts, without opacity and masks.
+static bool bare(Renderer *r, Draw *d, bool shape);
+static Program *bare_program(Renderer *r, Program *p, bool shape)
+{
+    enum { MOST = 1 << 20 };
+    Bared **at = r->bared + (uintptr_t)p / _Alignof(Program) % BARED;
+    for (const Bared *b = *at; b; b = b->next)
+        if (b->from == p && b->shape == shape) return b->to;
+    Program *own = take(&r->kept, 1, sizeof *own);
+    Bared *known = take(&r->kept, 1, sizeof *known);
+    if (!own || !known || !letters_apart(r->marks, p, true)) return NULL;
+    *own = *p;
+    own->first = own->last = NULL;
+    own->blends = own->mingles = own->mixes = false;
+    own->knockout &= !shape;
+    for (const Draw *d = p->first; d; d = d->next) {
+        Draw *q = ++r->bares > MOST ? NULL : take(&r->kept, 1, sizeof *q);
+        if (!q) return NULL;
+        *q = *d;
+        if (!bare(r, q, shape)) return NULL;
+        if (own->last) own->last->next = q;
+        else own->first = q;
+        own->last = q;
+    }
+    *known = (Bared){*at, p, own, shape};
+    *at = known;
+    return own;
+}
+static bool bare(Renderer *r, Draw *d, bool shape)
+{
+    static const Byte light = 255;
+    static const Samples white = {.raw = {&light, 1}, .stride = 1, .w = 1, .h = 1, .n = 1, .bits = 8, .decode = {0, 1}};
+    d->next = NULL;
+    d->ink.mode = NORMAL;
+    // The mask that belongs to a picture is no part of its shape, but a stencil is all of that.
+    if (shape && d->kind == IMAGE && !d->samples &&
+        (picture_masked(r->file, d->resource) ||
+         (!field(d->resource, "Mask").kind && !word(get(r->file, d->resource, "ImageMask"), "true"))))
+        d->samples = &white;
+    if (shape) {
+        d->ink.alpha = d->stroke_alpha = 1;
+        d->ink.mask = NULL;
+        d->ink.mask_options = NULL;
+    }
+    Program *form = d->child, *p = d->ink.pattern;
+    if (form && (shape || form->mixes)) d->child = bare_program(r, form, shape);
+    if (p && !p->shading.kind && (shape || p->mixes)) d->ink.pattern = bare_program(r, p, shape);
+    return !form == !d->child && !p == !d->ink.pattern;
+}
+
+static bool sheet_new(Sheet *s, int w, int h, bool both)
+{
+    const size_t area = (size_t)w * h;
+    *s = (Sheet){{.w = w, .h = h, .data = mem_new(area, 3)}, {.w = w, .h = h, .data = both ? mem_new(area, 3) : NULL}};
+    return s->white.data && (!both || s->black.data);
+}
+static void sheet_drop(Sheet *s)
+{
+    mem_free(s->white.data);
+    mem_free(s->black.data);
+    s->white.data = s->black.data = NULL;
+}
+static void lay_papers(Sheet *s, Byte paper)
+{
+    const size_t size = 3 * (size_t)s->white.w * s->white.h;
+    memset(s->white.data, paper, size);
+    if (s->black.data) memset(s->black.data, 0, size);
+}
+
+// Not all painters know letters that are one mark together. Any other clip than a box and a program
+// that is drawn as a whole need one for each.
+static bool letters_stay(List list, bool alone)
+{
+    Box b;
+    for (int i = 0; i < list.n; ++i)
+        if (list.v[i].draw->kind == LETTERS && (!alone || !rectangular_clip(list.v + i, &b))) return false;
+    return true;
+}
+
+// Marks that are blended with what lies below them, or within themselves.
+static bool mixes(const Draw *d)
+{ return d->ink.mode != NORMAL || (d->child && d->child->mixes) || (d->ink.pattern && d->ink.pattern->mixes); }
+
+// Marks that only cover what lies below them are painted on both papers like on a page.
+static bool cover_sheet(Renderer *r, Sheet *s, List list, Arena *arena)
+{
+    List again = list;
+    if (s->black.data) {
+        // Some painters change the list that they get.
+        again.v = take(arena, (size_t)list.n + 1, sizeof *again.v);
+        if (!again.v) return false;
+        memcpy(again.v, list.v, (size_t)list.n * sizeof *list.v);
+    }
+    return page_marks(r, &s->white, list, arena, false, NULL) &&
+           (!s->black.data || page_marks(r, &s->black, again, arena, false, NULL));
+}
+
+static bool layer(Renderer *r, Sheet *below, Placed op);
+
+// Whether this is an isolated group that draws the marks in it very often.
+static bool crowded_group(const Draw *d)
+{
+    const Program *p = d->child;
+    return d->kind == FORM && d->ink.mode == NORMAL && p->isolated && !p->knockout && p->drawn > 1024 &&
+           p->drawn > 4. * p->draws;
+}
+
+// An isolated group covers what lies below it like any other mark, but it would be painted twice for the two
+// papers, and what is in it four times. Only the painter that keeps what is drawn there again and again is asked
+// for both. Returns how many groups are done.
+static int paint_kept_groups(Renderer *r, Sheet *s, const Placed *v, int count)
+{
+    const bool both = s->black.data != NULL;
+    int n = 0;
+    while (n < count && crowded_group(v[n].draw)) ++n;
+    if (!n) return 0;
+    const int run = blend_run(r->file, &s->white, v, n);
+    if (run > 0) return !both || blend_run(r->file, &s->black, v, run) == run ? run : -1;
+    const Box b = reached(v, (Box){0, 0, s->white.w, s->white.h});
+    if (!nonempty(b)) return 1;
+    Layer before = {.below = *s, .x0 = (int)b.x0, .y0 = (int)b.y0, .alpha = 1, .copied = true};
+    bool ok = sheet_new(&before.marks, (int)(b.x1 - b.x0), (int)(b.y1 - b.y0), both) && layer_copy(r->pool, &before);
+    if (ok && !(both ? blend_pair(r->file, &s->white, &s->black, v) : blend_form(r->file, &s->white, v))) {
+        // It can have painted some of the marks. Then they go again.
+        layer_put(r->pool, &before);
+        ok = false;
+    }
+    sheet_drop(&before.marks);
+    return ok;
+}
+
+// What the first mark hides does not matter, and black paper is of no use any more if that is all of the sheet.
+static bool paint_sheet(Renderer *r, Sheet *s, List list, Arena *arena)
+{
+    int points = 1 << 16;
+    list = uncovered(r, &s->white, list);
+    if (s->black.data && list.n && hides_all(r->file, &s->white, list.v, &points)) {
+        mem_free(s->black.data);
+        s->black.data = NULL;
+    }
+    if (!s->black.data) return cover_sheet(r, s, list, arena);
+    for (int i = 0, end; i < list.n; i = end) {
+        const int kept = paint_kept_groups(r, s, list.v + i, list.n - i);
+        end = i + kept;
+        if (kept < 0) return false;
+        if (kept) continue;
+        while (end < list.n && !mixes(list.v[end].draw) && (end == i || !crowded_group(list.v[end].draw))) ++end;
+        const List some = {list.v + i, end - i, end - i, 0};
+        if (some.n) {
+            if (!cover_sheet(r, s, some, arena)) return false;
+            continue;
+        }
+        const int run = composed_run(r, list.v + i, list.n - i),
+                  done = run ? transparency_run(r->file, &s->white, &s->black, list.v + i, run) : 0;
+        if (!done && !layer(r, s, list.v[i])) return false;
+        end = i + (done ? done : 1);
+    }
+    return true;
+}
+
+// A mark of a knockout group on what the group began with. It takes the place of those before it.
+static bool knock(Renderer *r, const Layer *l, const Placed *op, Arena *arena)
+{
+    const Frame *im = &l->marks.white;
+    const Box b = reached(op, (Box){0, 0, im->w, im->h});
+    if (!nonempty(b)) return true;
+    const int w = (int)(b.x1 - b.x0), h = (int)(b.y1 - b.y0);
+    const size_t area = (size_t)w * h;
+    if ((r->copied += 2 * area) > (size_t)1 << 30) return false;
+    const Matrix shift = {1, 0, 0, 1, -b.x0, -b.y0};
+    Placed at = {op->draw, concat(shift, op->ctm), concat(shift, op->base),
+                 intersect(mapped_box(shift, op->bounds), (Box){0, 0, w, h})};
+    Knockout k = {.group = l->marks,
+                  .ground = l->copied ? &l->below : NULL,
+                  .x0 = (int)b.x0,
+                  .y0 = (int)b.y0,
+                  .left = l->x0 + (int)b.x0,
+                  .top = l->y0 + (int)b.y0};
+    Sheet shape = {0};
+    Draw *outline = take(&r->kept, 1, sizeof *outline);
+    float *cover = mem_new(area, sizeof *cover);
+    bool ok = outline && cover && sheet_new(&k.mark, w, h, l->marks.black.data != NULL);
+    if (ok) {
+        *outline = *op->draw;
+        ok = bare(r, outline, true);
+        if (!k.ground) lay_papers(&k.mark, 255);
+        else ok = layer_copy(r->pool, &(Layer){.below = l->below, .marks = k.mark, .x0 = k.left, .y0 = k.top}) && ok;
+    }
+    ok = ok && paint_sheet(r, &k.mark, (List){&at, 1, 1, 0}, arena) && sheet_new(&shape, w, h, true);
+    if (ok) {
+        lay_papers(&shape, 255);
+        at.draw = outline;
+        ok = paint_sheet(r, &shape, (List){&at, 1, 1, 0}, arena);
+    }
+    if (ok && !shape.black.data)
+        for (size_t i = 0; i < area; ++i) cover[i] = 1;
+    else ok = ok && layer_shape(r->pool, &shape, cover);
+    k.shape = cover;
+    ok = ok && layer_knock(r->pool, &k);
+    sheet_drop(&shape);
+    sheet_drop(&k.mark);
+    mem_free(cover);
+    return ok;
+}
+
+// The marks of a knockout group (ISO 32000-1, 11.4.6). Those that hide what lies below them anyway are
+// painted as ever.
+static bool knock_out(Renderer *r, Layer *l, List list, Arena *arena)
+{
+    bool ok = true;
+    for (int i = 0, end; ok && i < list.n; i = end) {
+        for (end = i; end < list.n && mark_hides(r->file, list.v[end].draw); ++end) {}
+        const List some = {list.v + i, end - i, end - i, 0};
+        const Placed *op = list.v + end;
+        if (some.n) ok = cover_sheet(r, &l->marks, some, arena);
+        else if (op->draw->kind == FORM && !op->draw->child->group) {
+            List marks = {0};
+            ok = unfold(op, &marks, arena) && knock_out(r, l, marks, arena);
+            mem_free(marks.v);
+        } else ok = knock(r, l, op, arena);
+        end += !some.n;
+    }
+    return ok;
+}
+
+// A pattern all over a window.
+static bool paint_pattern(Renderer *r, Frame *im, const Placed *op)
+{
+    const Program *p = op->draw->ink.pattern;
+    const Box window = {0, 0, im->w, im->h};
+    if (p->rich) return pattern_cells(r, im, p, concat(op->base, p->matrix));
+    Builder path = {0};
+    bool ok = rectangle(&path, 0, 0, im->w, im->h);
+    Draw fill = {.kind = FILL, .ctm = IDENTITY, .path = view_path(&path), .ink = op->draw->ink};
+    fill.ink.alpha = 1;
+    fill.ink.mode = NORMAL;
+    fill.ink.mask = NULL;
+    fill.ink.mask_options = NULL;
+    const Placed whole = {&fill, IDENTITY, op->base, window};
+    ok = ok && (p->shading.kind ? shade_pattern(r->file, im, &whole) : tile_fill(r->pool, im, &whole));
+    clear_path(&path);
+    return ok;
+}
+
+// What a layer holds, at full strength: the marks of a group, a pattern, or one mark. With framed
+// the box of the form has cut them.
+static bool paint_contents(Renderer *r, Layer *l, Sheet *s, const Placed *op, Matrix inside, bool *framed, Arena *arena)
+{
+    const Draw *d = op->draw;
+    if (d->kind == FORM) {
+        const Program *form = d->child;
+        const Draw all = {.kind = FORM, .ctm = d->ctm, .child = d->child, .ink = {.alpha = 1}, .stroke_alpha = 1};
+        const Placed group = {&all, op->ctm, op->base, op->bounds};
+        // On one paper, marks that only cover what lies below them are painted like those of the page. To keep pictures
+        // of them takes a hundred times as long where some are large. But fields of colour have to be averaged.
+        const bool simple = !s->black.data && !form->mixes && bounded(r, form) && !repeated_field(r->file, &group);
+        const int kept = !simple && crowded_group(&all) ? paint_kept_groups(r, s, &group, 1) : 0;
+        *framed = kept > 0;
+        if (kept) return kept > 0;
+        List list = {0};
+        // What a form is drawn with belongs to a group in it as a whole.
+        const bool whole = form->knockout || !form->group;
+        bool ok = (whole ? place_whole : place)(&list, form, inside, op->bounds);
+        if (ok && !letters_stay(list, !whole)) {
+            list.n = list.prefix = 0;
+            ok = letters_apart(r->marks, d->child, true) &&
+                 (whole ? place_whole : place)(&list, form, inside, op->bounds);
+        }
+        ok = ok && (form->group || hand_down(&list, op, arena)) &&
+             (form->knockout ? knock_out(r, l, list, arena) : paint_sheet(r, s, list, arena));
+        mem_free(list.v);
+        return ok;
+    }
+    if (d->ink.pattern)
+        return (!s->black.data || (!d->ink.pattern->mingles && paint_pattern(r, &s->black, op))) &&
+               paint_pattern(r, &s->white, op);
+    Draw mark = *d;
+    mark.next = NULL;
+    mark.ink = (Ink){.color = d->ink.color, .alpha = 1};
+    Placed at = *op;
+    at.draw = &mark;
+    return cover_sheet(r, s, (List){&at, 1, 1, 0}, arena);
+}
+
+// How much of a layer its outline leaves: that of a mark, or the box of a form within its clips. With
+// framed that box has already cut the marks.
+static bool outlined(Renderer *r, const Placed *op, Matrix inside, bool framed, int w, int h, float *cover,
+                     Arena *arena)
+{
+    const Program *form = op->draw->kind == FORM ? op->draw->child : NULL;
+    Sheet s;
+    Builder path = {0};
+    Draw mark = *op->draw;
+    mark.next = NULL;
+    mark.ink = (Ink){.color = {1, 1, 1}, .alpha = 1};
+    Placed at = *op;
+    at.draw = &mark;
+    bool ok = sheet_new(&s, w, h, false);
+    if (ok && form) {
+        const Box b = framed ? (Box){0, 0, w, h} : form->box;
+        ok = rectangle(&path, b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0);
+        mark.kind = FILL;
+        mark.even = false;
+        mark.path = view_path(&path);
+        at.ctm = framed ? IDENTITY : inside;
+    }
+    if (ok) lay_papers(&s, 0);
+    ok = ok && render_marks(r, &s.white, (List){&at, 1, 1, 0}, arena, false, NULL) && layer_shape(r->pool, &s, cover);
+    clear_path(&path);
+    sheet_drop(&s);
+    return ok;
+}
+
+// What a soft mask lets through of a layer (11.5). blend.c reads the usual ones. The group of any other is
+// drawn like others: on the colour that /BC gives, or on both papers to find its opacity.
+static bool mask_light(Renderer *r, const Ink *ink, Matrix base, int w, int h, float *cover)
+{
+    const Obj o = ink->mask_options ? *ink->mask_options : (Obj){0};
+    const bool alpha = name(get(r->file, o, "S"), "Alpha");
+    float lut[256];
+    Sheet s;
+    bool ok = sheet_new(&s, w, h, false);
+    if (ok) lay_papers(&s, 0);
+    if (ok && !blend_mask(r->file, &s.white, *ink, base, lut)) {
+        Program alone = *ink->mask;
+        alone.isolated = true;
+        const Draw group = {
+            .kind = FORM, .ctm = ink->mask_ctm, .child = &alone, .ink = {.alpha = 1}, .stroke_alpha = 1};
+        const Placed op = {&group, concat(base, ink->mask_ctm), base, {0, 0, w, h}};
+        double v[3];
+        mask_paper(r->file, *ink, v);
+        if (!alpha) solid_frame(&s.white, (Byte[]){channel(v[0]), channel(v[1]), channel(v[2])});
+        else {
+            sheet_drop(&s);
+            ok = sheet_new(&s, w, h, true);
+            if (ok) lay_papers(&s, 255);
+        }
+        ok = ok && mask_table(r->file, get(r->file, o, "TR"), lut) && layer(r, &s, op);
+    }
+    ok = ok && layer_light(r->pool, &s, alpha, lut, cover);
+    sheet_drop(&s);
+    return ok;
+}
+
+// The pixels that a mark or a group can change.
+static bool layer_window(const Frame *im, const Placed *op, Matrix inside, Box *window)
+{
+    const Draw *d = op->draw;
     const Program *form = d->kind == FORM ? d->child : NULL;
-    int left = 65536;
-    if ((d->ink.mode != NORMAL && (form || p)) || !matrix_ok(op.ctm)) return false;
-    // What a group blends within itself needs its own opacity, unless it is
-    // open to the backdrop.
-    bool spread = form && !form->group && (d->ink.alpha != 1 || d->stroke_alpha != 1);
-    if (form && (!form->complete || form->knockout || (form->isolated && blended(form, false, 0, &left)) ||
-                 (!form->group && d->ink.mask) || (spread && !inherits(r->file, d, form, 0, &left))))
-        return false;
-    if (!d->ink.alpha && !spread) return true;
-    Matrix inside = form ? concat(op.ctm, form->matrix) : op.ctm;
-    if (!matrix_ok(inside)) return false;
-    Box box = op.bounds;
-    if (d->kind == IMAGE) box = intersect(box, mapped_box(op.ctm, (Box){0, 0, 1, 1}));
-    else if (form) box = intersect(box, clip_area(inside, form->box));
-    else if (d->kind != SHADING && !mark_bounds(op, &box)) return false;
+    Box box = op->bounds;
+    if (form) box = intersect(box, clip_area(inside, form->box));
+    else if ((d->kind == FILL || d->kind == STROKE) && !mark_bounds(*op, &box)) return false;
+    else if (d->kind == LETTERS && !letters_box(op, &box)) return false;
     for (const Clip *c = d->clip; c; c = c->parent) {
-        Matrix m = concat(op.base, c->ctm);
-        Box b;
-        if (matrix_ok(m) && axial(m) && path_box(c->path, &b)) box = intersect(box, clip_area(m, b));
+        Matrix m = concat(op->base, c->ctm);
+        if (matrix_ok(m)) box = intersect(box, touched(outline_box(c->path, m)));
     }
-    if (form) {
+    Box marks = box;
+    if (d->kind == IMAGE) marks = mapped_box(op->ctm, (Box){0, 0, 1, 1});
+    if (form && nonempty(box)) {
         // Often there is far less in a form than its box has room for.
-        Box marks = {INFINITY, INFINITY, -INFINITY, -INFINITY};
+        Box all = {INFINITY, INFINITY, -INFINITY, -INFINITY};
         const Draw *q = form->first;
         for (int n = 0; q && n < 4096; q = q->next, ++n) {
             Placed one = {q, concat(inside, q->ctm), inside, box};
             Box b = reached(&one, box);
-            if (nonempty(b)) marks = hull(marks, b);
+            if (nonempty(b)) all = hull(all, b);
         }
-        if (!q) box = intersect(box, marks);
+        if (!q) marks = all;
     }
-    if (!nonempty(box)) return true;
     // A pixel more on each side for pictures that are thinner than one.
-    box = intersect((Box){floor(box.x0) - 1, floor(box.y0) - 1, ceil(box.x1) + 1, ceil(box.y1) + 1},
-                    (Box){0, 0, im->w, im->h});
+    if (form || d->kind == IMAGE) marks = (Box){marks.x0 - 1, marks.y0 - 1, marks.x1 + 1, marks.y1 + 1};
+    box = intersect(intersect(box, marks), (Box){0, 0, im->w, im->h});
+    *window = nonempty(box) ? (Box){floor(box.x0), floor(box.y0), ceil(box.x1), ceil(box.y1)} : (Box){0};
+    return true;
+}
+
+// Paints a mark or a group on a layer of its own and puts that on the sheet. It needs a copy of what lies below
+// if something in it is blended with that, and it can have one if it is not blended itself: then
+// what is seen of the copy says it all. Else it begins with nothing.
+static bool layer(Renderer *r, Sheet *below, Placed op)
+{
+    const Draw *d = op.draw;
+    const Program *form = d->kind == FORM ? d->child : NULL, *p = d->ink.pattern, *inner = form ? form : p;
+    const bool spread = form && !form->group && (!plain(d->ink) || d->stroke_alpha != 1);
+    const bool page = !below->black.data, mingles = inner && inner->mingles, open = !form || !form->isolated;
+    if ((!form && plain(d->ink)) || !matrix_ok(op.ctm)) return false;  // nothing here that the others do not know
+    if (form && !form->complete) return false;
+    if (!d->ink.alpha && !spread) return true;
+    const Matrix inside = form ? concat(op.ctm, form->matrix) : op.ctm;
+    Box box;
+    if (!matrix_ok(inside) || !layer_window(&below->white, &op, inside, &box)) return false;
     if (!nonempty(box)) return true;
-    int x0 = (int)box.x0, y0 = (int)box.y0, w = (int)box.x1 - x0, h = (int)box.y1 - y0;
-    size_t area = (size_t)w * h;
+    const int w = (int)(box.x1 - box.x0), h = (int)(box.y1 - box.y0);
+    const size_t area = (size_t)w * h;
     if (area > (1u << 25) || (r->copied += area) > (size_t)1 << 30) return false;
-    Frame copy = {.w = w, .h = h, .data = mem_new(area, 3)}, shape = {.w = w, .h = h}, light = {.w = w, .h = h};
-    Matrix shift = {1, 0, 0, 1, -x0, -y0}, base = concat(shift, op.base);
-    Box window = {0, 0, w, h};
+    Layer l = {.below = *below,
+               .x0 = (int)box.x0,
+               .y0 = (int)box.y0,
+               .mode = spread ? NORMAL : d->ink.mode,
+               .alpha = spread ? 1 : (float)d->ink.alpha};
+    l.copied = mingles ? open : l.mode == NORMAL;
+    const bool single = page && !(inner && inner->mixes) && !(form && form->knockout) &&
+                        (l.mode == MULTIPLY || l.mode == SCREEN || l.mode == EXCLUSION);
+    const Matrix shift = {1, 0, 0, 1, -box.x0, -box.y0}, near = concat(shift, inside);
+    const Box window = {0, 0, w, h};
+    Placed at = {d, concat(shift, op.ctm), concat(shift, op.base), intersect(window, mapped_box(shift, op.bounds))};
+    Box seen;
+    const bool cut = form ? !axial(near) || !rectangular_clip(&at, &seen) : p != NULL;
+    if (form && !cut) at.bounds = intersect(seen, clip_area(near, form->box));
     Arena arena = {0};
-    Builder path = {0};
-    float lut[256];
-    Draw mark = *d;
-    mark.next = NULL;
-    Placed at = {&mark, concat(shift, op.ctm), base, intersect(window, mapped_box(shift, op.bounds))};
-    bool ok = copy.data != NULL;
-    Reveal all = {im, &copy, &shape, &light, x0, y0, spread ? 1 : (float)d->ink.alpha, lut};
-    const int bands = (h + REVEALED - 1) / REVEALED;
-    Pool *pool = area < 1 << 14 ? NULL : r->pool;
-    ok = ok && parallel(pool, bands, copy_rows, &all);
-    Box within;
-    if (form && axial(inside) && rectangular_clip(&op, &within)) {
-        // The marks themselves end at an upright box.
-        window = intersect(window, mapped_box(shift, intersect(within, mapped_box(inside, form->box))));
-    } else if (ok && (p || form)) {
-        // The outline of the mark, or the box of the form, within the clips.
-        shape.data = mem_zero(area, 3);
-        ok = shape.data != NULL;
-        mark.ink = (Ink){.color = {1, 1, 1}, .alpha = 1};
-        if (ok && form) {
-            ok = rectangle(&path, form->box.x0, form->box.y0, form->box.x1 - form->box.x0, form->box.y1 - form->box.y0);
-            mark.kind = FILL;
-            mark.even = false;
-            mark.path = view_path(&path);
-            at.ctm = concat(shift, inside);
+    Sheet own = {0};
+    float *cover = NULL;
+    bool ok = sheet_new(&l.marks, w, h, l.copied ? !page : !single);
+    if (ok && l.copied) ok = layer_copy(r->pool, &l);
+    else if (ok) lay_papers(&l.marks, single && l.mode != MULTIPLY ? 0 : 255);
+    bool framed = false;
+    ok = ok && paint_contents(r, &l, &l.marks, &at, near, &framed, &arena);
+    if (ok && l.copied && l.mode != NORMAL) {
+        // Without the modes the opacity is the same.
+        Draw *alone = take(&r->kept, 1, sizeof *alone);
+        Layer second = {0};
+        ok = alone && sheet_new(&own, w, h, true);
+        if (ok) {
+            *alone = *d;
+            lay_papers(&own, 255);
+            at.draw = alone;
+            second.marks = own;
+            ok = bare(r, alone, false) && paint_contents(r, &second, &own, &at, near, &framed, &arena);
+            at.draw = d;
         }
-        ok = ok && render_marks(r, &shape, (List){&at, 1, 1, 0}, &arena, false, NULL);
+        l.own = &own;
     }
-    if (ok && form) {
-        List list = {0};
-        ok = place(&list, form, concat(shift, inside), window) && (!spread || dim(&list, d, &arena)) &&
-             render_marks(r, &copy, list, &arena, false, NULL);
-        mem_free(list.v);
-    } else if (ok && p) {
-        ok = rectangle(&path, 0, 0, w, h);
-        Draw fill = {.kind = FILL, .ctm = IDENTITY, .path = view_path(&path), .ink = d->ink};
-        fill.ink.alpha = 1;
-        fill.ink.mask = NULL;
-        Placed whole = {&fill, IDENTITY, base, window};
-        ok = ok && (p->shading.kind ? shade_pattern(r->file, &copy, &whole)
-                    : p->rich       ? pattern_cells(r, &copy, p, concat(base, p->matrix))
-                                    : tile_fill(r->pool, &copy, &whole));
-    } else if (ok) {
-        if (!d->ink.mask) ok = false;  // nothing here that the others do not know
-        mark.ink.alpha = 1;
-        mark.ink.mask = NULL;
-        mark.ink.mask_options = NULL;
-        ok = ok && render_marks(r, &copy, (List){&at, 1, 1, 0}, &arena, false, NULL);
+    if (ok && (cut || (d->ink.mask && !spread))) {
+        cover = mem_new(area, sizeof *cover);
+        ok = cover != NULL;
+        for (size_t i = 0; ok && !cut && i < area; ++i) cover[i] = 1;
+        ok = ok && (!cut || outlined(r, &at, near, framed, w, h, cover, &arena)) &&
+             (!d->ink.mask || spread || mask_light(r, &d->ink, at.base, w, h, cover));
+        l.cover = cover;
     }
-    if (ok && d->ink.mask) {
-        light.data = mem_new(area, 3);
-        ok = light.data && mask_light(r, &light, &d->ink, base, lut);
-    }
-    ok = ok && parallel(pool, bands, reveal_rows, &all);
+    ok = ok && layer_put(r->pool, &l);
     reset(&arena);
-    clear_path(&path);
-    mem_free(copy.data);
-    mem_free(shape.data);
-    mem_free(light.data);
+    sheet_drop(&l.marks);
+    sheet_drop(&own);
+    mem_free(cover);
+    return ok;
+}
+
+static bool page_layer(Renderer *r, Frame *im, Placed op) { return layer(r, &(Sheet){.white = *im}, op); }
+
+// blend.c can have painted some of the marks before it gives up. Then they go again.
+static bool blend_or_not(Renderer *r, Frame *im, const Placed *op)
+{
+    const Box b = reached(op, (Box){0, 0, im->w, im->h});
+    if (!nonempty(b)) return true;
+    Layer before = {.below = {.white = *im}, .x0 = (int)b.x0, .y0 = (int)b.y0, .alpha = 1, .copied = true};
+    bool ok = sheet_new(&before.marks, (int)(b.x1 - b.x0), (int)(b.y1 - b.y0), false) && layer_copy(r->pool, &before);
+    if (ok && !blend_form(r->file, im, op)) {
+        layer_put(r->pool, &before);
+        ok = false;
+    }
+    sheet_drop(&before.marks);
     return ok;
 }
 
@@ -1895,11 +2424,13 @@ typedef struct {
     int room;
 } Inners;
 
-static bool inner_clips(Arena *arena, Inners *s, const Clip *c, const Clip **inner)
+static bool inner_clips(Arena *arena, Inners *s, const Clip *outer, const Clip *c, const Clip **inner)
 {
-    const int top = s->outer ? s->outer->depth : 0, n = c ? c->depth - top : 0;
+    const int top = outer ? outer->depth : 0, n = c ? c->depth - top : 0;
     *inner = NULL;
     if (n <= 0) return true;
+    if (outer != s->outer && s->room) memset(s->v, 0, (size_t)s->room * sizeof *s->v);
+    s->outer = outer;
     if (n > s->room) {
         const int room = 2 * n + 16;
         Inner *v = mem_resize(s->v, (size_t)room, sizeof *v);
@@ -1921,6 +2452,98 @@ static bool inner_clips(Arena *arena, Inners *s, const Clip *c, const Clip **inn
     return true;
 }
 
+// The innermost clip of a mark that is also one of those around some place. A mark can have been read without some
+// of its clips.
+static const Clip *clip_around(const Clip *c, const Clip *place)
+{
+    for (; c; c = c->parent) {
+        const Clip *whole = whole_chain(c);
+        if (clip_up(place, whole->depth) == whole) break;
+    }
+    return c;
+}
+
+// Whether a mark fills the outline of a clip or of one of the next few around it, as with `W n` and the same path
+// once more for `f`. Where one rule for overlaps is not the other, a clip by the even-odd rule shows less.
+static bool fills_clip(const Draw *d, const Clip *c)
+{
+    Draw all = *d;
+    for (int up = 0; c && up < CLIPS && d->kind == FILL; ++up, c = c->parent) {
+        all.even = d->even || c->even;
+        if (same_outline(&all, c)) return true;
+    }
+    return false;
+}
+
+// Paint marks as they are inside of a clip, without this one and those around it.
+static bool paint_inside(Renderer *r, Frame *im, const Placed *ops, int count, const Clip *outer, Matrix shift,
+                         Box window)
+{
+    Arena arena = {0};
+    Builder page = {0};
+    Draw *own = take(&arena, (size_t)count, sizeof *own);
+    Placed *marks = take(&arena, (size_t)count, sizeof *marks);
+    const Matrix base = concat(shift, ops->base);
+    Matrix back;
+    const bool known = invert(base, &back);
+    bool ok = own && marks && rectangle(&page, window.x0, window.y0, window.x1 - window.x0, window.y1 - window.y0);
+    bool form = false, same = true;
+    const Clip *seen = NULL, *inner = NULL, *next = NULL;
+    Inners inners = {0};
+    outer = whole_chain(outer);
+    for (int i = 0; ok && i < count; ++i) {
+        Draw *d = own + i;
+        *d = *ops[i].draw;
+        if (!i || d->clip != seen) {
+            seen = d->clip;
+            const Clip *around = clip_around(seen, outer);
+            const int depth = around ? whole_chain(around)->depth : 0;
+            ok = inner_clips(&arena, &inners, around, seen, &inner);
+            next = !inner && outer && outer->depth > depth ? clip_up(outer, depth + 1) : NULL;
+        }
+        d->clip = inner;
+        form |= d->kind == FORM && !d->child->isolated && !d->child->knockout;
+        Matrix m = concat(ops[i].base, d->ctm);
+        const bool original = !memcmp(&ops[i].ctm, &m, sizeof m);
+        same &= original && !memcmp(&ops[i].bounds, &ops->bounds, sizeof ops->bounds);
+        marks[i] = (Placed){d, concat(shift, ops[i].ctm), base, intersect(window, mapped_box(shift, ops[i].bounds))};
+        if (known && original && (fills_clip(d, outer) || (next && same_outline(d, next)))) {
+            // Everything that is seen of the layer gets its colour. The clip cuts the edge, and only once.
+            d->path = view_path(&page);
+            d->ctm = back;
+            marks[i].ctm = concat(base, back);
+        } else if (original && !inner && d->kind == FILL && d->stamp) framed_letter(&arena, d, marks + i);
+    }
+    mem_free(inners.v);
+    // Without the outer clip an upright form can be opened up, under exactly the same conditions as an ordinary
+    // placement.
+    List flat = {0}, inside = {marks, count, count, 0};
+    if (ok && form && same) {
+        for (int i = 0; i < count; ++i) own[i].next = i + 1 < count ? own + i + 1 : NULL;
+        Program group = {.first = own, .last = own + count - 1, .complete = true};
+        if (place(&flat, &group, base, marks->bounds)) inside = flat;
+    }
+    ok = ok && render_marks(r, im, inside, &arena, false, NULL);
+    mem_free(flat.v);
+    reset(&arena);
+    clear_path(&page);
+    return ok;
+}
+
+// The same for nest.c
+static bool paint_others(void *arg, Frame *im, const Placed *ops, int count, const Clip *inside, Box part)
+{
+    Renderer *r = arg;
+    if (r->layers >= 2 * CLIPS) return false;
+    const bool nested = r->nested;
+    r->nested = true;
+    ++r->layers;
+    const bool ok = paint_inside(r, im, ops, count, inside, IDENTITY, part);
+    --r->layers;
+    r->nested = nested;
+    return ok;
+}
+
 // One after the other, marks under one clip shine through each other at its
 // edge, where each covers only a part of a pixel. clip.c cuts them all exactly,
 // but not everything and not at any price. The others are painted without the
@@ -1928,91 +2551,50 @@ static bool inner_clips(Arena *arena, Inners *s, const Clip *c, const Clip **inn
 // nothing was painted.
 static bool clip_layer(Renderer *r, Frame *im, const Placed *ops, int count, const Clip *outer, bool heavy)
 {
+    enum { SOME = 64 };
+    const Box page = {0, 0, im->w, im->h};
     Box box = {INFINITY, INFINITY, -INFINITY, -INFINITY};
-    for (int i = 0; i < count; ++i)
-        box = hull(box, count == 1 ? reached(ops, (Box){0, 0, im->w, im->h}) : ops[i].bounds);
+    // A layer as large as the clip of a few small marks would take far longer than they do.
+    for (int i = 0; i < count; ++i) box = hull(box, count <= SOME ? reached(ops + i, page) : ops[i].bounds);
     for (const Clip *c = outer; c; c = c->parent) {
         Draw inside = {.kind = FILL, .path = c->path, .ink = {.alpha = 1}};
         Placed at = {&inside, concat(ops->base, c->ctm), ops->base, box};
         if (!matrix_ok(at.ctm) || !mark_bounds(at, &box)) return false;
     }
-    box = intersect((Box){floor(box.x0), floor(box.y0), ceil(box.x1), ceil(box.y1)}, (Box){0, 0, im->w, im->h});
+    box = intersect((Box){floor(box.x0), floor(box.y0), ceil(box.x1), ceil(box.y1)}, page);
     if (!nonempty(box)) return true;
     int x0 = (int)box.x0, y0 = (int)box.y0, w = (int)box.x1 - x0, h = (int)box.y1 - y0;
     size_t area = (size_t)w * h;
+    // The first mark can have painted the clip itself, see paints_clip().
     bool painted = count > 1 && ops->draw->clip == outer->parent;
     // One mark alone comes here because nobody else knows it.
     if (r->layers >= (count > 1 ? CLIPS : 2 * CLIPS) || (painted && !contains(ops->bounds, box))) return false;
     if (area > (1u << 25) || r->copied + area > (size_t)1 << 30) return false;
     r->copied += area;
-    r->steps |= 15;  // layers take long: ask the clocks before the next mark
     ++r->layers;
     Frame copy = {.w = w, .h = h, .data = mem_new(area, 3)}, shape = {.w = w, .h = h, .data = mem_zero(area, 3)};
     Matrix shift = {1, 0, 0, 1, -x0, -y0}, base = concat(shift, ops->base);
     Box window = {0, 0, w, h};
     Arena arena = {0};
     Builder path = {0};
-    Draw *own = take(&arena, (size_t)count, sizeof *own);
-    Placed *marks = take(&arena, (size_t)count, sizeof *marks);
-    bool ok = copy.data && shape.data && own && marks && rectangle(&path, 0, 0, w, h);
-    if (ok && painted) {
-        // The first mark painted the clip. Apply its edge only once,
-        // after the marks inside it, just as for a separate clipped fill.
-        Color c = ops->draw->ink.color;
-        solid_frame(&copy, (Byte[]){channel(c.r), channel(c.g), channel(c.b)});
-        ++ops;
-        --count;
-        heavy = heavy_layer(ops, count);
-    } else {
-        for (int y = 0; ok && y < h; ++y)
-            memcpy(copy.data + 3 * (size_t)y * w, im->data + 3 * ((size_t)(y + y0) * im->w + x0), 3 * (size_t)w);
-    }
-    bool form = false, same = true;
-    const Clip *seen = outer, *inner = NULL;
-    Inners inners = {.outer = outer};
-    for (int i = 0; ok && i < count; ++i) {
-        own[i] = *ops[i].draw;
-        if (own[i].clip != seen) {
-            seen = own[i].clip;
-            ok = inner_clips(&arena, &inners, seen, &inner);
-        }
-        own[i].clip = inner;
-        form |= own[i].kind == FORM && !own[i].child->isolated && !own[i].child->knockout;
-        Matrix m = concat(ops[i].base, own[i].ctm);
-        bool original = !memcmp(&ops[i].ctm, &m, sizeof m);
-        same &= original && !memcmp(&ops[i].bounds, &ops->bounds, sizeof ops->bounds);
-        marks[i] =
-            (Placed){own + i, concat(shift, ops[i].ctm), base, intersect(window, mapped_box(shift, ops[i].bounds))};
-        if (original && !inner && own[i].kind == FILL && own[i].stamp) framed_letter(&arena, own + i, marks + i);
-    }
-    mem_free(inners.v);
+    bool ok = copy.data && shape.data && rectangle(&path, 0, 0, w, h);
+    for (int y = 0; ok && y < h; ++y)
+        memcpy(copy.data + 3 * (size_t)y * w, im->data + 3 * ((size_t)(y + y0) * im->w + x0), 3 * (size_t)w);
+    if (painted) heavy = heavy_layer(ops + 1, count - 1);
     if (ok) {
-        Draw all = {.kind = FILL,
-                    .ctm = IDENTITY,
-                    .clip = outer,
-                    .path = view_path(&path),
-                    .ink = {.color = {1, 1, 1}, .alpha = 1}};
+        const Ink white = {.color = {1, 1, 1}, .alpha = 1};
+        Draw all = {.kind = FILL, .ctm = IDENTITY, .clip = outer, .path = view_path(&path), .ink = white};
         Placed at = {&all, IDENTITY, base, window};
-        const Clip *clip = all.clip;
         if (heavy) {
-            Draw white = {.kind = FILL, .clip = clip->parent, .path = clip->path, .even = clip->even, .ink = all.ink};
-            Placed mask = {&white, concat(base, clip->ctm), base, window};
+            Draw edge = {.kind = FILL, .clip = outer->parent, .path = outer->path, .even = outer->even, .ink = white};
+            Placed mask = {&edge, concat(base, outer->ctm), base, window};
             ok = matrix_ok(mask.ctm) &&
-                 (clip->parent ? render_marks(r, &shape, (List){&mask, 1, 1, 0}, &arena, false, NULL)
-                               : paint(r->pool, &shape, &mask, 1, false));
+                 (outer->parent ? render_marks(r, &shape, (List){&mask, 1, 1, 0}, &arena, false, NULL)
+                                : paint(r->pool, &shape, &mask, 1, false));
             if (!ok) memset(shape.data, 0, 3 * area);
         }
         if (!heavy || !ok) ok = render_marks(r, &shape, (List){&at, 1, 1, 0}, &arena, false, NULL);
-        // Without the outer clip an upright form can be opened up,
-        // under exactly the same conditions as an ordinary placement.
-        List flat = {0}, inside = {marks, count, count, 0};
-        if (ok && form && same) {
-            for (int i = 0; i < count; ++i) own[i].next = i + 1 < count ? own + i + 1 : NULL;
-            Program group = {.first = own, .last = own + count - 1, .complete = true};
-            if (place(&flat, &group, base, marks->bounds)) inside = flat;
-        }
-        ok = ok && render_marks(r, &copy, inside, &arena, false, NULL);
-        mem_free(flat.v);
+        ok = ok && paint_inside(r, &copy, ops, count, outer, shift, window);
     }
     for (int y = 0; ok && y < h; ++y) {
         Byte *q = im->data + 3 * ((size_t)(y + y0) * im->w + x0);
@@ -2044,44 +2626,24 @@ static bool blended(const Program *p, bool multiplied, int depth, int *left)
 // finished page and with the paper that shows through it.
 static bool render_notes(Renderer *r, Frame *im, const Program *notes)
 {
+    const Box page = {0, 0, im->w, im->h};
     for (const Draw *d = notes->first; d; d = d->next) {
-        Placed op = {d, concat(notes->matrix, d->ctm), notes->matrix, {0, 0, im->w, im->h}};
-        if (!matrix_ok(op.ctm) || (!transparency_form(r->file, im, op) && !copy_layer(r, im, op))) return false;
+        Placed op = {d, concat(notes->matrix, d->ctm), notes->matrix, page};
+        int points = 1 << 16;
+        if (matrix_ok(op.ctm) && hides_all(r->file, im, &op, &points)) {
+            // It is a page on the page.
+            Draw own = *d;
+            own.next = NULL;
+            Program one = {.first = &own, .last = &own, .matrix = notes->matrix, .box = notes->box, .complete = true};
+            List list = {0};
+            Arena arena = {0};
+            bool ok = place(&list, &one, notes->matrix, page) && render_list(r, im, list, &arena);
+            mem_free(list.v);
+            reset(&arena);
+            if (!ok) return false;
+        } else if (!matrix_ok(op.ctm) || (!transparency_form(r->file, im, op) && !page_layer(r, im, op))) return false;
     }
     return true;
-}
-
-// Only the painter of ordinary marks knows letters that are one mark together.
-// Blending, any other clip than a box, and a program that is drawn as a whole
-// need one for each. A page in parts is never blended as a whole.
-static bool letters_only(List list, Box page, bool parts)
-{
-    bool some = false;
-    Box b;
-    for (int i = 0; i < list.n; ++i)
-        if (list.v[i].draw->kind == LETTERS) {
-            if (!rectangular_clip(list.v + i, &b)) return false;
-            some = true;
-        }
-    return !some || parts || !transparency_required(list, page);
-}
-typedef enum { NO_NOTES, NOTES, NOTES_APART } Notes;
-static bool place_page(Scene *s, List *list, Matrix m, Box page, Notes notes, bool parts)
-{
-    bool ok = true;
-    for (int again = 0; again < 2; ++again) {
-        list->n = list->prefix = 0;
-        ok = ok && place(list, &s->page, m, page) && (notes != NOTES || place(list, &s->notes, m, page));
-        if (!ok || again || letters_only(*list, page, parts)) break;
-        ok = letters_apart(&s->marks, &s->page) && (notes == NO_NOTES || letters_apart(&s->arena, &s->notes));
-    }
-    for (int i = 0; ok && i < list->n; ++i) {
-        const Draw *d = list->v[i].draw;
-        ok = (!d->child || letters_apart(&s->arena, d->child)) &&
-             (!d->ink.pattern || letters_apart(&s->arena, d->ink.pattern)) &&
-             (!d->ink.mask || letters_apart(&s->arena, d->ink.mask));
-    }
-    return ok && (notes != NOTES_APART || letters_apart(&s->arena, &s->notes));
 }
 
 // ---- Pages in parts ------------------------------------------------------
@@ -2094,6 +2656,7 @@ typedef struct {
     Frame *im;
     const Page *page;
     List list;
+    const Scene *scene;
     bool begun, covered;  // something is painted, and an opaque mark over all of the page
     bool whole;
 } Ahead;
@@ -2143,27 +2706,79 @@ static bool needs_all(const Ahead *a, List l, const Scene *s)
 // Whether the painter of whole pages knows a way for marks that failed.
 static bool compositor(const Ahead *a) { return transparency_required(a->list, (Box){0, 0, a->im->w, a->im->h}); }
 
+// Paints the marks in the list if they need no others: 1, or 0 if they do, 2 if a long page can do
+// without them, -1 if that failed. known: nothing that comes later depends on the page as a whole.
+static int paint_ahead(Ahead *a, Arena *arena, bool known)
+{
+    const List l = next_marks(a);
+    const bool all = needs_all(a, l, a->scene);
+    if (all && a->covered) return 2;
+    if (all || !(a->begun || a->covered || known)) return 0;
+    a->r->contours.path = NULL;  // of a clip that will be gone
+    bool ok = room_to_paint(a->im) && page_marks(a->r, a->im, l, arena, !a->begun, NULL);
+    a->r->contours.path = NULL;
+    repeat_forget(a->r->pool);
+    forget_kept(a->r);
+    a->begun = true;
+    return ok ? 1 : -1;
+}
+
+static bool paint_full(void *arg)
+{
+    Arena arena = {0};
+    const bool ok = paint_ahead(arg, &arena, true) == 1;
+    reset(&arena);
+    return ok;
+}
+
+typedef enum { NO_NOTES, NOTES, NOTES_APART } Notes;
+// The letters of the page itself go with a part of it, but its forms, patterns and masks come back in later ones.
+static bool page_letters(Scene *s, bool all)
+{ return letters_within(&s->arena, &s->page, all) && letters_apart(&s->marks, &s->page, all); }
+
+static bool place_page(Ahead *a, Scene *s, Notes notes)
+{
+    List *list = &a->list;
+    const Matrix m = a->page->ctm;
+    const Box page = {0, 0, a->im->w, a->im->h};
+    bool ok = true;
+    a->r->read = s->nodes;
+    a->r->marks = &s->arena;
+    // The marks of a group can take their place here, with the letters that it has kept.
+    for (int again = 0; again < 3; ++again) {
+        list->n = list->prefix = 0;
+        ok = ok && place(list, &s->page, m, page) && (notes != NOTES || place(list, &s->notes, m, page));
+        if (!ok || again == 2 || letters_stay(*list, true)) break;
+        ok = page_letters(s, again) && (notes == NO_NOTES || letters_apart(&s->arena, &s->notes, again));
+    }
+    if (!ok) {
+        // Forms in forms can repeat a few marks a million times.
+        list->n = 0;
+        ok = page_letters(s, true) && (notes == NO_NOTES || letters_apart(&s->arena, &s->notes, true)) &&
+             place_parts(list, &s->page, m, page, paint_full, a) &&
+             (notes != NOTES || place_parts(list, &s->notes, m, page, paint_full, a));
+        list->prefix = 0;
+    }
+    for (int i = 0; ok && i < list->n; ++i) {
+        const Draw *d = list->v[i].draw;
+        ok = (!d->child || letters_apart(&s->arena, d->child, false)) &&
+             (!d->ink.pattern || letters_apart(&s->arena, d->ink.pattern, true)) &&
+             (!d->ink.mask || letters_apart(&s->arena, d->ink.mask, false));
+    }
+    return ok && (notes != NOTES_APART || letters_apart(&s->arena, &s->notes, false));
+}
+
 static int paint_part(void *arg, Scene *s)
 {
     Ahead *a = arg;
-    Box page = {0, 0, a->im->w, a->im->h};
     s->page.complete = true;
-    if (!place_page(s, &a->list, a->page->ctm, page, NO_NOTES, true)) return -1;
+    if (!place_page(a, s, NO_NOTES)) return -1;
     s->page.complete = false;
-    const List l = next_marks(a);
-    const bool all = needs_all(a, l, s);
-    if (all && a->covered) return 2;
-    if (all || !(a->begun || a->covered || s->promised)) {
-        a->whole = a->begun;
-        return 0;
-    }
-    a->r->contours.path = NULL;  // of a clip that will be gone
-    bool ok = room_to_paint(a->im) && page_marks(a->r, a->im, l, &s->marks, !a->begun, NULL);
-    a->r->contours.path = NULL;
-    repeat_forget(a->r->pool);
-    a->begun = true;
-    if (!ok) a->whole = compositor(a);
-    return ok ? 1 : -1;
+    const bool begun = a->begun;
+    const int done = paint_ahead(a, &s->marks, s->promised);
+    if (!done) a->whole = begun;
+    if (done < 0) a->whole = compositor(a);
+    return done;
 }
 
 static bool settle_part(void *arg, Scene *s)
@@ -2175,11 +2790,9 @@ static bool settle_part(void *arg, Scene *s)
 static bool paint_rest(Ahead *a, Scene *s)
 {
     Renderer *r = a->r;
-    int left = 65536;
+    int left = 1 << 22;
     bool apart = blended(&s->notes, false, 0, &left);
-    const Box page = {0, 0, a->im->w, a->im->h};
-    if (!place_page(s, &a->list, a->page->ctm, page, apart ? NOTES_APART : NOTES, a->begun) || !room_to_paint(a->im))
-        return false;
+    if (!place_page(a, s, apart ? NOTES_APART : NOTES) || !room_to_paint(a->im)) return false;
     const List l = a->begun ? next_marks(a) : a->list;
     if (a->begun && needs_all(a, l, s)) {
         a->whole = true;
@@ -2199,43 +2812,42 @@ static bool draw_page(Renderer *r, int number, int side, Frame *im)
 {
     Page page;
     if (!file_page(r->file, number, side, &page, im)) return false;
-    if (clip_page(r->file, &page, im)) return true;
     FormCache **forms = NULL;
 #ifndef EMIPDF_NO_CACHE
     forms = &r->forms;
 #endif
-    bool contiguous = false, plain_paths = false, whole = false, entire = false, closed = false;
+    Reading reading = BY_ALL;
+    bool plain_paths = false, whole = false, entire = false, closed = false;
     for (;;) {
         Scene scene = {0};
-        Ahead ahead = {.r = r, .im = im, .page = &page};
+        Ahead ahead = {.r = r, .im = im, .page = &page, .scene = &scene};
         r->contours.path = NULL;
         r->contours.left = 1 << 22;
         r->cells = r->copied = 0;
-        bool ok = interpret(&scene, r->file, &r->fonts, &page, forms, contiguous, plain_paths, closed,
+        bool ok = interpret(&scene, r->file, &r->fonts, &page, forms, reading, plain_paths, closed,
                             whole ? (Painter){0} : (Painter){paint_part, settle_part, &ahead, entire});
         ok = ok && paint_rest(&ahead, &scene);
-        bool fragments = scene.fragments != NULL || scene.miscut, packed = scene.packed;
-        bool misled = scene.misled, oversized = scene.oversized, opened = scene.opened != NULL;
+        bool fragments = scene.fragments != NULL, miscut = scene.miscut, packed = scene.packed;
+        bool misled = scene.misled, opened = scene.openings;
+        im->lacking = scene.lacking;
         mem_free(ahead.list.v);
         repeat_forget(r->pool);
+        forget_kept(r);
         scene_free(&scene);
         if (ok) return true;
         mem_picture_free(im->data);
         im->data = NULL;
-        if (weary(r)) return false;
-        if (r->crowded && r->together > FEW) {
-            r->together = FEW;
-            continue;
-        }
+        if (pool_weary(r->pool)) return false;
         // A failed boundary guess says nothing about the document.
         // First retry as one verified stream, then as ordinary paths.
-        if (oversized && !plain_paths) contiguous = plain_paths = true;
-        else if (misled && !entire) entire = true;
-        else if (misled || ahead.whole) whole = true;
-        else if ((fragments || packed) && !contiguous) contiguous = true;
-        else if (packed && !plain_paths) contiguous = plain_paths = true;
+        if (misled && !entire) entire = true;
+        else if ((misled || ahead.whole) && !whole) whole = true;
+        else if (fragments && !miscut && reading == BY_ALL) reading = IN_PIECES;
+        else if ((fragments || miscut || packed) && reading != AS_ONE) reading = AS_ONE;
+        else if (packed && !plain_paths) plain_paths = true;
         else if (opened && !closed) closed = true;
         else return false;
+        if (plain_paths) reading = AS_ONE;
     }
 }
 
@@ -2279,7 +2891,7 @@ static bool page_lookup(void *context, Obj dict, const char *key, Obj *value)
         d->count = n;
     }
     if (d->count < 0) return false;
-    for (int i = 0; i < d->count; ++i) {
+    for (int i = d->count; i-- > 0;) {
         if (name(d->names[i], key)) {
             *value = d->values[i];
             return true;
@@ -2301,11 +2913,11 @@ bool render_page(Renderer *r, int number, int side, Frame *im)
 #endif
     // Damage may only show when a page is read. Opening the file cannot
     // look for it, since that would mean to read all of it.
-    for (int i = 0; i < 3; ++i) r->begun[i] = 0, r->begun[i] = spent(r, i);
-    r->together = INT_MAX;
-    r->crowded = false;
+    r->together = RUN;
+    r->spare = SPARE_WORK;
+    pool_begin_page(r->pool);
     bool ok = draw_page(r, number, side, im) ||
-              (!weary(r) && file_damaged(r->file) && start_over(r) && draw_page(r, number, side, im));
+              (!pool_weary(r->pool) && file_damaged(r->file) && start_over(r) && draw_page(r, number, side, im));
 #ifndef EMIPDF_NO_CACHE
     active_fields = saved;
 #endif

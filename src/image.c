@@ -3,8 +3,12 @@
 #include "codec.h"
 #include "press.h"
 #include "blend.h"
+#include "filters.h"
 #include "flate.h"
+#include "jbig2.h"
 #include "native_fitz.h"
+#include <limits.h>
+#include <pthread.h>
 #include <string.h>
 
 #if defined(__AVX2__) && !defined(EMIPDF_SCALAR)
@@ -35,13 +39,11 @@ typedef struct {
     bool active;
 } Band;
 
-enum { MAX_POOL = 8 };
+typedef int32_t Whole __attribute__((vector_size(16)));
+typedef double Total __attribute__((vector_size(32), aligned(8)));  // r, g, b by opacity, and opacity
 
-// Rows restored in stretches of so many pixels. On ARM the last few stretches
-// of many rows are kept, see process_piece().
-enum { STRETCH = 1024, RING = 4, RING_STEP = STRETCH * 3 + 64, WAY = 48, WAY_BYTES = WAY * RING * RING_STEP };
-
-typedef enum { SM_RGB8 = 0, SM_INDEXED, SM_U16, SM_SUB8, SM_CONVERT_8, SM_CKEY_8 } StreamMode;
+// What row_samples() makes of a row: grays or colours of a byte or of 16 bits, or places in a palette.
+typedef enum { SM_BYTES, SM_DEEP, SM_PLACES } StreamMode;
 
 typedef struct {
     uint64_t pal64[256];
@@ -51,7 +53,8 @@ typedef struct {
     bool has_cmyk_lut;
     Byte cmyk_lut[4][256];
     struct Press *press;
-    int ck_lo[3], ck_hi[3];
+    int key[16];  // the samples of each component that are not seen: from, till
+    ColorGrid *grid;
 } StreamExtra;
 
 typedef struct {
@@ -59,6 +62,7 @@ typedef struct {
     bool transpose, flip_x, flip_y, invert[3], custom_decode, is_cmyk, has_ckey, flushed_any;
     StreamMode mode;
     int comps, raw_comps, bpc, pred, width, height, row, filter, from, to, cols_count, rows_count;
+    int left, restored;  // rows that lie together from the next one on, and those of them without predictors
     int jpeg_orig_w, jpeg_orig_h, jpeg_scale;
     int vis_x0, vis_x1, vis_y0, vis_y1;
     int ring_count, ring_base;
@@ -66,17 +70,25 @@ typedef struct {
     double dec_lo[3], dec_span[3];
     Box bounds;
     size_t row_bytes, bytes, used;
-    Byte *carry, *cur_buf, *prev_buf, *zero, *unpack_buf;
-    uint16_t *u16_buf;
-    Byte *strip_buf[MAX_POOL][2], *way_buf;
-    uint16_t *tall;  // see narrow_columns()
+    Byte *carry, *cur_buf, *prev_buf, *unpack_buf, *seen;
+    uint16_t *u16_buf, *color_buf;
+    void *pile;  // see add_pile()
     const Byte *prev;
     Footprint *cols;
-    Color *horizontal;
     Band *ring, *kept;  // kept: the sum for row kept_y of the page, to which others add
+    Band split;         // a row that belongs to two rows of the page
     int kept_y;
     IccNative *icc;
     StreamExtra *extra;
+    uint16_t *cover;  // of a picture that stands alone: how much of each pixel it takes
+    struct Lengthy *lengthy;
+    struct Slant *slant;
+    // What the rows are read from.
+    Bytes data;
+    Payload packing;
+    bool jpeg, hostile, aligned, black;  // the last two of a fax
+    size_t early;   // how a code of LZW data grows
+    int transform;  // of the colors of a JPEG picture, or -1
 } Image;
 
 // Where the rows of a piece lie, as they were read: in up to four places.
@@ -105,6 +117,199 @@ static Footprint column(int x, double min, double max, double origin, double ste
 
 static inline Byte channel255(double v) { return (Byte)(v <= 0 ? 0 : v < 255 ? v + 0.5 : 255); }
 
+// How the sums for a pixel become a color.
+typedef struct {
+    double down, both;  // what a sample takes of a pixel
+    double area;        // how much of the row of pixels the picture takes
+} Shares;
+
+// A slanted picture with more samples than can be kept. They become cells that lie like them and are still much
+// smaller than a pixel. Lines go through each finished row of cells, and every pixel gets the piece of a line
+// that lies in it. As these are whole numbers, it does not matter in what order threads add them.
+enum { PIECES = 1 << 14 };
+
+typedef struct Cells {
+    struct Cells *next;
+    Total *before;  // the sum of all samples in the cells to the left of each, and of what they could be at most
+    Whole *piece;   // for the pixels, not yet added to them
+    int *pixel, count;
+} Cells;
+
+typedef struct Slant {
+    Matrix m;           // from the cells to the pixels
+    int w, h;           // how many pixels there are,
+    int across, lines;  // cells in a row, and lines through it
+    Whole *sum;
+    Cells *spare;
+    bool failed;
+    pthread_mutex_t lock;
+} Slant;
+
+static void free_cells(Cells *r)
+{
+    mem_free(r->before);
+    mem_free(r->piece);
+    mem_free(r->pixel);
+    mem_free(r);
+}
+
+static Cells *take_cells(Slant *k)
+{
+    pthread_mutex_lock(&k->lock);
+    Cells *r = k->spare;
+    if (r) k->spare = r->next;
+    pthread_mutex_unlock(&k->lock);
+    if (r) return r;
+    const size_t n = (size_t)k->across, most = PIECES + (size_t)k->w + (size_t)k->h + 3;
+    if ((r = mem_zero(1, sizeof *r))) {
+        r->before = mem_zero(n + 2, sizeof *r->before);
+        r->piece = mem_new(most, sizeof *r->piece);
+        r->pixel = mem_new(most, sizeof *r->pixel);
+        if (r->before && r->piece && r->pixel) return r;
+        free_cells(r);
+    }
+    pthread_mutex_lock(&k->lock);
+    k->failed = true;
+    pthread_mutex_unlock(&k->lock);
+    return NULL;
+}
+
+static void add_pieces(Slant *k, Cells *r)
+{
+    pthread_mutex_lock(&k->lock);
+    for (int i = 0; i < r->count; ++i) k->sum[r->pixel[i]] += r->piece[i];
+    pthread_mutex_unlock(&k->lock);
+    r->count = 0;
+}
+
+// The part of a line in which it has gone from start by its steps to somewhere between 0 and size.
+static void keep_within(double *from, double *till, double start, double step, double size)
+{
+    if (!step) {
+        if (start < 0 || start >= size) *till = *from;
+        return;
+    }
+    const double a = -start / step, b = (size - start) / step;
+    *from = fmax(*from, fmin(a, b));
+    *till = fmin(*till, fmax(a, b));
+}
+
+// Cuts the line at the height y, in rows of cells, into pieces for the pixels.
+static void cut_line(const Slant *k, Cells *r, double y, double unit)
+{
+    const Matrix m = k->m;
+    const double x0 = m.c * y + m.e, y0 = m.d * y + m.f;
+    double from = 0, till = k->across;
+    keep_within(&from, &till, x0, m.a, k->w);
+    keep_within(&from, &till, y0, m.b, k->h);
+    if (from >= till) return;
+    int px = (int)floor(x0 + m.a * from), py = (int)floor(y0 + m.b * from), i = (int)from;
+    const int right = m.a < 0 ? -1 : 1, down = m.b < 0 ? -1 : 1;
+    const double wide = 1 / fabs(m.a), high = 1 / fabs(m.b);
+    double next_x = m.a ? (px + (m.a > 0) - x0) / m.a : INFINITY, next_y = m.b ? (py + (m.b > 0) - y0) / m.b : INFINITY;
+    Total part = (r->before[i + 1] - r->before[i]) * (from - i);
+    for (;;) {
+        const double next = next_x < next_y ? next_x : next_y, t = next < till ? next : till;
+        const int j = t > 0 ? (int)t : 0;
+        const Total last = (r->before[j + 1] - r->before[j]) * (t - j);
+        if (px >= 0 && px < k->w && py >= 0 && py < k->h) {
+            r->pixel[r->count] = py * k->w + px;
+            r->piece[r->count++] = __builtin_convertvector((r->before[j] - r->before[i] + last - part) * unit, Whole);
+        }
+        if (t >= till) return;
+        if (next_x <= next_y) {
+            px += right;
+            next_x += wide;
+        } else {
+            py += down;
+            next_y += high;
+        }
+        i = j;
+        part = last;
+    }
+}
+
+// Shares out the finished row y of cells.
+static void add_cells(const Image *s, const Band *b, int y)
+{
+    Slant *k = s->slant;
+    Cells *r = take_cells(k);
+    if (!r) return;
+    const int n = k->across;
+    const double most = 255 / s->sample_scale, cell = s->sx * s->sy;
+    const double rows = fmin(s->height, (y + 1 - s->top) / s->sy) - fmax(0, (y - s->top) / s->sy);
+    // A pixel with nothing but the picture adds up to 2^30.
+    const double unit = 0x1p30 * fabs(determinant(k->m)) * cell / (most * k->lines);
+    Total sum = {0};
+    for (int i = 0; i < n; ++i) {
+        const Sum64 *v = &b->mid[i];
+        const double count = s->has_ckey ? (double)b->cov_mid[i] : (s->cols[i].limit - s->cols[i].first) * rows;
+        sum += (Total){(double)(int64_t)v->r, (double)(int64_t)v->g, (double)(int64_t)v->b, count * most};
+        r->before[i + 1] = sum;
+    }
+    r->before[n + 1] = sum;
+    for (int i = 0; i < k->lines; ++i) {
+        cut_line(k, r, y + (i + .5) / k->lines, unit);
+        if (r->count > PIECES) add_pieces(k, r);
+    }
+    add_pieces(k, r);
+    pthread_mutex_lock(&k->lock);
+    r->next = k->spare;
+    k->spare = r;
+    pthread_mutex_unlock(&k->lock);
+}
+
+static inline __attribute__((always_inline)) void lay_pixels(const Image *s, const Band *b, Byte *p, uint16_t *cover,
+                                                             ptrdiff_t step, Shares k, bool gray, bool key)
+{
+    const double ksx = s->sx * s->sy;
+    for (int x = s->from; x < s->to; ++x, p += step, cover = cover ? cover + step / 3 : NULL) {
+        const Footprint *c = &s->cols[x];
+        const Sum64 *mid = &b->mid[x], *left = &b->left[x], *right = &b->right[x];
+        double weight = k.area * c->area;
+        if (key)
+            weight = fmin(1, b->cov_vert[x] + (double)b->cov_mid[x] * ksx +
+                                 ((double)b->cov_left[x] * c->left + (double)b->cov_right[x] * c->right) * s->sy);
+        if (cover) *cover = 0;
+        if (weight <= 0) continue;
+        double v[3] = {b->vert[x].r + mid->r * k.both};
+        if (!gray) {
+            v[1] = b->vert[x].g + mid->g * k.both;
+            v[2] = b->vert[x].b + mid->b * k.both;
+        }
+        if (c->left || c->right) {
+            v[0] += (left->r * c->left + right->r * c->right) * k.down;
+            v[1] += (left->g * c->left + right->g * c->right) * k.down;
+            v[2] += (left->b * c->left + right->b * c->right) * k.down;
+        }
+        for (int i = 0; i < (gray ? 1 : 3); ++i) {
+            if (s->custom_decode) v[i] = 255 * s->dec_lo[i] * weight + s->dec_span[i] * v[i];
+            else if (s->invert[i]) v[i] = 255 * weight - v[i];
+        }
+        if (gray) v[1] = v[2] = v[0];
+        if (cover) *cover = (uint16_t)(weight * 65535 + .5);
+        for (int i = 0; i < 3; ++i) p[i] = channel255(cover ? v[i] / weight : v[i] + (1 - weight) * p[i]);
+    }
+}
+
+static void clear_band(const Image *s, Band *b)
+{
+    const size_t at = (size_t)s->from, n = (size_t)(s->to - s->from);
+    memset(b->mid + at, 0, n * sizeof *b->mid);
+    if (b->cov_mid) memset(b->cov_mid + at, 0, n * sizeof *b->cov_mid);
+    if (b->vert) {
+        memset(b->vert + at, 0, n * sizeof *b->vert);
+        memset(b->left + at, 0, n * sizeof *b->left);
+        memset(b->right + at, 0, n * sizeof *b->right);
+    }
+    if (b->cov_vert) {
+        memset(b->cov_vert + at, 0, n * sizeof *b->cov_vert);
+        memset(b->cov_left + at, 0, n * sizeof *b->cov_left);
+        memset(b->cov_right + at, 0, n * sizeof *b->cov_right);
+    }
+    b->active = false;
+}
+
 static void flush_band(Image *s, int y)
 {
     Band *b = &s->ring[y % s->ring_count];
@@ -116,7 +321,10 @@ static void flush_band(Image *s, int y)
         return;
     }
     int rows = s->rows_count, cols = s->cols_count;
-    if (y >= 0 && y < rows) {
+    if (s->slant && y >= 0 && y < rows) {
+        s->flushed_any = true;
+        add_cells(s, b, y);
+    } else if (y >= 0 && y < rows) {
         s->flushed_any = true;
         double area = fmax(0, fmin(y + 1, s->bounds.y1) - fmax(y, s->bounds.y0));
         int j = s->flip_y ? rows - 1 - y : y;
@@ -125,61 +333,19 @@ static void flush_band(Image *s, int y)
         size_t at0 = s->transpose ? (size_t)i0 * rows + j : (size_t)j * cols + i0;
         ptrdiff_t pstep = (s->transpose ? (ptrdiff_t)rows : 1) * (s->flip_x ? -3 : 3);
         Byte *p = s->im->data + at0 * 3;
-        const Footprint *c_arr = s->cols;
+        uint16_t *cover = s->cover ? s->cover + at0 : NULL;
         const Color *vert = b->vert;
-        const Sum64 *mid = b->mid;
-        const Sum64 *left = b->left, *right = b->right;
-        double sc = s->sample_scale;
-        double sy_s = sy * sc, ksx_s = sx * sy_s;
+        const Sum64 *mid = b->mid, *left = b->left, *right = b->right;
+        const Shares k = {sy * s->sample_scale, sx * (sy * s->sample_scale), area};
         if (s->has_ckey) {
-            const double *cvert = b->cov_vert;
-            const uint64_t *cmid = b->cov_mid, *cleft = b->cov_left, *cright = b->cov_right;
-            if (s->comps == 3) {
-                for (int x = s->from; x < s->to; ++x, p += pstep) {
-                    const Footprint *c = &c_arr[x];
-                    double cl = c->left, cr = c->right;
-                    double weight = cvert[x] + (double)cmid[x] * ksx +
-                                    ((double)cleft[x] * cl + (double)cright[x] * cr) * sy;
-                    if (weight <= 0.0) continue;
-                    if (weight > 1.0) weight = 1.0;
-                    double a = 1.0 - weight;
-                    double vr = vert[x].r + mid[x].r * ksx_s + (left[x].r * cl + right[x].r * cr) * sy_s;
-                    double vg = vert[x].g + mid[x].g * ksx_s + (left[x].g * cl + right[x].g * cr) * sy_s;
-                    double vb = vert[x].b + mid[x].b * ksx_s + (left[x].b * cl + right[x].b * cr) * sy_s;
-                    if (s->custom_decode) {
-                        vr = 255.0 * s->dec_lo[0] * weight + s->dec_span[0] * vr;
-                        vg = 255.0 * s->dec_lo[1] * weight + s->dec_span[1] * vg;
-                        vb = 255.0 * s->dec_lo[2] * weight + s->dec_span[2] * vb;
-                    } else {
-                        if (s->invert[0]) vr = 255.0 * weight - vr;
-                        if (s->invert[1]) vg = 255.0 * weight - vg;
-                        if (s->invert[2]) vb = 255.0 * weight - vb;
-                    }
-                    p[0] = channel255(vr + a * p[0]);
-                    p[1] = channel255(vg + a * p[1]);
-                    p[2] = channel255(vb + a * p[2]);
-                }
-            } else {
-                for (int x = s->from; x < s->to; ++x, p += pstep) {
-                    const Footprint *c = &c_arr[x];
-                    double cl = c->left, cr = c->right;
-                    double weight = cvert[x] + (double)cmid[x] * ksx +
-                                    ((double)cleft[x] * cl + (double)cright[x] * cr) * sy;
-                    if (weight <= 0.0) continue;
-                    if (weight > 1.0) weight = 1.0;
-                    double a = 1.0 - weight;
-                    double vg = vert[x].r + mid[x].r * ksx_s + (left[x].r * cl + right[x].r * cr) * sy_s;
-                    if (s->custom_decode) vg = 255.0 * s->dec_lo[0] * weight + s->dec_span[0] * vg;
-                    else if (s->invert[0]) vg = 255.0 * weight - vg;
-                    p[0] = channel255(vg + a * p[0]);
-                    p[1] = channel255(vg + a * p[1]);
-                    p[2] = channel255(vg + a * p[2]);
-                }
-            }
-        } else if (s->comps == 3 && area == 1.0 && !s->invert[0] && !s->invert[1] && !s->invert[2] &&
-                   !s->custom_decode && sc == 1.0) {
+            if (s->comps == 1) lay_pixels(s, b, p, cover, pstep, k, true, true);
+            else lay_pixels(s, b, p, cover, pstep, k, false, true);
+        } else if (s->comps == 1) lay_pixels(s, b, p, cover, pstep, k, true, false);
+        else if (area != 1 || s->invert[0] || s->invert[1] || s->invert[2] || s->custom_decode || s->sample_scale != 1 || cover)
+            lay_pixels(s, b, p, cover, pstep, k, false, false);
+        else
             for (int x = s->from; x < s->to; ++x, p += pstep) {
-                const Footprint *c = &c_arr[x];
+                const Footprint *c = &s->cols[x];
                 double cl = c->left, cr = c->right;
                 double vr = vert[x].r + mid[x].r * ksx + (left[x].r * cl + right[x].r * cr) * sy;
                 double vg = vert[x].g + mid[x].g * ksx + (left[x].g * cl + right[x].g * cr) * sy;
@@ -195,69 +361,9 @@ static void flush_band(Image *s, int y)
                     p[2] = channel255(vb + a * p[2]);
                 }
             }
-        } else if (s->comps == 3) {
-            for (int x = s->from; x < s->to; ++x, p += pstep) {
-                const Footprint *c = &c_arr[x];
-                double weight = area * c->area;
-                double a = 1.0 - weight;
-                double cl = c->left, cr = c->right;
-                double vr = vert[x].r + mid[x].r * ksx_s + (left[x].r * cl + right[x].r * cr) * sy_s;
-                double vg = vert[x].g + mid[x].g * ksx_s + (left[x].g * cl + right[x].g * cr) * sy_s;
-                double vb = vert[x].b + mid[x].b * ksx_s + (left[x].b * cl + right[x].b * cr) * sy_s;
-                if (s->custom_decode) {
-                    vr = 255.0 * s->dec_lo[0] * weight + s->dec_span[0] * vr;
-                    vg = 255.0 * s->dec_lo[1] * weight + s->dec_span[1] * vg;
-                    vb = 255.0 * s->dec_lo[2] * weight + s->dec_span[2] * vb;
-                } else {
-                    if (s->invert[0]) vr = 255.0 * weight - vr;
-                    if (s->invert[1]) vg = 255.0 * weight - vg;
-                    if (s->invert[2]) vb = 255.0 * weight - vb;
-                }
-                if (a == 0.0) {
-                    p[0] = channel255(vr);
-                    p[1] = channel255(vg);
-                    p[2] = channel255(vb);
-                } else {
-                    p[0] = channel255(vr + a * p[0]);
-                    p[1] = channel255(vg + a * p[1]);
-                    p[2] = channel255(vb + a * p[2]);
-                }
-            }
-        } else {
-            for (int x = s->from; x < s->to; ++x, p += pstep) {
-                const Footprint *c = &c_arr[x];
-                double weight = area * c->area;
-                double a = 1.0 - weight;
-                double vg = vert[x].r + mid[x].r * ksx_s + (left[x].r * c->left + right[x].r * c->right) * sy_s;
-                if (s->custom_decode) vg = 255.0 * s->dec_lo[0] * weight + s->dec_span[0] * vg;
-                else if (s->invert[0]) vg = 255.0 * weight - vg;
-                if (a == 0.0) {
-                    Byte v = channel255(vg);
-                    p[0] = v;
-                    p[1] = v;
-                    p[2] = v;
-                } else {
-                    p[0] = channel255(vg + a * p[0]);
-                    p[1] = channel255(vg + a * p[1]);
-                    p[2] = channel255(vg + a * p[2]);
-                }
-            }
-        }
     }
-    size_t n = (size_t)(s->to - s->from);
-    memset(b->vert + s->from, 0, n * sizeof *b->vert);
-    memset(b->mid + s->from, 0, n * sizeof *b->mid);
-    memset(b->left + s->from, 0, n * sizeof *b->left);
-    memset(b->right + s->from, 0, n * sizeof *b->right);
-    if (b->cov_vert) {
-        memset(b->cov_vert + s->from, 0, n * sizeof *b->cov_vert);
-        memset(b->cov_mid + s->from, 0, n * sizeof *b->cov_mid);
-        memset(b->cov_left + s->from, 0, n * sizeof *b->cov_left);
-        memset(b->cov_right + s->from, 0, n * sizeof *b->cov_right);
-    }
-    b->active = false;
+    clear_band(s, b);
 }
-
 static void advance_ring(Image *s, int target_y)
 {
     while (s->ring_base < target_y) {
@@ -271,18 +377,21 @@ static void flush_all(Image *s)
     for (int k = 0; k < s->ring_count; ++k) flush_band(s, s->ring_base + k);
 }
 
-static bool open_band(Band *b, size_t cols, bool covers)
+// The samples of a slanted picture lie in one cell each.
+static bool open_band(Band *b, const Image *s)
 {
-    b->vert = mem_zero(cols, sizeof *b->vert);
+    const size_t cols = (size_t)s->cols_count;
+    const bool key = s->has_ckey, parts = !s->slant;
     b->mid = mem_zero(cols, sizeof *b->mid);
-    b->left = mem_zero(cols, sizeof *b->left);
-    b->right = mem_zero(cols, sizeof *b->right);
-    if (!covers) return b->vert && b->mid && b->left && b->right;
-    b->cov_vert = mem_zero(cols, sizeof *b->cov_vert);
-    b->cov_mid = mem_zero(cols, sizeof *b->cov_mid);
-    b->cov_left = mem_zero(cols, sizeof *b->cov_left);
-    b->cov_right = mem_zero(cols, sizeof *b->cov_right);
-    return b->vert && b->mid && b->left && b->right && b->cov_vert && b->cov_mid && b->cov_left && b->cov_right;
+    b->vert = parts ? mem_zero(cols, sizeof *b->vert) : NULL;
+    b->left = parts ? mem_zero(cols, sizeof *b->left) : NULL;
+    b->right = parts ? mem_zero(cols, sizeof *b->right) : NULL;
+    b->cov_mid = key ? mem_zero(cols, sizeof *b->cov_mid) : NULL;
+    b->cov_vert = key && parts ? mem_zero(cols, sizeof *b->cov_vert) : NULL;
+    b->cov_left = key && parts ? mem_zero(cols, sizeof *b->cov_left) : NULL;
+    b->cov_right = key && parts ? mem_zero(cols, sizeof *b->cov_right) : NULL;
+    return b->mid && (!parts || (b->vert && b->left && b->right)) && (!key || b->cov_mid) &&
+           (!key || !parts || (b->cov_vert && b->cov_left && b->cov_right));
 }
 
 static void close_band(Band *b)
@@ -317,35 +426,20 @@ static void merge_band(Image *s, Band *from, int y)
     advance_ring(s, y);
     Band *to = &s->ring[y % s->ring_count];
     const size_t at = (size_t)s->from, n = (size_t)(s->to - s->from);
-    add_shares((double *)(to->vert + at), (double *)(from->vert + at), 3 * n);
     add_sums((uint64_t *)(to->mid + at), (uint64_t *)(from->mid + at), 3 * n);
-    add_sums((uint64_t *)(to->left + at), (uint64_t *)(from->left + at), 3 * n);
-    add_sums((uint64_t *)(to->right + at), (uint64_t *)(from->right + at), 3 * n);
+    if (from->cov_mid) add_sums(to->cov_mid + at, from->cov_mid + at, n);
+    if (from->vert) {
+        add_shares((double *)(to->vert + at), (double *)(from->vert + at), 3 * n);
+        add_sums((uint64_t *)(to->left + at), (uint64_t *)(from->left + at), 3 * n);
+        add_sums((uint64_t *)(to->right + at), (uint64_t *)(from->right + at), 3 * n);
+    }
     if (from->cov_vert) {
         add_shares(to->cov_vert + at, from->cov_vert + at, n);
-        add_sums(to->cov_mid + at, from->cov_mid + at, n);
         add_sums(to->cov_left + at, from->cov_left + at, n);
         add_sums(to->cov_right + at, from->cov_right + at, n);
     }
     to->active = true;
     from->active = false;
-}
-
-static void distribute_row(Image *s, int y, double height)
-{
-    if (height <= 0 || y < 0 || y >= s->rows_count) return;
-    Band *b = &s->ring[y % s->ring_count];
-    b->active = true;
-    if (s->comps == 3) {
-        for (int x = s->from; x < s->to; ++x) {
-            Color v = s->horizontal[x];
-            b->vert[x].r += v.r * height;
-            b->vert[x].g += v.g * height;
-            b->vert[x].b += v.b * height;
-        }
-    } else {
-        for (int x = s->from; x < s->to; ++x) b->vert[x].r += s->horizontal[x].r * height;
-    }
 }
 
 // The first and the last row of the page that a row of the picture lies in, or -1.
@@ -363,38 +457,7 @@ static int last_row_of(const Image *s, int r)
     return till > y + 1 ? y + 1 : y;
 }
 
-static inline int paeth_val(int a, int b, int c)
-{
-    int pa = b - c;
-    if (pa < 0) pa = -pa;
-    int pb = a - c;
-    if (pb < 0) pb = -pb;
-    int pc = a + b - 2 * c;
-    if (pc < 0) pc = -pc;
-    int p = pb <= pc ? b : c;
-    int m = pb <= pc ? pb : pc;
-    return pa <= m ? a : p;
-}
-
-#if (defined(__AVX2__) || defined(__aarch64__)) && !defined(EMIPDF_SCALAR)
-static bool row_is_complete(const Image *s, int r, int *y)
-{
-    const double from = s->top + s->sy * r, till = s->top + s->sy * (r + 1);
-    if (from < s->bounds.y0 || till > s->bounds.y1 || till <= from) return false;
-    *y = (int)floor(from);
-    return till <= *y + 1;
-}
-#endif
-
-typedef struct {
-    Byte a[3], c[3];
-    int j;
-} RowState;
-
-// =========================================================================
-// Single-row fused PNG unfilter + horizontal integer reduction kernels
-// =========================================================================
-
+// Red, green and blue of n pixels.
 #if defined(__AVX2__) && !defined(EMIPDF_SCALAR)
 static inline void rgb_none_sum_simd(const Byte *p, int n, uint32_t *out_r, uint32_t *out_g, uint32_t *out_b)
 {
@@ -438,418 +501,6 @@ static inline void rgb_none_sum_simd(const Byte *p, int n, uint32_t *out_r, uint
     *out_b = sb;
 }
 
-static inline void rgb_sub_span_simd(const Byte *restrict sp, Byte *restrict dp, int n, Byte *ar_p, Byte *ag_p,
-                                     Byte *ab_p, uint32_t *out_r, uint32_t *out_g, uint32_t *out_b)
-{
-    Byte ar = *ar_p, ag = *ag_p, ab = *ab_p;
-    uint32_t sr = 0, sg = 0, sb = 0;
-    if (n >= 11) {
-        const __m256i zero = _mm256_setzero_si256();
-        const __m256i shuf_rg = _mm256_setr_epi8(0, 3, 6, 9, 12, -1, -1, -1, 1, 4, 7, 10, 13, -1, -1, -1, 0, 3, 6, 9,
-                                                 12, -1, -1, -1, 1, 4, 7, 10, 13, -1, -1, -1);
-        const __m256i shuf_b = _mm256_setr_epi8(2, 5, 8, 11, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 2, 5, 8,
-                                                11, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-        const __m128i bcast3 = _mm_setr_epi8(12, 13, 14, 12, 13, 14, 12, 13, 14, 12, 13, 14, 12, 13, 14, -1);
-        __m128i carry = _mm_setr_epi8((char)ar, (char)ag, (char)ab, (char)ar, (char)ag, (char)ab, (char)ar, (char)ag,
-                                      (char)ab, (char)ar, (char)ag, (char)ab, (char)ar, (char)ag, (char)ab, 0);
-        __m256i acc_rg = zero, acc_b = zero;
-        while (n >= 11) {
-            __m128i lo = _mm_loadu_si128((const __m128i *)sp);
-            __m128i hi = _mm_loadu_si128((const __m128i *)(sp + 15));
-            __m256i v = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
-            v = _mm256_add_epi8(v, _mm256_slli_si256(v, 3));
-            v = _mm256_add_epi8(v, _mm256_slli_si256(v, 6));
-            v = _mm256_add_epi8(v, _mm256_slli_si256(v, 12));
-            __m128i ulo = _mm_add_epi8(_mm256_castsi256_si128(v), carry);
-            carry = _mm_shuffle_epi8(ulo, bcast3);
-            __m128i uhi = _mm_add_epi8(_mm256_extracti128_si256(v, 1), carry);
-            carry = _mm_shuffle_epi8(uhi, bcast3);
-            if (dp) {
-                _mm_storeu_si128((__m128i *)dp, ulo);
-                _mm_storeu_si128((__m128i *)(dp + 15), uhi);
-                dp += 30;
-            }
-            if (out_r) {
-                __m256i u = _mm256_inserti128_si256(_mm256_castsi128_si256(ulo), uhi, 1);
-                acc_rg = _mm256_add_epi64(acc_rg, _mm256_sad_epu8(_mm256_shuffle_epi8(u, shuf_rg), zero));
-                acc_b = _mm256_add_epi64(acc_b, _mm256_sad_epu8(_mm256_shuffle_epi8(u, shuf_b), zero));
-            }
-            sp += 30;
-            n -= 10;
-        }
-        if (out_r) {
-            __m128i rg128 = _mm_add_epi64(_mm256_castsi256_si128(acc_rg), _mm256_extracti128_si256(acc_rg, 1));
-            __m128i b128 = _mm_add_epi64(_mm256_castsi256_si128(acc_b), _mm256_extracti128_si256(acc_b, 1));
-            sr = (uint32_t)_mm_cvtsi128_si32(rg128);
-            sg = (uint32_t)_mm_extract_epi32(rg128, 2);
-            sb = (uint32_t)_mm_cvtsi128_si32(b128);
-        }
-        uint32_t c32 = (uint32_t)_mm_cvtsi128_si32(carry);
-        ar = (Byte)c32;
-        ag = (Byte)(c32 >> 8);
-        ab = (Byte)(c32 >> 16);
-    }
-    if (dp) {
-        for (int k = 0; k < n; ++k, sp += 3, dp += 3) {
-            ar = (Byte)(ar + sp[0]);
-            ag = (Byte)(ag + sp[1]);
-            ab = (Byte)(ab + sp[2]);
-            dp[0] = ar;
-            dp[1] = ag;
-            dp[2] = ab;
-            sr += ar;
-            sg += ag;
-            sb += ab;
-        }
-    } else {
-        for (int k = 0; k < n; ++k, sp += 3) {
-            ar = (Byte)(ar + sp[0]);
-            ag = (Byte)(ag + sp[1]);
-            ab = (Byte)(ab + sp[2]);
-            sr += ar;
-            sg += ag;
-            sb += ab;
-        }
-    }
-    *ar_p = ar;
-    *ag_p = ag;
-    *ab_p = ab;
-    if (out_r) {
-        *out_r = sr;
-        *out_g = sg;
-        *out_b = sb;
-    }
-}
-
-static inline void rgb_up_span_simd(const Byte *restrict sp, const Byte *restrict pp, Byte *restrict dp, int n,
-                                    Byte *ar_p, Byte *ag_p, Byte *ab_p, uint32_t *out_r, uint32_t *out_g,
-                                    uint32_t *out_b)
-{
-    uint32_t sr = 0, sg = 0, sb = 0;
-    if (n >= 11) {
-        const __m256i zero = _mm256_setzero_si256();
-        const __m256i shuf_rg = _mm256_setr_epi8(0, 3, 6, 9, 12, -1, -1, -1, 1, 4, 7, 10, 13, -1, -1, -1, 0, 3, 6, 9,
-                                                 12, -1, -1, -1, 1, 4, 7, 10, 13, -1, -1, -1);
-        const __m256i shuf_b = _mm256_setr_epi8(2, 5, 8, 11, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 2, 5, 8,
-                                                11, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-        __m256i acc_rg = zero, acc_b = zero;
-        while (n >= 11) {
-            __m128i lo = _mm_add_epi8(_mm_loadu_si128((const __m128i *)sp), _mm_loadu_si128((const __m128i *)pp));
-            __m128i hi =
-                _mm_add_epi8(_mm_loadu_si128((const __m128i *)(sp + 15)), _mm_loadu_si128((const __m128i *)(pp + 15)));
-            if (dp) {
-                _mm_storeu_si128((__m128i *)dp, lo);
-                _mm_storeu_si128((__m128i *)(dp + 15), hi);
-                dp += 30;
-            }
-            if (out_r) {
-                __m256i u = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
-                acc_rg = _mm256_add_epi64(acc_rg, _mm256_sad_epu8(_mm256_shuffle_epi8(u, shuf_rg), zero));
-                acc_b = _mm256_add_epi64(acc_b, _mm256_sad_epu8(_mm256_shuffle_epi8(u, shuf_b), zero));
-            }
-            sp += 30;
-            pp += 30;
-            n -= 10;
-        }
-        if (out_r) {
-            __m128i rg128 = _mm_add_epi64(_mm256_castsi256_si128(acc_rg), _mm256_extracti128_si256(acc_rg, 1));
-            __m128i b128 = _mm_add_epi64(_mm256_castsi256_si128(acc_b), _mm256_extracti128_si256(acc_b, 1));
-            sr = (uint32_t)_mm_cvtsi128_si32(rg128);
-            sg = (uint32_t)_mm_extract_epi32(rg128, 2);
-            sb = (uint32_t)_mm_cvtsi128_si32(b128);
-        }
-    }
-    Byte ar = *ar_p, ag = *ag_p, ab = *ab_p;
-    if (dp) {
-        for (int k = 0; k < n; ++k, sp += 3, pp += 3, dp += 3) {
-            ar = (Byte)(sp[0] + pp[0]);
-            ag = (Byte)(sp[1] + pp[1]);
-            ab = (Byte)(sp[2] + pp[2]);
-            dp[0] = ar;
-            dp[1] = ag;
-            dp[2] = ab;
-            sr += ar;
-            sg += ag;
-            sb += ab;
-        }
-    } else {
-        for (int k = 0; k < n; ++k, sp += 3, pp += 3) {
-            ar = (Byte)(sp[0] + pp[0]);
-            ag = (Byte)(sp[1] + pp[1]);
-            ab = (Byte)(sp[2] + pp[2]);
-            sr += ar;
-            sg += ag;
-            sb += ab;
-        }
-    }
-    *ar_p = ar;
-    *ag_p = ag;
-    *ab_p = ab;
-    if (out_r) {
-        *out_r = sr;
-        *out_g = sg;
-        *out_b = sb;
-    }
-}
-
-static inline void rgb_avg_span_simd(const Byte *restrict sp, const Byte *restrict pp, Byte *restrict dp, int n,
-                                     bool safe4, Byte *ar_p, Byte *ag_p, Byte *ab_p, uint32_t *out_r, uint32_t *out_g,
-                                     uint32_t *out_b)
-{
-    Byte ar = *ar_p, ag = *ag_p, ab = *ab_p;
-    uint32_t sr = 0, sg = 0, sb = 0;
-    int vec_n = safe4 ? n : (n > 0 ? n - 1 : 0);
-    if (vec_n > 0) {
-        __m128i a = _mm_setr_epi16(ar, ag, ab, 0, 0, 0, 0, 0);
-        n -= vec_n;
-        while (vec_n > 0) {
-            int chunk = vec_n > 255 ? 255 : vec_n;
-            __m128i sum16 = _mm_setzero_si128();
-            if (dp) {
-                for (int k = 0; k < chunk; ++k, sp += 3, pp += 3, dp += 3) {
-                    uint32_t sw, pw;
-                    memcpy(&sw, sp, 4);
-                    memcpy(&pw, pp, 4);
-                    __m128i sv = _mm_cvtepu8_epi16(_mm_cvtsi32_si128((int)sw));
-                    __m128i bv = _mm_cvtepu8_epi16(_mm_cvtsi32_si128((int)pw));
-                    a = _mm_add_epi8(sv, _mm_srli_epi16(_mm_add_epi16(a, bv), 1));
-                    sum16 = _mm_add_epi16(sum16, a);
-                    uint32_t ow = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(a, a));
-                    memcpy(dp, &ow, 4);
-                }
-            } else {
-                for (int k = 0; k < chunk; ++k, sp += 3, pp += 3) {
-                    uint32_t sw, pw;
-                    memcpy(&sw, sp, 4);
-                    memcpy(&pw, pp, 4);
-                    __m128i sv = _mm_cvtepu8_epi16(_mm_cvtsi32_si128((int)sw));
-                    __m128i bv = _mm_cvtepu8_epi16(_mm_cvtsi32_si128((int)pw));
-                    a = _mm_add_epi8(sv, _mm_srli_epi16(_mm_add_epi16(a, bv), 1));
-                    sum16 = _mm_add_epi16(sum16, a);
-                }
-            }
-            if (out_r) {
-                sr += (uint32_t)(uint16_t)_mm_extract_epi16(sum16, 0);
-                sg += (uint32_t)(uint16_t)_mm_extract_epi16(sum16, 1);
-                sb += (uint32_t)(uint16_t)_mm_extract_epi16(sum16, 2);
-            }
-            vec_n -= chunk;
-        }
-        ar = (Byte)_mm_extract_epi16(a, 0);
-        ag = (Byte)_mm_extract_epi16(a, 1);
-        ab = (Byte)_mm_extract_epi16(a, 2);
-    }
-    for (int k = 0; k < n; ++k, sp += 3, pp += 3) {
-        ar = (Byte)(sp[0] + ((ar + pp[0]) >> 1));
-        ag = (Byte)(sp[1] + ((ag + pp[1]) >> 1));
-        ab = (Byte)(sp[2] + ((ab + pp[2]) >> 1));
-        if (dp) {
-            dp[0] = ar;
-            dp[1] = ag;
-            dp[2] = ab;
-            dp += 3;
-        }
-        sr += ar;
-        sg += ag;
-        sb += ab;
-    }
-    *ar_p = ar;
-    *ag_p = ag;
-    *ab_p = ab;
-    if (out_r) {
-        *out_r = sr;
-        *out_g = sg;
-        *out_b = sb;
-    }
-}
-
-static inline void rgb_paeth_span_simd(const Byte *restrict sp, const Byte *restrict pp, Byte *restrict dp, int n,
-                                       bool safe4, Byte *ar_p, Byte *ag_p, Byte *ab_p, Byte *cr_p, Byte *cg_p,
-                                       Byte *cb_p, uint32_t *out_r, uint32_t *out_g, uint32_t *out_b)
-{
-    Byte ar = *ar_p, ag = *ag_p, ab = *ab_p;
-    Byte cr = *cr_p, cg = *cg_p, cb = *cb_p;
-    uint32_t sr = 0, sg = 0, sb = 0;
-    int vec_n = safe4 ? n : (n > 0 ? n - 1 : 0);
-    if (vec_n > 0) {
-        __m128i a = _mm_setr_epi16(ar, ag, ab, 0, 0, 0, 0, 0);
-        __m128i c = _mm_setr_epi16(cr, cg, cb, 0, 0, 0, 0, 0);
-        n -= vec_n;
-        while (vec_n > 0) {
-            int chunk = vec_n > 255 ? 255 : vec_n;
-            __m128i sum16 = _mm_setzero_si128();
-            if (dp) {
-                for (int k = 0; k < chunk; ++k, sp += 3, pp += 3, dp += 3) {
-                    uint32_t sw, pw;
-                    memcpy(&sw, sp, 4);
-                    memcpy(&pw, pp, 4);
-                    __m128i sv = _mm_cvtepu8_epi16(_mm_cvtsi32_si128((int)sw));
-                    __m128i b = _mm_cvtepu8_epi16(_mm_cvtsi32_si128((int)pw));
-                    __m128i bc = _mm_sub_epi16(b, c);
-                    __m128i pa = _mm_abs_epi16(bc);
-                    __m128i ac = _mm_sub_epi16(a, c);
-                    __m128i pb = _mm_abs_epi16(ac);
-                    __m128i pc = _mm_abs_epi16(_mm_add_epi16(ac, bc));
-                    __m128i pa_gt_pb = _mm_cmpgt_epi16(pa, pb);
-                    __m128i pb_gt_pc = _mm_cmpgt_epi16(pb, pc);
-                    __m128i pa_gt_pc = _mm_cmpgt_epi16(pa, pc);
-                    __m128i bc_sel = _mm_blendv_epi8(b, c, pb_gt_pc);
-                    __m128i not_a = _mm_or_si128(pa_gt_pb, pa_gt_pc);
-                    __m128i pred = _mm_blendv_epi8(a, bc_sel, not_a);
-                    a = _mm_add_epi8(sv, pred);
-                    c = b;
-                    sum16 = _mm_add_epi16(sum16, a);
-                    uint32_t ow = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(a, a));
-                    memcpy(dp, &ow, 4);
-                }
-            } else {
-                for (int k = 0; k < chunk; ++k, sp += 3, pp += 3) {
-                    uint32_t sw, pw;
-                    memcpy(&sw, sp, 4);
-                    memcpy(&pw, pp, 4);
-                    __m128i sv = _mm_cvtepu8_epi16(_mm_cvtsi32_si128((int)sw));
-                    __m128i b = _mm_cvtepu8_epi16(_mm_cvtsi32_si128((int)pw));
-                    __m128i bc = _mm_sub_epi16(b, c);
-                    __m128i pa = _mm_abs_epi16(bc);
-                    __m128i ac = _mm_sub_epi16(a, c);
-                    __m128i pb = _mm_abs_epi16(ac);
-                    __m128i pc = _mm_abs_epi16(_mm_add_epi16(ac, bc));
-                    __m128i pa_gt_pb = _mm_cmpgt_epi16(pa, pb);
-                    __m128i pb_gt_pc = _mm_cmpgt_epi16(pb, pc);
-                    __m128i pa_gt_pc = _mm_cmpgt_epi16(pa, pc);
-                    __m128i bc_sel = _mm_blendv_epi8(b, c, pb_gt_pc);
-                    __m128i not_a = _mm_or_si128(pa_gt_pb, pa_gt_pc);
-                    __m128i pred = _mm_blendv_epi8(a, bc_sel, not_a);
-                    a = _mm_add_epi8(sv, pred);
-                    c = b;
-                    sum16 = _mm_add_epi16(sum16, a);
-                }
-            }
-            if (out_r) {
-                sr += (uint32_t)(uint16_t)_mm_extract_epi16(sum16, 0);
-                sg += (uint32_t)(uint16_t)_mm_extract_epi16(sum16, 1);
-                sb += (uint32_t)(uint16_t)_mm_extract_epi16(sum16, 2);
-            }
-            vec_n -= chunk;
-        }
-        ar = (Byte)_mm_extract_epi16(a, 0);
-        ag = (Byte)_mm_extract_epi16(a, 1);
-        ab = (Byte)_mm_extract_epi16(a, 2);
-        cr = (Byte)_mm_extract_epi16(c, 0);
-        cg = (Byte)_mm_extract_epi16(c, 1);
-        cb = (Byte)_mm_extract_epi16(c, 2);
-    }
-    for (int k = 0; k < n; ++k, sp += 3, pp += 3) {
-        Byte br = pp[0], bg = pp[1], bb = pp[2];
-        ar = (Byte)(sp[0] + paeth_val(ar, br, cr));
-        ag = (Byte)(sp[1] + paeth_val(ag, bg, cg));
-        ab = (Byte)(sp[2] + paeth_val(ab, bb, cb));
-        cr = br;
-        cg = bg;
-        cb = bb;
-        if (dp) {
-            dp[0] = ar;
-            dp[1] = ag;
-            dp[2] = ab;
-            dp += 3;
-        }
-        sr += ar;
-        sg += ag;
-        sb += ab;
-    }
-    *ar_p = ar;
-    *ag_p = ag;
-    *ab_p = ab;
-    *cr_p = cr;
-    *cg_p = cg;
-    *cb_p = cb;
-    if (out_r) {
-        *out_r = sr;
-        *out_g = sg;
-        *out_b = sb;
-    }
-}
-
-static inline uint32_t gray_none_sum_simd(const Byte *p, int n)
-{
-    const __m256i zero = _mm256_setzero_si256();
-    __m256i acc = zero;
-    while (n >= 32) {
-        acc = _mm256_add_epi64(acc, _mm256_sad_epu8(_mm256_loadu_si256((const __m256i *)p), zero));
-        p += 32;
-        n -= 32;
-    }
-    __m128i s128 = _mm_add_epi64(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
-    uint32_t sg = (uint32_t)_mm_cvtsi128_si32(s128) + (uint32_t)_mm_extract_epi32(s128, 2);
-    while (n--) sg += *p++;
-    return sg;
-}
-
-static inline uint32_t gray_up_span_simd(const Byte *restrict sp, const Byte *restrict pp, Byte *restrict dp, int n,
-                                         Byte *ag_p, bool want_sum)
-{
-    const __m256i zero = _mm256_setzero_si256();
-    __m256i acc = zero;
-    while (n >= 32) {
-        __m256i u = _mm256_add_epi8(_mm256_loadu_si256((const __m256i *)sp), _mm256_loadu_si256((const __m256i *)pp));
-        if (dp) {
-            _mm256_storeu_si256((__m256i *)dp, u);
-            dp += 32;
-        }
-        if (want_sum) acc = _mm256_add_epi64(acc, _mm256_sad_epu8(u, zero));
-        sp += 32;
-        pp += 32;
-        n -= 32;
-    }
-    __m128i s128 = _mm_add_epi64(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
-    uint32_t sg = (uint32_t)_mm_cvtsi128_si32(s128) + (uint32_t)_mm_extract_epi32(s128, 2);
-    Byte ag = n ? *ag_p : (Byte)(sp[-1] + pp[-1]);
-    for (int k = 0; k < n; ++k) {
-        ag = (Byte)(sp[k] + pp[k]);
-        if (dp) dp[k] = ag;
-        sg += ag;
-    }
-    *ag_p = ag;
-    return sg;
-}
-
-static inline uint32_t gray_sub_span_simd(const Byte *restrict sp, Byte *restrict dp, int n, Byte *ag_p, bool want_sum)
-{
-    Byte ag = *ag_p;
-    uint32_t sg = 0;
-    if (n >= 16) {
-        const __m128i zero = _mm_setzero_si128();
-        const __m128i bcast15 = _mm_set1_epi8(15);
-        __m128i carry = _mm_set1_epi8((char)ag);
-        __m128i acc = zero;
-        while (n >= 16) {
-            __m128i v = _mm_loadu_si128((const __m128i *)sp);
-            v = _mm_add_epi8(v, _mm_slli_si128(v, 1));
-            v = _mm_add_epi8(v, _mm_slli_si128(v, 2));
-            v = _mm_add_epi8(v, _mm_slli_si128(v, 4));
-            v = _mm_add_epi8(v, _mm_slli_si128(v, 8));
-            v = _mm_add_epi8(v, carry);
-            carry = _mm_shuffle_epi8(v, bcast15);
-            if (dp) {
-                _mm_storeu_si128((__m128i *)dp, v);
-                dp += 16;
-            }
-            if (want_sum) acc = _mm_add_epi64(acc, _mm_sad_epu8(v, zero));
-            sp += 16;
-            n -= 16;
-        }
-        if (want_sum) sg = (uint32_t)_mm_cvtsi128_si32(acc) + (uint32_t)_mm_extract_epi32(acc, 2);
-        ag = (Byte)_mm_cvtsi128_si32(carry);
-    }
-    for (int k = 0; k < n; ++k) {
-        ag = (Byte)(ag + sp[k]);
-        if (dp) dp[k] = ag;
-        sg += ag;
-    }
-    *ag_p = ag;
-    return sg;
-}
-
 #elif defined(__aarch64__) && !defined(EMIPDF_SCALAR)
 static inline void rgb_none_sum_simd(const Byte *p, int n, uint32_t *out_r, uint32_t *out_g, uint32_t *out_b)
 {
@@ -889,1209 +540,6 @@ static inline void rgb_none_sum_simd(const Byte *p, int n, uint32_t *out_r, uint
     *out_g = sg;
     *out_b = sb;
 }
-
-static inline uint8x16_t neon_prefix16(uint8x16_t v, uint8x16_t zero, uint8x16_t carry)
-{
-    v = vaddq_u8(v, vextq_u8(zero, v, 15));
-    v = vaddq_u8(v, vextq_u8(zero, v, 14));
-    v = vaddq_u8(v, vextq_u8(zero, v, 12));
-    v = vaddq_u8(v, vextq_u8(zero, v, 8));
-    return vaddq_u8(v, carry);
-}
-
-static inline void rgb_sub_span_simd(const Byte *restrict sp, Byte *restrict dp, int n, Byte *ar_p, Byte *ag_p,
-                                     Byte *ab_p, uint32_t *out_r, uint32_t *out_g, uint32_t *out_b)
-{
-    Byte ar = *ar_p, ag = *ag_p, ab = *ab_p;
-    uint32_t sr = 0, sg = 0, sb = 0;
-    if (n >= 16) {
-        uint8x16_t z = vdupq_n_u8(0);
-        uint8x16_t cr = vdupq_n_u8(ar), cg = vdupq_n_u8(ag), cb = vdupq_n_u8(ab);
-        uint32x4_t acc_r = vdupq_n_u32(0), acc_g = vdupq_n_u32(0), acc_b = vdupq_n_u32(0);
-        while (n >= 16) {
-            int batch = n >> 4;
-            if (batch > 128) batch = 128;
-            uint16x8_t br = vdupq_n_u16(0), bg = vdupq_n_u16(0), bb = vdupq_n_u16(0);
-            for (int k = 0; k < batch; ++k, sp += 48) {
-                uint8x16x3_t v = vld3q_u8(sp);
-                v.val[0] = neon_prefix16(v.val[0], z, cr);
-                v.val[1] = neon_prefix16(v.val[1], z, cg);
-                v.val[2] = neon_prefix16(v.val[2], z, cb);
-                cr = vdupq_laneq_u8(v.val[0], 15);
-                cg = vdupq_laneq_u8(v.val[1], 15);
-                cb = vdupq_laneq_u8(v.val[2], 15);
-                if (dp) {
-                    vst3q_u8(dp, v);
-                    dp += 48;
-                }
-                if (out_r) {
-                    br = vpadalq_u8(br, v.val[0]);
-                    bg = vpadalq_u8(bg, v.val[1]);
-                    bb = vpadalq_u8(bb, v.val[2]);
-                }
-            }
-            if (out_r) {
-                acc_r = vpadalq_u16(acc_r, br);
-                acc_g = vpadalq_u16(acc_g, bg);
-                acc_b = vpadalq_u16(acc_b, bb);
-            }
-            n -= batch << 4;
-        }
-        if (out_r) {
-            sr = vaddvq_u32(acc_r);
-            sg = vaddvq_u32(acc_g);
-            sb = vaddvq_u32(acc_b);
-        }
-        ar = vgetq_lane_u8(cr, 0);
-        ag = vgetq_lane_u8(cg, 0);
-        ab = vgetq_lane_u8(cb, 0);
-    }
-    for (int k = 0; k < n; ++k, sp += 3) {
-        ar = (Byte)(ar + sp[0]);
-        ag = (Byte)(ag + sp[1]);
-        ab = (Byte)(ab + sp[2]);
-        if (dp) {
-            dp[0] = ar;
-            dp[1] = ag;
-            dp[2] = ab;
-            dp += 3;
-        }
-        sr += ar;
-        sg += ag;
-        sb += ab;
-    }
-    *ar_p = ar;
-    *ag_p = ag;
-    *ab_p = ab;
-    if (out_r) {
-        *out_r = sr;
-        *out_g = sg;
-        *out_b = sb;
-    }
-}
-
-static inline void rgb_up_span_simd(const Byte *restrict sp, const Byte *restrict pp, Byte *restrict dp, int n,
-                                    Byte *ar_p, Byte *ag_p, Byte *ab_p, uint32_t *out_r, uint32_t *out_g,
-                                    uint32_t *out_b)
-{
-    uint32_t sr = 0, sg = 0, sb = 0;
-    uint32x4_t acc_r = vdupq_n_u32(0), acc_g = vdupq_n_u32(0), acc_b = vdupq_n_u32(0);
-    while (n >= 16) {
-        int batch = n >> 4;
-        if (batch > 128) batch = 128;
-        uint16x8_t br = vdupq_n_u16(0), bg = vdupq_n_u16(0), bb = vdupq_n_u16(0);
-        for (int k = 0; k < batch; ++k, sp += 48, pp += 48) {
-            uint8x16x3_t s = vld3q_u8(sp), pr = vld3q_u8(pp), u;
-            u.val[0] = vaddq_u8(s.val[0], pr.val[0]);
-            u.val[1] = vaddq_u8(s.val[1], pr.val[1]);
-            u.val[2] = vaddq_u8(s.val[2], pr.val[2]);
-            if (dp) {
-                vst3q_u8(dp, u);
-                dp += 48;
-            }
-            if (out_r) {
-                br = vpadalq_u8(br, u.val[0]);
-                bg = vpadalq_u8(bg, u.val[1]);
-                bb = vpadalq_u8(bb, u.val[2]);
-            }
-        }
-        if (out_r) {
-            acc_r = vpadalq_u16(acc_r, br);
-            acc_g = vpadalq_u16(acc_g, bg);
-            acc_b = vpadalq_u16(acc_b, bb);
-        }
-        n -= batch << 4;
-    }
-    if (out_r) {
-        sr = vaddvq_u32(acc_r);
-        sg = vaddvq_u32(acc_g);
-        sb = vaddvq_u32(acc_b);
-    }
-    Byte ar = n ? *ar_p : (Byte)(sp[-3] + pp[-3]);
-    Byte ag = n ? *ag_p : (Byte)(sp[-2] + pp[-2]);
-    Byte ab = n ? *ab_p : (Byte)(sp[-1] + pp[-1]);
-    for (int k = 0; k < n; ++k, sp += 3, pp += 3) {
-        ar = (Byte)(sp[0] + pp[0]);
-        ag = (Byte)(sp[1] + pp[1]);
-        ab = (Byte)(sp[2] + pp[2]);
-        if (dp) {
-            dp[0] = ar;
-            dp[1] = ag;
-            dp[2] = ab;
-            dp += 3;
-        }
-        sr += ar;
-        sg += ag;
-        sb += ab;
-    }
-    *ar_p = ar;
-    *ag_p = ag;
-    *ab_p = ab;
-    if (out_r) {
-        *out_r = sr;
-        *out_g = sg;
-        *out_b = sb;
-    }
-}
-
-static inline void rgb_avg_span_simd(const Byte *restrict sp, const Byte *restrict pp, Byte *restrict dp, int n,
-                                     bool safe4, Byte *ar_p, Byte *ag_p, Byte *ab_p, uint32_t *out_r, uint32_t *out_g,
-                                     uint32_t *out_b)
-{
-    Byte ar = *ar_p, ag = *ag_p, ab = *ab_p;
-    uint32_t sr = 0, sg = 0, sb = 0;
-    int vec_n = safe4 ? n : (n > 0 ? n - 1 : 0);
-    if (vec_n > 0) {
-        uint8x8_t a = vreinterpret_u8_u32(vdup_n_u32((uint32_t)ar | ((uint32_t)ag << 8) | ((uint32_t)ab << 16)));
-        n -= vec_n;
-        while (vec_n > 0) {
-            int chunk = vec_n > 255 ? 255 : vec_n;
-            uint16x8_t sum16 = vdupq_n_u16(0);
-            for (int k = 0; k < chunk; ++k, sp += 3, pp += 3) {
-                uint32_t sw, pw;
-                memcpy(&sw, sp, 4);
-                memcpy(&pw, pp, 4);
-                uint8x8_t sv = vreinterpret_u8_u32(vdup_n_u32(sw));
-                uint8x8_t bv = vreinterpret_u8_u32(vdup_n_u32(pw));
-                a = vadd_u8(sv, vhadd_u8(a, bv));
-                sum16 = vaddw_u8(sum16, a);
-                if (dp) {
-                    uint32_t ow = vget_lane_u32(vreinterpret_u32_u8(a), 0);
-                    memcpy(dp, &ow, 4);
-                    dp += 3;
-                }
-            }
-            if (out_r) {
-                sr += vgetq_lane_u16(sum16, 0);
-                sg += vgetq_lane_u16(sum16, 1);
-                sb += vgetq_lane_u16(sum16, 2);
-            }
-            vec_n -= chunk;
-        }
-        uint32_t a32 = vget_lane_u32(vreinterpret_u32_u8(a), 0);
-        ar = (Byte)a32;
-        ag = (Byte)(a32 >> 8);
-        ab = (Byte)(a32 >> 16);
-    }
-    for (int k = 0; k < n; ++k, sp += 3, pp += 3) {
-        ar = (Byte)(sp[0] + ((ar + pp[0]) >> 1));
-        ag = (Byte)(sp[1] + ((ag + pp[1]) >> 1));
-        ab = (Byte)(sp[2] + ((ab + pp[2]) >> 1));
-        if (dp) {
-            dp[0] = ar;
-            dp[1] = ag;
-            dp[2] = ab;
-            dp += 3;
-        }
-        sr += ar;
-        sg += ag;
-        sb += ab;
-    }
-    *ar_p = ar;
-    *ag_p = ag;
-    *ab_p = ab;
-    if (out_r) {
-        *out_r = sr;
-        *out_g = sg;
-        *out_b = sb;
-    }
-}
-
-static inline void rgb_paeth_span_simd(const Byte *restrict sp, const Byte *restrict pp, Byte *restrict dp, int n,
-                                       bool safe4, Byte *ar_p, Byte *ag_p, Byte *ab_p, Byte *cr_p, Byte *cg_p,
-                                       Byte *cb_p, uint32_t *out_r, uint32_t *out_g, uint32_t *out_b)
-{
-    Byte ar = *ar_p, ag = *ag_p, ab = *ab_p;
-    Byte cr = *cr_p, cg = *cg_p, cb = *cb_p;
-    uint32_t sr = 0, sg = 0, sb = 0;
-    int vec_n = safe4 ? n : (n > 0 ? n - 1 : 0);
-    if (vec_n > 0) {
-        int16_t ai[4] = {ar, ag, ab, 0}, ci[4] = {cr, cg, cb, 0};
-        int16x4_t a = vld1_s16(ai), c = vld1_s16(ci);
-        n -= vec_n;
-        while (vec_n > 0) {
-            int chunk = vec_n > 255 ? 255 : vec_n;
-            uint16x4_t sum16 = vdup_n_u16(0);
-            for (int k = 0; k < chunk; ++k, sp += 3, pp += 3) {
-                uint32_t sw, pw;
-                memcpy(&sw, sp, 4);
-                memcpy(&pw, pp, 4);
-                int16x4_t sv = vreinterpret_s16_u16(vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(sw)))));
-                int16x4_t b = vreinterpret_s16_u16(vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(pw)))));
-                int16x4_t bc = vsub_s16(b, c);
-                int16x4_t pa = vabs_s16(bc);
-                int16x4_t ac = vsub_s16(a, c);
-                int16x4_t pb = vabs_s16(ac);
-                int16x4_t pc = vabs_s16(vadd_s16(ac, bc));
-                uint16x4_t pa_gt_pb = vcgt_s16(pa, pb);
-                uint16x4_t pb_gt_pc = vcgt_s16(pb, pc);
-                uint16x4_t pa_gt_pc = vcgt_s16(pa, pc);
-                int16x4_t bc_sel = vbsl_s16(pb_gt_pc, c, b);
-                uint16x4_t not_a = vorr_u16(pa_gt_pb, pa_gt_pc);
-                int16x4_t pred = vbsl_s16(not_a, bc_sel, a);
-                a = vreinterpret_s16_u8(vadd_u8(vreinterpret_u8_s16(sv), vreinterpret_u8_s16(pred)));
-                c = b;
-                sum16 = vadd_u16(sum16, vreinterpret_u16_s16(a));
-                if (dp) {
-                    uint8x8_t pk = vqmovun_s16(vcombine_s16(a, a));
-                    uint32_t ow = vget_lane_u32(vreinterpret_u32_u8(pk), 0);
-                    memcpy(dp, &ow, 4);
-                    dp += 3;
-                }
-            }
-            if (out_r) {
-                sr += vget_lane_u16(sum16, 0);
-                sg += vget_lane_u16(sum16, 1);
-                sb += vget_lane_u16(sum16, 2);
-            }
-            vec_n -= chunk;
-        }
-        ar = (Byte)vget_lane_s16(a, 0);
-        ag = (Byte)vget_lane_s16(a, 1);
-        ab = (Byte)vget_lane_s16(a, 2);
-        cr = (Byte)vget_lane_s16(c, 0);
-        cg = (Byte)vget_lane_s16(c, 1);
-        cb = (Byte)vget_lane_s16(c, 2);
-    }
-    for (int k = 0; k < n; ++k, sp += 3, pp += 3) {
-        Byte br = pp[0], bg = pp[1], bb = pp[2];
-        ar = (Byte)(sp[0] + paeth_val(ar, br, cr));
-        ag = (Byte)(sp[1] + paeth_val(ag, bg, cg));
-        ab = (Byte)(sp[2] + paeth_val(ab, bb, cb));
-        cr = br;
-        cg = bg;
-        cb = bb;
-        if (dp) {
-            dp[0] = ar;
-            dp[1] = ag;
-            dp[2] = ab;
-            dp += 3;
-        }
-        sr += ar;
-        sg += ag;
-        sb += ab;
-    }
-    *ar_p = ar;
-    *ag_p = ag;
-    *ab_p = ab;
-    *cr_p = cr;
-    *cg_p = cg;
-    *cb_p = cb;
-    if (out_r) {
-        *out_r = sr;
-        *out_g = sg;
-        *out_b = sb;
-    }
-}
-
-static inline uint32_t gray_none_sum_simd(const Byte *p, int n)
-{
-    uint32x4_t acc = vdupq_n_u32(0);
-    while (n >= 16) {
-        int batch = n >> 4;
-        if (batch > 128) batch = 128;
-        uint16x8_t b = vdupq_n_u16(0);
-        for (int k = 0; k < batch; ++k, p += 16) b = vpadalq_u8(b, vld1q_u8(p));
-        acc = vpadalq_u16(acc, b);
-        n -= batch << 4;
-    }
-    uint32_t sg = vaddvq_u32(acc);
-    while (n--) sg += *p++;
-    return sg;
-}
-
-static inline uint32_t gray_up_span_simd(const Byte *restrict sp, const Byte *restrict pp, Byte *restrict dp, int n,
-                                         Byte *ag_p, bool want_sum)
-{
-    uint32x4_t acc = vdupq_n_u32(0);
-    while (n >= 16) {
-        int batch = n >> 4;
-        if (batch > 128) batch = 128;
-        uint16x8_t b = vdupq_n_u16(0);
-        for (int k = 0; k < batch; ++k, sp += 16, pp += 16) {
-            uint8x16_t u = vaddq_u8(vld1q_u8(sp), vld1q_u8(pp));
-            if (dp) {
-                vst1q_u8(dp, u);
-                dp += 16;
-            }
-            if (want_sum) b = vpadalq_u8(b, u);
-        }
-        if (want_sum) acc = vpadalq_u16(acc, b);
-        n -= batch << 4;
-    }
-    uint32_t sg = want_sum ? vaddvq_u32(acc) : 0;
-    Byte ag = n ? *ag_p : (Byte)(sp[-1] + pp[-1]);
-    for (int k = 0; k < n; ++k) {
-        ag = (Byte)(sp[k] + pp[k]);
-        if (dp) dp[k] = ag;
-        sg += ag;
-    }
-    *ag_p = ag;
-    return sg;
-}
-
-static inline uint32_t gray_sub_span_simd(const Byte *restrict sp, Byte *restrict dp, int n, Byte *ag_p, bool want_sum)
-{
-    Byte ag = *ag_p;
-    uint32_t sg = 0;
-    if (n >= 16) {
-        uint8x16_t z = vdupq_n_u8(0), c = vdupq_n_u8(ag);
-        uint32x4_t acc = vdupq_n_u32(0);
-        while (n >= 16) {
-            int batch = n >> 4;
-            if (batch > 128) batch = 128;
-            uint16x8_t b = vdupq_n_u16(0);
-            for (int k = 0; k < batch; ++k, sp += 16) {
-                uint8x16_t u = neon_prefix16(vld1q_u8(sp), z, c);
-                c = vdupq_laneq_u8(u, 15);
-                if (dp) {
-                    vst1q_u8(dp, u);
-                    dp += 16;
-                }
-                if (want_sum) b = vpadalq_u8(b, u);
-            }
-            if (want_sum) acc = vpadalq_u16(acc, b);
-            n -= batch << 4;
-        }
-        if (want_sum) sg = vaddvq_u32(acc);
-        ag = vgetq_lane_u8(c, 0);
-    }
-    for (int k = 0; k < n; ++k) {
-        ag = (Byte)(ag + sp[k]);
-        if (dp) dp[k] = ag;
-        sg += ag;
-    }
-    *ag_p = ag;
-    return sg;
-}
-#endif
-
-static inline void rgb_step_span(int kind, const Byte *restrict src, const Byte *restrict prior, Byte *restrict dst,
-                                 RowState *st, int target, int width, uint32_t *out_r, uint32_t *out_g, uint32_t *out_b)
-{
-    int j = st->j;
-    int n = target - j;
-    if (n <= 0) {
-        if (out_r) *out_r = *out_g = *out_b = 0;
-        return;
-    }
-    const Byte *sp = src + (size_t)j * 3;
-    const Byte *pp = prior ? prior + (size_t)j * 3 : NULL;
-    Byte *dp = dst ? dst + (size_t)j * 3 : NULL;
-
-#if (defined(__AVX2__) || defined(__aarch64__)) && !defined(EMIPDF_SCALAR)
-    switch (kind) {
-    case 0:
-        if (out_r) rgb_none_sum_simd(sp, n, out_r, out_g, out_b);
-        sp += (size_t)(n - 1) * 3;
-        st->a[0] = sp[0];
-        st->a[1] = sp[1];
-        st->a[2] = sp[2];
-        st->j = target;
-        return;
-    case 1:
-        rgb_sub_span_simd(sp, dp, n, &st->a[0], &st->a[1], &st->a[2], out_r, out_g, out_b);
-        st->j = target;
-        return;
-    case 2:
-        rgb_up_span_simd(sp, pp, dp, n, &st->a[0], &st->a[1], &st->a[2], out_r, out_g, out_b);
-        st->j = target;
-        return;
-    case 3:
-        rgb_avg_span_simd(sp, pp, dp, n, target < width, &st->a[0], &st->a[1], &st->a[2], out_r, out_g, out_b);
-        st->j = target;
-        return;
-    case 4:
-        rgb_paeth_span_simd(sp, pp, dp, n, target < width, &st->a[0], &st->a[1], &st->a[2], &st->c[0], &st->c[1],
-                            &st->c[2], out_r, out_g, out_b);
-        st->j = target;
-        return;
-    }
-#else
-    (void)width;
-    uint32_t sr = 0, sg = 0, sb = 0;
-    Byte ar = st->a[0], ag = st->a[1], ab = st->a[2];
-    Byte cr = st->c[0], cg = st->c[1], cb = st->c[2];
-    switch (kind) {
-    case 0:
-        if (out_r) {
-            for (int k = 0; k < n; ++k, sp += 3) {
-                sr += sp[0];
-                sg += sp[1];
-                sb += sp[2];
-            }
-            ar = sp[-3];
-            ag = sp[-2];
-            ab = sp[-1];
-        } else {
-            sp += (size_t)(n - 1) * 3;
-            ar = sp[0];
-            ag = sp[1];
-            ab = sp[2];
-        }
-        break;
-    case 1:
-        for (int k = 0; k < n; ++k, sp += 3) {
-            ar = (Byte)(ar + sp[0]);
-            ag = (Byte)(ag + sp[1]);
-            ab = (Byte)(ab + sp[2]);
-            if (dp) {
-                dp[0] = ar;
-                dp[1] = ag;
-                dp[2] = ab;
-                dp += 3;
-            }
-            sr += ar;
-            sg += ag;
-            sb += ab;
-        }
-        break;
-    case 2:
-        for (int k = 0; k < n; ++k, sp += 3, pp += 3) {
-            ar = (Byte)(sp[0] + pp[0]);
-            ag = (Byte)(sp[1] + pp[1]);
-            ab = (Byte)(sp[2] + pp[2]);
-            if (dp) {
-                dp[0] = ar;
-                dp[1] = ag;
-                dp[2] = ab;
-                dp += 3;
-            }
-            sr += ar;
-            sg += ag;
-            sb += ab;
-        }
-        break;
-    case 3:
-        for (int k = 0; k < n; ++k, sp += 3, pp += 3) {
-            ar = (Byte)(sp[0] + ((ar + pp[0]) >> 1));
-            ag = (Byte)(sp[1] + ((ag + pp[1]) >> 1));
-            ab = (Byte)(sp[2] + ((ab + pp[2]) >> 1));
-            if (dp) {
-                dp[0] = ar;
-                dp[1] = ag;
-                dp[2] = ab;
-                dp += 3;
-            }
-            sr += ar;
-            sg += ag;
-            sb += ab;
-        }
-        break;
-    case 4:
-        for (int k = 0; k < n; ++k, sp += 3, pp += 3) {
-            Byte br = pp[0], bg = pp[1], bb = pp[2];
-            ar = (Byte)(sp[0] + paeth_val(ar, br, cr));
-            ag = (Byte)(sp[1] + paeth_val(ag, bg, cg));
-            ab = (Byte)(sp[2] + paeth_val(ab, bb, cb));
-            cr = br;
-            cg = bg;
-            cb = bb;
-            if (dp) {
-                dp[0] = ar;
-                dp[1] = ag;
-                dp[2] = ab;
-                dp += 3;
-            }
-            sr += ar;
-            sg += ag;
-            sb += ab;
-        }
-        break;
-    }
-    st->a[0] = ar;
-    st->a[1] = ag;
-    st->a[2] = ab;
-    st->c[0] = cr;
-    st->c[1] = cg;
-    st->c[2] = cb;
-    st->j = target;
-    if (out_r) {
-        *out_r = sr;
-        *out_g = sg;
-        *out_b = sb;
-    }
-#endif
-}
-
-static inline void gray_step_span(int kind, const Byte *restrict src, const Byte *restrict prior, Byte *restrict dst,
-                                  RowState *st, int target, uint32_t *out_g)
-{
-    int j = st->j;
-    int n = target - j;
-    if (n <= 0) {
-        if (out_g) *out_g = 0;
-        return;
-    }
-    const Byte *sp = src + j;
-    const Byte *pp = prior ? prior + j : NULL;
-    Byte *dp = dst ? dst + j : NULL;
-    uint32_t sg = 0;
-    Byte ag = st->a[0], cg = st->c[0];
-
-#if (defined(__AVX2__) || defined(__aarch64__)) && !defined(EMIPDF_SCALAR)
-    if (kind == 0) {
-        if (out_g) *out_g = gray_none_sum_simd(sp, n);
-        st->a[0] = sp[n - 1];
-        st->j = target;
-        return;
-    }
-    if (kind == 1) {
-        sg = gray_sub_span_simd(sp, dp, n, &st->a[0], out_g != NULL);
-        st->j = target;
-        if (out_g) *out_g = sg;
-        return;
-    }
-    if (kind == 2) {
-        sg = gray_up_span_simd(sp, pp, dp, n, &st->a[0], out_g != NULL);
-        st->j = target;
-        if (out_g) *out_g = sg;
-        return;
-    }
-#endif
-    switch (kind) {
-    case 0:
-        if (out_g)
-            for (int k = 0; k < n; ++k) sg += sp[k];
-        ag = sp[n - 1];
-        break;
-    case 1:
-        for (int k = 0; k < n; ++k) {
-            ag = (Byte)(ag + sp[k]);
-            if (dp) dp[k] = ag;
-            sg += ag;
-        }
-        break;
-    case 2:
-        for (int k = 0; k < n; ++k) {
-            ag = (Byte)(sp[k] + pp[k]);
-            if (dp) dp[k] = ag;
-            sg += ag;
-        }
-        break;
-    case 3:
-        for (int k = 0; k < n; ++k) {
-            ag = (Byte)(sp[k] + ((ag + pp[k]) >> 1));
-            if (dp) dp[k] = ag;
-            sg += ag;
-        }
-        break;
-    case 4:
-        for (int k = 0; k < n; ++k) {
-            Byte bg = pp[k];
-            ag = (Byte)(sp[k] + paeth_val(ag, bg, cg));
-            cg = bg;
-            if (dp) dp[k] = ag;
-            sg += ag;
-        }
-        break;
-    }
-    st->a[0] = ag;
-    st->c[0] = cg;
-    st->j = target;
-    if (out_g) *out_g = sg;
-}
-
-// =========================================================================
-// Multi-row parallel SIMD Paeth & Average across independent PNG strips
-// (4 rows at once in AVX2 __m256i, 2 rows at once in NEON int16x8_t/uint8x8_t)
-// =========================================================================
-
-#if defined(__AVX2__) && !defined(EMIPDF_SCALAR)
-#define TRANSPOSE4X4_RGB_IN(p0, p1, p2, p3, shuf, q0, q1, q2, q3)                       \
-    do {                                                                                \
-        __m128i r0_ = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p0)), (shuf)); \
-        __m128i r1_ = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p1)), (shuf)); \
-        __m128i r2_ = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p2)), (shuf)); \
-        __m128i r3_ = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p3)), (shuf)); \
-        __m128i t0_ = _mm_unpacklo_epi32(r0_, r1_);                                     \
-        __m128i t1_ = _mm_unpacklo_epi32(r2_, r3_);                                     \
-        __m128i t2_ = _mm_unpackhi_epi32(r0_, r1_);                                     \
-        __m128i t3_ = _mm_unpackhi_epi32(r2_, r3_);                                     \
-        (q0) = _mm_unpacklo_epi64(t0_, t1_);                                            \
-        (q1) = _mm_unpackhi_epi64(t0_, t1_);                                            \
-        (q2) = _mm_unpacklo_epi64(t2_, t3_);                                            \
-        (q3) = _mm_unpackhi_epi64(t2_, t3_);                                            \
-    } while (0)
-
-#define TRANSPOSE4X4_RGB_OUT(o0, o1, o2, o3, shuf, dp0, dp1, dp2, dp3)                                    \
-    do {                                                                                                  \
-        __m128i ot0_ = _mm_unpacklo_epi32((o0), (o1));                                                    \
-        __m128i ot1_ = _mm_unpacklo_epi32((o2), (o3));                                                    \
-        __m128i ot2_ = _mm_unpackhi_epi32((o0), (o1));                                                    \
-        __m128i ot3_ = _mm_unpackhi_epi32((o2), (o3));                                                    \
-        if (dp0) {                                                                                        \
-            _mm_storeu_si128((__m128i *)(dp0), _mm_shuffle_epi8(_mm_unpacklo_epi64(ot0_, ot1_), (shuf))); \
-            (dp0) += 12;                                                                                  \
-        }                                                                                                 \
-        if (dp1) {                                                                                        \
-            _mm_storeu_si128((__m128i *)(dp1), _mm_shuffle_epi8(_mm_unpackhi_epi64(ot0_, ot1_), (shuf))); \
-            (dp1) += 12;                                                                                  \
-        }                                                                                                 \
-        if (dp2) {                                                                                        \
-            _mm_storeu_si128((__m128i *)(dp2), _mm_shuffle_epi8(_mm_unpacklo_epi64(ot2_, ot3_), (shuf))); \
-            (dp2) += 12;                                                                                  \
-        }                                                                                                 \
-        if (dp3) {                                                                                        \
-            _mm_storeu_si128((__m128i *)(dp3), _mm_shuffle_epi8(_mm_unpackhi_epi64(ot2_, ot3_), (shuf))); \
-            (dp3) += 12;                                                                                  \
-        }                                                                                                 \
-    } while (0)
-
-#define PAETH4_PIXEL_AVX2(s_u8, p_u8)                               \
-    do {                                                            \
-        __m256i sv_ = _mm256_cvtepu8_epi16(s_u8);                   \
-        __m256i b_ = _mm256_cvtepu8_epi16(p_u8);                    \
-        __m256i bc_ = _mm256_sub_epi16(b_, c);                      \
-        __m256i pa_ = _mm256_abs_epi16(bc_);                        \
-        __m256i ac_ = _mm256_sub_epi16(a, c);                       \
-        __m256i pb_ = _mm256_abs_epi16(ac_);                        \
-        __m256i pc_ = _mm256_abs_epi16(_mm256_add_epi16(ac_, bc_)); \
-        __m256i pa_gt_pb_ = _mm256_cmpgt_epi16(pa_, pb_);           \
-        __m256i pb_gt_pc_ = _mm256_cmpgt_epi16(pb_, pc_);           \
-        __m256i pa_gt_pc_ = _mm256_cmpgt_epi16(pa_, pc_);           \
-        __m256i bc_sel_ = _mm256_blendv_epi8(b_, c, pb_gt_pc_);     \
-        __m256i not_a_ = _mm256_or_si256(pa_gt_pb_, pa_gt_pc_);     \
-        __m256i pred_ = _mm256_blendv_epi8(a, bc_sel_, not_a_);     \
-        a = _mm256_add_epi8(sv_, pred_);                            \
-        c = b_;                                                     \
-        sum16 = _mm256_add_epi16(sum16, a);                         \
-    } while (0)
-
-#define AVG4_PIXEL_AVX2(s_u8, p_u8)                                               \
-    do {                                                                          \
-        __m256i sv_ = _mm256_cvtepu8_epi16(s_u8);                                 \
-        __m256i bv_ = _mm256_cvtepu8_epi16(p_u8);                                 \
-        a = _mm256_add_epi8(sv_, _mm256_srli_epi16(_mm256_add_epi16(a, bv_), 1)); \
-        sum16 = _mm256_add_epi16(sum16, a);                                       \
-    } while (0)
-
-static inline void paeth4_span_avx2(const Byte *const src[4], const Byte *const prior[4], Byte *const dst[4],
-                                    bool any_dst, int *cur_j, int target, int width, __m256i *a_io, __m256i *c_io,
-                                    uint32_t out_r[4], uint32_t out_g[4], uint32_t out_b[4])
-{
-    int j = *cur_j;
-    int n = target - j;
-    if (n <= 0) {
-        if (out_r) {
-            memset(out_r, 0, 16);
-            memset(out_g, 0, 16);
-            memset(out_b, 0, 16);
-        }
-        return;
-    }
-    size_t off = (size_t)j * 3;
-    const Byte *sp0 = src[0] + off, *sp1 = src[1] + off, *sp2 = src[2] + off, *sp3 = src[3] + off;
-    const Byte *pp0 = prior[0] + off, *pp1 = prior[1] + off, *pp2 = prior[2] + off, *pp3 = prior[3] + off;
-    Byte *dp0 = dst[0] ? dst[0] + off : NULL;
-    Byte *dp1 = dst[1] ? dst[1] + off : NULL;
-    Byte *dp2 = dst[2] ? dst[2] + off : NULL;
-    Byte *dp3 = dst[3] ? dst[3] + off : NULL;
-    __m256i a = *a_io, c = *c_io;
-    uint32_t sr[4] = {0}, sg[4] = {0}, sb[4] = {0};
-
-    // 4-pixel-per-row (16 pixels/iter) 4x4 transpose path.
-    // Guard: width - j_last >= 6 guarantees 16-byte loads never over-read past 3*width.
-    int quad_n = (width - j >= 6) ? (width - j - 2) : 0;
-    if (quad_n > n) quad_n = n;
-    quad_n &= ~3;
-    if (quad_n > 0) {
-        const __m128i shuf_in = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
-        const __m128i shuf_out = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
-        n -= quad_n;
-        while (quad_n > 0) {
-            int chunk = quad_n > 252 ? 252 : quad_n;
-            __m256i sum16 = _mm256_setzero_si256();
-            if (!any_dst) {
-                for (int k = 0; k < chunk;
-                     k += 4, sp0 += 12, sp1 += 12, sp2 += 12, sp3 += 12, pp0 += 12, pp1 += 12, pp2 += 12, pp3 += 12) {
-                    __m128i sq0, sq1, sq2, sq3, pq0, pq1, pq2, pq3;
-                    TRANSPOSE4X4_RGB_IN(sp0, sp1, sp2, sp3, shuf_in, sq0, sq1, sq2, sq3);
-                    TRANSPOSE4X4_RGB_IN(pp0, pp1, pp2, pp3, shuf_in, pq0, pq1, pq2, pq3);
-                    PAETH4_PIXEL_AVX2(sq0, pq0);
-                    PAETH4_PIXEL_AVX2(sq1, pq1);
-                    PAETH4_PIXEL_AVX2(sq2, pq2);
-                    PAETH4_PIXEL_AVX2(sq3, pq3);
-                }
-            } else {
-                for (int k = 0; k < chunk;
-                     k += 4, sp0 += 12, sp1 += 12, sp2 += 12, sp3 += 12, pp0 += 12, pp1 += 12, pp2 += 12, pp3 += 12) {
-                    __m128i sq0, sq1, sq2, sq3, pq0, pq1, pq2, pq3;
-                    TRANSPOSE4X4_RGB_IN(sp0, sp1, sp2, sp3, shuf_in, sq0, sq1, sq2, sq3);
-                    TRANSPOSE4X4_RGB_IN(pp0, pp1, pp2, pp3, shuf_in, pq0, pq1, pq2, pq3);
-                    PAETH4_PIXEL_AVX2(sq0, pq0);
-                    __m128i o0 = _mm_packus_epi16(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
-                    PAETH4_PIXEL_AVX2(sq1, pq1);
-                    __m128i o1 = _mm_packus_epi16(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
-                    PAETH4_PIXEL_AVX2(sq2, pq2);
-                    __m128i o2 = _mm_packus_epi16(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
-                    PAETH4_PIXEL_AVX2(sq3, pq3);
-                    __m128i o3 = _mm_packus_epi16(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
-                    TRANSPOSE4X4_RGB_OUT(o0, o1, o2, o3, shuf_out, dp0, dp1, dp2, dp3);
-                }
-            }
-            if (out_r) {
-                uint16_t tmp[16];
-                _mm256_storeu_si256((__m256i *)tmp, sum16);
-                for (int r = 0; r < 4; ++r) {
-                    sr[r] += tmp[4 * r];
-                    sg[r] += tmp[4 * r + 1];
-                    sb[r] += tmp[4 * r + 2];
-                }
-            }
-            quad_n -= chunk;
-        }
-    }
-
-    int vec_n = target < width ? n : (n > 0 ? n - 1 : 0);
-    n -= vec_n;
-    if (vec_n > 0) {
-        __m256i sum16 = _mm256_setzero_si256();
-        for (int k = 0; k < vec_n;
-             ++k, sp0 += 3, sp1 += 3, sp2 += 3, sp3 += 3, pp0 += 3, pp1 += 3, pp2 += 3, pp3 += 3) {
-            uint32_t sw0, sw1, sw2, sw3, pw0, pw1, pw2, pw3;
-            memcpy(&sw0, sp0, 4);
-            memcpy(&sw1, sp1, 4);
-            memcpy(&sw2, sp2, 4);
-            memcpy(&sw3, sp3, 4);
-            memcpy(&pw0, pp0, 4);
-            memcpy(&pw1, pp1, 4);
-            memcpy(&pw2, pp2, 4);
-            memcpy(&pw3, pp3, 4);
-            PAETH4_PIXEL_AVX2(_mm_setr_epi32((int)sw0, (int)sw1, (int)sw2, (int)sw3),
-                              _mm_setr_epi32((int)pw0, (int)pw1, (int)pw2, (int)pw3));
-            if (any_dst) {
-                __m128i pk = _mm_packus_epi16(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
-                if (dp0) {
-                    uint32_t w = (uint32_t)_mm_cvtsi128_si32(pk);
-                    memcpy(dp0, &w, 4);
-                    dp0 += 3;
-                }
-                if (dp1) {
-                    uint32_t w = (uint32_t)_mm_extract_epi32(pk, 1);
-                    memcpy(dp1, &w, 4);
-                    dp1 += 3;
-                }
-                if (dp2) {
-                    uint32_t w = (uint32_t)_mm_extract_epi32(pk, 2);
-                    memcpy(dp2, &w, 4);
-                    dp2 += 3;
-                }
-                if (dp3) {
-                    uint32_t w = (uint32_t)_mm_extract_epi32(pk, 3);
-                    memcpy(dp3, &w, 4);
-                    dp3 += 3;
-                }
-            }
-        }
-        if (out_r) {
-            uint16_t tmp[16];
-            _mm256_storeu_si256((__m256i *)tmp, sum16);
-            for (int r = 0; r < 4; ++r) {
-                sr[r] += tmp[4 * r];
-                sg[r] += tmp[4 * r + 1];
-                sb[r] += tmp[4 * r + 2];
-            }
-        }
-    }
-    if (n > 0) {
-        uint16_t av[16], cv[16];
-        _mm256_storeu_si256((__m256i *)av, a);
-        _mm256_storeu_si256((__m256i *)cv, c);
-        const Byte *sps[4] = {sp0, sp1, sp2, sp3};
-        const Byte *pps[4] = {pp0, pp1, pp2, pp3};
-        Byte *dps[4] = {dp0, dp1, dp2, dp3};
-        for (int r = 0; r < 4; ++r) {
-            for (int ch = 0; ch < 3; ++ch) {
-                Byte bv = pps[r][ch];
-                Byte nv = (Byte)(sps[r][ch] + paeth_val(av[4 * r + ch], bv, cv[4 * r + ch]));
-                av[4 * r + ch] = nv;
-                cv[4 * r + ch] = bv;
-                if (dps[r]) dps[r][ch] = nv;
-            }
-            sr[r] += av[4 * r];
-            sg[r] += av[4 * r + 1];
-            sb[r] += av[4 * r + 2];
-        }
-        a = _mm256_loadu_si256((const __m256i *)av);
-        c = _mm256_loadu_si256((const __m256i *)cv);
-    }
-    *a_io = a;
-    *c_io = c;
-    *cur_j = target;
-    if (out_r) {
-        for (int r = 0; r < 4; ++r) {
-            out_r[r] = sr[r];
-            out_g[r] = sg[r];
-            out_b[r] = sb[r];
-        }
-    }
-}
-
-static inline void avg4_span_avx2(const Byte *const src[4], const Byte *const prior[4], Byte *const dst[4],
-                                  bool all_dst, bool any_dst, int *cur_j, int target, int width, __m256i *a_io,
-                                  uint32_t out_r[4], uint32_t out_g[4], uint32_t out_b[4])
-{
-    int j = *cur_j;
-    int n = target - j;
-    if (n <= 0) {
-        if (out_r) {
-            memset(out_r, 0, 16);
-            memset(out_g, 0, 16);
-            memset(out_b, 0, 16);
-        }
-        return;
-    }
-    size_t off = (size_t)j * 3;
-    const Byte *sp0 = src[0] + off, *sp1 = src[1] + off, *sp2 = src[2] + off, *sp3 = src[3] + off;
-    const Byte *pp0 = prior[0] + off, *pp1 = prior[1] + off, *pp2 = prior[2] + off, *pp3 = prior[3] + off;
-    Byte *dp0 = dst[0] ? dst[0] + off : NULL;
-    Byte *dp1 = dst[1] ? dst[1] + off : NULL;
-    Byte *dp2 = dst[2] ? dst[2] + off : NULL;
-    Byte *dp3 = dst[3] ? dst[3] + off : NULL;
-    __m256i a = *a_io;
-    uint32_t sr[4] = {0}, sg[4] = {0}, sb[4] = {0};
-
-    int quad_n = (width - j >= 6) ? (width - j - 2) : 0;
-    if (quad_n > n) quad_n = n;
-    quad_n &= ~3;
-    if (quad_n > 0) {
-        const __m128i shuf_in = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
-        const __m128i shuf_out = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
-        n -= quad_n;
-        while (quad_n > 0) {
-            int chunk = quad_n > 252 ? 252 : quad_n;
-            __m256i sum16 = _mm256_setzero_si256();
-            if (!any_dst) {
-                for (int k = 0; k < chunk;
-                     k += 4, sp0 += 12, sp1 += 12, sp2 += 12, sp3 += 12, pp0 += 12, pp1 += 12, pp2 += 12, pp3 += 12) {
-                    __m128i sq0, sq1, sq2, sq3, pq0, pq1, pq2, pq3;
-                    TRANSPOSE4X4_RGB_IN(sp0, sp1, sp2, sp3, shuf_in, sq0, sq1, sq2, sq3);
-                    TRANSPOSE4X4_RGB_IN(pp0, pp1, pp2, pp3, shuf_in, pq0, pq1, pq2, pq3);
-                    AVG4_PIXEL_AVX2(sq0, pq0);
-                    AVG4_PIXEL_AVX2(sq1, pq1);
-                    AVG4_PIXEL_AVX2(sq2, pq2);
-                    AVG4_PIXEL_AVX2(sq3, pq3);
-                }
-            } else {
-                (void)all_dst;
-                for (int k = 0; k < chunk;
-                     k += 4, sp0 += 12, sp1 += 12, sp2 += 12, sp3 += 12, pp0 += 12, pp1 += 12, pp2 += 12, pp3 += 12) {
-                    __m128i sq0, sq1, sq2, sq3, pq0, pq1, pq2, pq3;
-                    TRANSPOSE4X4_RGB_IN(sp0, sp1, sp2, sp3, shuf_in, sq0, sq1, sq2, sq3);
-                    TRANSPOSE4X4_RGB_IN(pp0, pp1, pp2, pp3, shuf_in, pq0, pq1, pq2, pq3);
-                    AVG4_PIXEL_AVX2(sq0, pq0);
-                    __m128i o0 = _mm_packus_epi16(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
-                    AVG4_PIXEL_AVX2(sq1, pq1);
-                    __m128i o1 = _mm_packus_epi16(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
-                    AVG4_PIXEL_AVX2(sq2, pq2);
-                    __m128i o2 = _mm_packus_epi16(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
-                    AVG4_PIXEL_AVX2(sq3, pq3);
-                    __m128i o3 = _mm_packus_epi16(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
-                    TRANSPOSE4X4_RGB_OUT(o0, o1, o2, o3, shuf_out, dp0, dp1, dp2, dp3);
-                }
-            }
-            if (out_r) {
-                uint16_t tmp[16];
-                _mm256_storeu_si256((__m256i *)tmp, sum16);
-                for (int r = 0; r < 4; ++r) {
-                    sr[r] += tmp[4 * r];
-                    sg[r] += tmp[4 * r + 1];
-                    sb[r] += tmp[4 * r + 2];
-                }
-            }
-            quad_n -= chunk;
-        }
-    }
-
-    int vec_n = target < width ? n : (n > 0 ? n - 1 : 0);
-    n -= vec_n;
-    if (vec_n > 0) {
-        __m256i sum16 = _mm256_setzero_si256();
-        for (int k = 0; k < vec_n;
-             ++k, sp0 += 3, sp1 += 3, sp2 += 3, sp3 += 3, pp0 += 3, pp1 += 3, pp2 += 3, pp3 += 3) {
-            uint32_t sw0, sw1, sw2, sw3, pw0, pw1, pw2, pw3;
-            memcpy(&sw0, sp0, 4);
-            memcpy(&sw1, sp1, 4);
-            memcpy(&sw2, sp2, 4);
-            memcpy(&sw3, sp3, 4);
-            memcpy(&pw0, pp0, 4);
-            memcpy(&pw1, pp1, 4);
-            memcpy(&pw2, pp2, 4);
-            memcpy(&pw3, pp3, 4);
-            AVG4_PIXEL_AVX2(_mm_setr_epi32((int)sw0, (int)sw1, (int)sw2, (int)sw3),
-                            _mm_setr_epi32((int)pw0, (int)pw1, (int)pw2, (int)pw3));
-            if (any_dst) {
-                __m128i pk = _mm_packus_epi16(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
-                if (dp0) {
-                    uint32_t w = (uint32_t)_mm_cvtsi128_si32(pk);
-                    memcpy(dp0, &w, 4);
-                    dp0 += 3;
-                }
-                if (dp1) {
-                    uint32_t w = (uint32_t)_mm_extract_epi32(pk, 1);
-                    memcpy(dp1, &w, 4);
-                    dp1 += 3;
-                }
-                if (dp2) {
-                    uint32_t w = (uint32_t)_mm_extract_epi32(pk, 2);
-                    memcpy(dp2, &w, 4);
-                    dp2 += 3;
-                }
-                if (dp3) {
-                    uint32_t w = (uint32_t)_mm_extract_epi32(pk, 3);
-                    memcpy(dp3, &w, 4);
-                    dp3 += 3;
-                }
-            }
-        }
-        if (out_r) {
-            uint16_t tmp[16];
-            _mm256_storeu_si256((__m256i *)tmp, sum16);
-            for (int r = 0; r < 4; ++r) {
-                sr[r] += tmp[4 * r];
-                sg[r] += tmp[4 * r + 1];
-                sb[r] += tmp[4 * r + 2];
-            }
-        }
-    }
-    if (n > 0) {
-        uint16_t av[16];
-        _mm256_storeu_si256((__m256i *)av, a);
-        const Byte *sps[4] = {sp0, sp1, sp2, sp3};
-        const Byte *pps[4] = {pp0, pp1, pp2, pp3};
-        Byte *dps[4] = {dp0, dp1, dp2, dp3};
-        for (int r = 0; r < 4; ++r) {
-            for (int ch = 0; ch < 3; ++ch) {
-                Byte nv = (Byte)(sps[r][ch] + ((av[4 * r + ch] + pps[r][ch]) >> 1));
-                av[4 * r + ch] = nv;
-                if (dps[r]) dps[r][ch] = nv;
-            }
-            sr[r] += av[4 * r];
-            sg[r] += av[4 * r + 1];
-            sb[r] += av[4 * r + 2];
-        }
-        a = _mm256_loadu_si256((const __m256i *)av);
-    }
-    *a_io = a;
-    *cur_j = target;
-    if (out_r) {
-        for (int r = 0; r < 4; ++r) {
-            out_r[r] = sr[r];
-            out_g[r] = sg[r];
-            out_b[r] = sb[r];
-        }
-    }
-}
-#undef TRANSPOSE4X4_RGB_IN
-#undef TRANSPOSE4X4_RGB_OUT
-#undef PAETH4_PIXEL_AVX2
-#undef AVG4_PIXEL_AVX2
-
-static void process_4rows_avx2(Image *s, int kind, const Byte *const src[4], const Byte *const prior[4],
-                               Byte *const dst[4], Band *const band[4])
-{
-    bool any_dst = dst[0] || dst[1] || dst[2] || dst[3];
-    bool all_dst = dst[0] && dst[1] && dst[2] && dst[3];
-    bool same_band = band[0] == band[1] && band[1] == band[2] && band[2] == band[3];
-    for (int k = 0; k < 4; ++k) band[k]->active = true;
-    __m256i a = _mm256_setzero_si256(), c = _mm256_setzero_si256();
-    int cur_j = 0;
-    const int width = s->width;
-    if (kind == 4) {
-        for (int x = s->from; x < s->to; ++x) {
-            const Footprint *fp = &s->cols[x];
-            if (cur_j < fp->first)
-                paeth4_span_avx2(src, prior, dst, any_dst, &cur_j, fp->first, width, &a, &c, NULL, NULL, NULL);
-            if (fp->left) {
-                uint16_t av[16];
-                _mm256_storeu_si256((__m256i *)av, a);
-                if (same_band) {
-                    band[0]->left[x].r += (uint32_t)av[0] + av[4] + av[8] + av[12];
-                    band[0]->left[x].g += (uint32_t)av[1] + av[5] + av[9] + av[13];
-                    band[0]->left[x].b += (uint32_t)av[2] + av[6] + av[10] + av[14];
-                } else {
-                    for (int k = 0; k < 4; ++k) {
-                        band[k]->left[x].r += av[4 * k];
-                        band[k]->left[x].g += av[4 * k + 1];
-                        band[k]->left[x].b += av[4 * k + 2];
-                    }
-                }
-            }
-            if (fp->limit > cur_j) {
-                uint32_t sr[4], sg[4], sb[4];
-                paeth4_span_avx2(src, prior, dst, any_dst, &cur_j, fp->limit, width, &a, &c, sr, sg, sb);
-                if (same_band) {
-                    band[0]->mid[x].r += (uint64_t)sr[0] + sr[1] + sr[2] + sr[3];
-                    band[0]->mid[x].g += (uint64_t)sg[0] + sg[1] + sg[2] + sg[3];
-                    band[0]->mid[x].b += (uint64_t)sb[0] + sb[1] + sb[2] + sb[3];
-                } else {
-                    for (int k = 0; k < 4; ++k) {
-                        band[k]->mid[x].r += sr[k];
-                        band[k]->mid[x].g += sg[k];
-                        band[k]->mid[x].b += sb[k];
-                    }
-                }
-            }
-            if (fp->right) {
-                if (cur_j + 1 < width) {
-                    size_t off = (size_t)cur_j * 3;
-                    uint32_t sw0, sw1, sw2, sw3, pw0, pw1, pw2, pw3;
-                    memcpy(&sw0, src[0] + off, 4);
-                    memcpy(&sw1, src[1] + off, 4);
-                    memcpy(&sw2, src[2] + off, 4);
-                    memcpy(&sw3, src[3] + off, 4);
-                    memcpy(&pw0, prior[0] + off, 4);
-                    memcpy(&pw1, prior[1] + off, 4);
-                    memcpy(&pw2, prior[2] + off, 4);
-                    memcpy(&pw3, prior[3] + off, 4);
-                    __m256i sv = _mm256_cvtepu8_epi16(_mm_setr_epi32((int)sw0, (int)sw1, (int)sw2, (int)sw3));
-                    __m256i b = _mm256_cvtepu8_epi16(_mm_setr_epi32((int)pw0, (int)pw1, (int)pw2, (int)pw3));
-                    __m256i bc = _mm256_sub_epi16(b, c);
-                    __m256i pa = _mm256_abs_epi16(bc);
-                    __m256i ac = _mm256_sub_epi16(a, c);
-                    __m256i pb = _mm256_abs_epi16(ac);
-                    __m256i pc = _mm256_abs_epi16(_mm256_add_epi16(ac, bc));
-                    __m256i bc_sel = _mm256_blendv_epi8(b, c, _mm256_cmpgt_epi16(pb, pc));
-                    __m256i not_a = _mm256_or_si256(_mm256_cmpgt_epi16(pa, pb), _mm256_cmpgt_epi16(pa, pc));
-                    a = _mm256_add_epi8(sv, _mm256_blendv_epi8(a, bc_sel, not_a));
-                    c = b;
-                    if (any_dst) {
-                        __m128i pk = _mm_packus_epi16(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
-                        if (dst[0]) {
-                            uint32_t w = (uint32_t)_mm_cvtsi128_si32(pk);
-                            memcpy(dst[0] + off, &w, 4);
-                        }
-                        if (dst[1]) {
-                            uint32_t w = (uint32_t)_mm_extract_epi32(pk, 1);
-                            memcpy(dst[1] + off, &w, 4);
-                        }
-                        if (dst[2]) {
-                            uint32_t w = (uint32_t)_mm_extract_epi32(pk, 2);
-                            memcpy(dst[2] + off, &w, 4);
-                        }
-                        if (dst[3]) {
-                            uint32_t w = (uint32_t)_mm_extract_epi32(pk, 3);
-                            memcpy(dst[3] + off, &w, 4);
-                        }
-                    }
-                    ++cur_j;
-                } else {
-                    paeth4_span_avx2(src, prior, dst, any_dst, &cur_j, fp->limit + 1, width, &a, &c, NULL, NULL, NULL);
-                }
-                uint16_t av[16];
-                _mm256_storeu_si256((__m256i *)av, a);
-                if (same_band) {
-                    band[0]->right[x].r += (uint32_t)av[0] + av[4] + av[8] + av[12];
-                    band[0]->right[x].g += (uint32_t)av[1] + av[5] + av[9] + av[13];
-                    band[0]->right[x].b += (uint32_t)av[2] + av[6] + av[10] + av[14];
-                } else {
-                    for (int k = 0; k < 4; ++k) {
-                        band[k]->right[x].r += av[4 * k];
-                        band[k]->right[x].g += av[4 * k + 1];
-                        band[k]->right[x].b += av[4 * k + 2];
-                    }
-                }
-            }
-        }
-        if (any_dst && cur_j < width)
-            paeth4_span_avx2(src, prior, dst, true, &cur_j, width, width, &a, &c, NULL, NULL, NULL);
-    } else {
-        for (int x = s->from; x < s->to; ++x) {
-            const Footprint *fp = &s->cols[x];
-            if (cur_j < fp->first)
-                avg4_span_avx2(src, prior, dst, all_dst, any_dst, &cur_j, fp->first, width, &a, NULL, NULL, NULL);
-            if (fp->left) {
-                uint16_t av[16];
-                _mm256_storeu_si256((__m256i *)av, a);
-                if (same_band) {
-                    band[0]->left[x].r += (uint32_t)av[0] + av[4] + av[8] + av[12];
-                    band[0]->left[x].g += (uint32_t)av[1] + av[5] + av[9] + av[13];
-                    band[0]->left[x].b += (uint32_t)av[2] + av[6] + av[10] + av[14];
-                } else {
-                    for (int k = 0; k < 4; ++k) {
-                        band[k]->left[x].r += av[4 * k];
-                        band[k]->left[x].g += av[4 * k + 1];
-                        band[k]->left[x].b += av[4 * k + 2];
-                    }
-                }
-            }
-            if (fp->limit > cur_j) {
-                uint32_t sr[4], sg[4], sb[4];
-                avg4_span_avx2(src, prior, dst, all_dst, any_dst, &cur_j, fp->limit, width, &a, sr, sg, sb);
-                if (same_band) {
-                    band[0]->mid[x].r += (uint64_t)sr[0] + sr[1] + sr[2] + sr[3];
-                    band[0]->mid[x].g += (uint64_t)sg[0] + sg[1] + sg[2] + sg[3];
-                    band[0]->mid[x].b += (uint64_t)sb[0] + sb[1] + sb[2] + sb[3];
-                } else {
-                    for (int k = 0; k < 4; ++k) {
-                        band[k]->mid[x].r += sr[k];
-                        band[k]->mid[x].g += sg[k];
-                        band[k]->mid[x].b += sb[k];
-                    }
-                }
-            }
-            if (fp->right) {
-                if (cur_j + 1 < width) {
-                    size_t off = (size_t)cur_j * 3;
-                    uint32_t sw0, sw1, sw2, sw3, pw0, pw1, pw2, pw3;
-                    memcpy(&sw0, src[0] + off, 4);
-                    memcpy(&sw1, src[1] + off, 4);
-                    memcpy(&sw2, src[2] + off, 4);
-                    memcpy(&sw3, src[3] + off, 4);
-                    memcpy(&pw0, prior[0] + off, 4);
-                    memcpy(&pw1, prior[1] + off, 4);
-                    memcpy(&pw2, prior[2] + off, 4);
-                    memcpy(&pw3, prior[3] + off, 4);
-                    __m256i sv = _mm256_cvtepu8_epi16(_mm_setr_epi32((int)sw0, (int)sw1, (int)sw2, (int)sw3));
-                    __m256i bv = _mm256_cvtepu8_epi16(_mm_setr_epi32((int)pw0, (int)pw1, (int)pw2, (int)pw3));
-                    a = _mm256_add_epi8(sv, _mm256_srli_epi16(_mm256_add_epi16(a, bv), 1));
-                    if (any_dst) {
-                        __m128i pk = _mm_packus_epi16(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
-                        if (dst[0]) {
-                            uint32_t w = (uint32_t)_mm_cvtsi128_si32(pk);
-                            memcpy(dst[0] + off, &w, 4);
-                        }
-                        if (dst[1]) {
-                            uint32_t w = (uint32_t)_mm_extract_epi32(pk, 1);
-                            memcpy(dst[1] + off, &w, 4);
-                        }
-                        if (dst[2]) {
-                            uint32_t w = (uint32_t)_mm_extract_epi32(pk, 2);
-                            memcpy(dst[2] + off, &w, 4);
-                        }
-                        if (dst[3]) {
-                            uint32_t w = (uint32_t)_mm_extract_epi32(pk, 3);
-                            memcpy(dst[3] + off, &w, 4);
-                        }
-                    }
-                    ++cur_j;
-                } else {
-                    avg4_span_avx2(src, prior, dst, all_dst, any_dst, &cur_j, fp->limit + 1, width, &a, NULL, NULL,
-                                   NULL);
-                }
-                uint16_t av[16];
-                _mm256_storeu_si256((__m256i *)av, a);
-                if (same_band) {
-                    band[0]->right[x].r += (uint32_t)av[0] + av[4] + av[8] + av[12];
-                    band[0]->right[x].g += (uint32_t)av[1] + av[5] + av[9] + av[13];
-                    band[0]->right[x].b += (uint32_t)av[2] + av[6] + av[10] + av[14];
-                } else {
-                    for (int k = 0; k < 4; ++k) {
-                        band[k]->right[x].r += av[4 * k];
-                        band[k]->right[x].g += av[4 * k + 1];
-                        band[k]->right[x].b += av[4 * k + 2];
-                    }
-                }
-            }
-        }
-        if (any_dst && cur_j < width)
-            avg4_span_avx2(src, prior, dst, all_dst, true, &cur_j, width, width, &a, NULL, NULL, NULL);
-    }
-}
-#elif defined(__aarch64__) && !defined(EMIPDF_SCALAR)
-// Whole rows of three components: first the pixels of a stretch are restored,
-// then the sums of its columns are taken from there, while it is in the first cache.
 
 // Red, green and blue of n <= 2048 pixels. Reads up to 15 pixels more.
 static inline uint32x4_t add_pixels(const Byte *p, int n)
@@ -2139,1231 +587,216 @@ static inline void add_pixel(Sum64 *q, const Byte *p)
     q->b += p[2];
 }
 
-// Adds the columns from x on whose pixels all lie before done. Returns the next.
-static int add_columns(const Image *s, Band *b, const Byte *row, int x, int done)
+static void add_columns(const Image *s, Band *b, const Byte *row)
 {
-    for (; x < s->to; ++x) {
+    for (int x = s->from; x < s->to; ++x) {
         const Footprint *c = &s->cols[x];
-        if (c->limit + (c->right != 0) > done) break;
         if (c->left) add_pixel(&b->left[x], row + (size_t)c->first * 3 - 3);
         add_sum(&b->mid[x], column_pixels(s, row, c));
         if (c->right) add_pixel(&b->right[x], row + (size_t)c->limit * 3);
     }
-    return x;
-}
-
-// Four rows whose prior rows are known, side by side, or twice four: every vector
-// holds one pixel of each. src, prior and dst are the places in the rows, n is a
-// multiple of four, and 16 bytes are read and written for four pixels.
-// Paeth's predictor in bytes: with A = |b-c| and B = |a-c|, |a+b-2c| is A+B if
-// a and b lie on the same side of c, then a is nearest if A <= B, else b.
-// On different sides it is |A-B|: then a if 2A <= B, b if 2B <= A, else c.
-static inline __attribute__((always_inline)) void restore_side(int kind, int sets, const Byte *const *src,
-                                                               const Byte *const *prior, Byte *const *dst, int n,
-                                                               uint32_t *left, uint32_t *above)
-{
-    static const Byte spread[16] = {0, 1, 2, 255, 3, 4, 5, 255, 6, 7, 8, 255, 9, 10, 11, 255};
-    static const Byte gather[16] = {0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255};
-    const uint8x16_t wide = vld1q_u8(spread), tight = vld1q_u8(gather);
-    uint8x16_t a[2], c[2];
-    for (int g = 0; g < sets; ++g) {
-        a[g] = vreinterpretq_u8_u32(vld1q_u32(left + 4 * g));
-        c[g] = vreinterpretq_u8_u32(vld1q_u32(above + 4 * g));
-    }
-    for (size_t at = 0; at < (size_t)n * 3; at += 12) {
-        uint8x16_t x[2][4], b[2][4], y[2][4];
-#define TURN(q, in)                                                                           \
-    do {                                                                                      \
-        const uint32x4_t r0 = vreinterpretq_u32_u8(vqtbl1q_u8(vld1q_u8((in)[0] + at), wide)); \
-        const uint32x4_t r1 = vreinterpretq_u32_u8(vqtbl1q_u8(vld1q_u8((in)[1] + at), wide)); \
-        const uint32x4_t r2 = vreinterpretq_u32_u8(vqtbl1q_u8(vld1q_u8((in)[2] + at), wide)); \
-        const uint32x4_t r3 = vreinterpretq_u32_u8(vqtbl1q_u8(vld1q_u8((in)[3] + at), wide)); \
-        const uint64x2_t t0 = vreinterpretq_u64_u32(vtrn1q_u32(r0, r1)),                      \
-                         t1 = vreinterpretq_u64_u32(vtrn2q_u32(r0, r1));                      \
-        const uint64x2_t t2 = vreinterpretq_u64_u32(vtrn1q_u32(r2, r3)),                      \
-                         t3 = vreinterpretq_u64_u32(vtrn2q_u32(r2, r3));                      \
-        (q)[0] = vreinterpretq_u8_u64(vtrn1q_u64(t0, t2));                                    \
-        (q)[1] = vreinterpretq_u8_u64(vtrn1q_u64(t1, t3));                                    \
-        (q)[2] = vreinterpretq_u8_u64(vtrn2q_u64(t0, t2));                                    \
-        (q)[3] = vreinterpretq_u8_u64(vtrn2q_u64(t1, t3));                                    \
-    } while (0)
-        for (int g = 0; g < sets; ++g) {
-            TURN(x[g], src + 4 * g);
-            TURN(b[g], prior + 4 * g);
-        }
-#undef TURN
-        for (int k = 0; k < 4; ++k)
-            for (int g = 0; g < sets; ++g) {
-                const uint8x16_t v = x[g][k], up = b[g][k];
-                if (kind == 3) a[g] = vaddq_u8(v, vhaddq_u8(a[g], up));
-                else {
-                    const uint8x16_t A = vabdq_u8(up, c[g]), B = vabdq_u8(a[g], c[g]);
-                    const uint8x16_t apart = veorq_u8(vcgtq_u8(a[g], c[g]), vcgtq_u8(up, c[g]));
-                    const uint8x16_t is_a = vbslq_u8(apart, vcgeq_u8(B, vqaddq_u8(A, A)), vcgeq_u8(B, A));
-                    const uint8x16_t is_c = vandq_u8(apart, vcgtq_u8(B, vshrq_n_u8(A, 1)));
-                    const uint8x16_t other = vbslq_u8(is_c, vaddq_u8(c[g], v), vaddq_u8(up, v));
-                    a[g] = vbslq_u8(is_a, vaddq_u8(a[g], v), other);
-                    c[g] = up;
-                }
-                y[g][k] = a[g];
-            }
-        for (int g = 0; g < sets; ++g) {
-            const uint32x4_t t0 = vtrn1q_u32(vreinterpretq_u32_u8(y[g][0]), vreinterpretq_u32_u8(y[g][1]));
-            const uint32x4_t t1 = vtrn2q_u32(vreinterpretq_u32_u8(y[g][0]), vreinterpretq_u32_u8(y[g][1]));
-            const uint32x4_t t2 = vtrn1q_u32(vreinterpretq_u32_u8(y[g][2]), vreinterpretq_u32_u8(y[g][3]));
-            const uint32x4_t t3 = vtrn2q_u32(vreinterpretq_u32_u8(y[g][2]), vreinterpretq_u32_u8(y[g][3]));
-#define PUT(k, how, u, v)         \
-    vst1q_u8(dst[4 * g + k] + at, \
-             vqtbl1q_u8(vreinterpretq_u8_u64(how(vreinterpretq_u64_u32(u), vreinterpretq_u64_u32(v))), tight))
-            PUT(0, vtrn1q_u64, t0, t2);
-            PUT(1, vtrn1q_u64, t1, t3);
-            PUT(2, vtrn2q_u64, t0, t2);
-            PUT(3, vtrn2q_u64, t1, t3);
-#undef PUT
-        }
-    }
-    for (int g = 0; g < sets; ++g) {
-        vst1q_u32(left + 4 * g, vreinterpretq_u32_u8(a[g]));
-        vst1q_u32(above + 4 * g, vreinterpretq_u32_u8(c[g]));
-    }
-}
-
-// The same with places given for 1 to 8 rows.
-static void restore_group(int kind, int rows, const Byte **src, const Byte **prior, Byte **dst, int n, uint32_t *left,
-                          uint32_t *above)
-{
-    // A place that is left over does the first row again.
-    for (int k = rows; k & 3; ++k) {
-        src[k] = src[0];
-        prior[k] = prior[0];
-        dst[k] = dst[0];
-        left[k] = left[0];
-        above[k] = above[0];
-    }
-    if (kind == 3) {
-        if (rows > 4) restore_side(3, 2, src, prior, dst, n, left, above);
-        else restore_side(3, 1, src, prior, dst, n, left, above);
-    } else {
-        if (rows > 4) restore_side(4, 2, src, prior, dst, n, left, above);
-        else restore_side(4, 1, src, prior, dst, n, left, above);
-    }
-}
-
-static inline void restore_pixel(int kind, const Byte *src, const Byte *up, Byte *dst, uint32_t *left, uint32_t *above)
-{
-    Byte l[4], c[4];
-    memcpy(l, left, 4);
-    memcpy(c, above, 4);
-    for (int i = 0; i < 3; ++i) {
-        l[i] = (Byte)(src[i] + (kind == 3 ? (l[i] + up[i]) >> 1 : paeth_val(l[i], up[i], c[i])));
-        c[i] = up[i];
-        dst[i] = l[i];
-    }
-    memcpy(left, l, 4);
-    memcpy(above, c, 4);
-}
-
-// One row of any kind in one piece. Rows of kind 0 stay where they are. Adds it
-// to band if there is one. All pixels up to end are needed.
-static void restore_row(const Image *s, int kind, const Byte *src, const Byte *prior, Byte *dst, Band *band, int end)
-{
-    const int whole = s->width >= 6 ? (s->width - 2) & ~3 : 0;
-    uint32_t left[4] = {0}, above[4] = {0};
-    RowState st = {0};
-    if (kind == 0) dst = NULL;
-    for (int j = 0, x = s->from; j < end;) {
-        int to = end - j > STRETCH ? j + STRETCH : end;
-        if (kind == 0) to = s->width;
-        else if (kind < 3) rgb_step_span(kind, src, prior, dst, &st, to, s->width, NULL, NULL, NULL);
-        else {
-            if (j < whole) {
-                to = (to + 3) & ~3;
-                if (to > whole) to = whole;
-                const Byte *sp[4] = {src + (size_t)j * 3}, *pp[4] = {prior + (size_t)j * 3};
-                Byte *dp[4] = {dst + (size_t)j * 3};
-                restore_group(kind, 1, sp, pp, dp, to - j, left, above);
-            } else
-                for (int i = j; i < to; ++i)
-                    restore_pixel(kind, src + (size_t)i * 3, prior + (size_t)i * 3, dst + (size_t)i * 3, left, above);
-        }
-        if (band) x = add_columns(s, band, dst ? dst : src, x, to);
-        j = to;
-    }
-}
-
-// Up to where the pixels of a row are needed if no other row depends on it.
-static int last_pixel(const Image *s)
-{
-    if (s->to <= s->from) return 0;
-    const Footprint *c = &s->cols[s->to - 1];
-    return c->limit + (c->right != 0);
-}
-
-// A row needs the one above it only up to the same column. So many rows are on
-// their way at a time, each a stretch or more behind the one above, and nearly always
-// some of a kind can go side by side. Of a restored row only the last few
-// stretches are kept, until the row below has read them.
-typedef struct {
-    const Byte *src;  // as read
-    const Byte *row;  // restored, in one piece, or NULL: then in the ring
-    Byte *dst, *ring;
-    Band *band;              // where it is added, if it lies in one row of the page
-    int kind, done, end, x;  // pixels restored, pixels needed, next column
-    bool needed, shared;     // by the row below; by two rows of the page
-    int tall;                // which of the sums below it goes to, or -1
-    signed char room;        // the buffer for a row in one piece, or -1
-    uint32_t left, above;
-} Way;
-
-static inline Byte *ring_at(const Way *w, int j)
-{ return w->ring + (size_t)(j / STRETCH % RING) * RING_STEP + (size_t)(j % STRETCH) * 3; }
-static inline const Byte *read_at(const Way *w, int j) { return w->row ? w->row + (size_t)j * 3 : ring_at(w, j); }
-static inline Byte *write_at(const Way *w, int j) { return w->dst ? w->dst + (size_t)j * 3 : ring_at(w, j); }
-
-// Adds the pixels [from,to) of a row, which begin at p, to the columns from x on. Returns the first
-// column that needs more of them. Up to 45 bytes behind them are read if there are any.
-static int add_piece(const Image *s, Band *b, const Byte *p, int x, int from, int to, bool there)
-{
-    for (; x < s->to; ++x) {
-        const Footprint *c = &s->cols[x];
-        if (c->left && c->first > from && c->first <= to) add_pixel(&b->left[x], p + (size_t)(c->first - 1 - from) * 3);
-        const int i = c->first > from ? c->first : from, k = c->limit < to ? c->limit : to, n = k - i;
-        if (n > 0) {
-            const Byte *q = p + (size_t)(i - from) * 3;
-            if (n <= 2048 && (there || i + ((n + 15) & ~15) <= s->width)) add_sum(&b->mid[x], add_pixels(q, n));
-            else {
-                uint32_t sum[4] = {0};
-                rgb_none_sum_simd(q, n, sum, sum + 1, sum + 2);
-                add_sum(&b->mid[x], vld1q_u32(sum));
-            }
-        }
-        if (c->right && c->limit >= from && c->limit < to) add_pixel(&b->right[x], p + (size_t)(c->limit - from) * 3);
-        if (c->limit + (c->right != 0) > to) break;
-    }
-    return x;
-}
-
-// Where a pixel of the page has few of the picture side by side, but several
-// rows of them, their sums are cheaper the other way round: first down, each byte of the
-// rows for itself, then across once for a row of the page.
-static bool narrow_columns(const Image *s) { return s->sx >= 1. / 7 && s->sy <= 0.5; }
-static size_t tall_size(const Image *s) { return (size_t)s->width * 3 + 16; }
-enum { TALL_ROWS = 257 };  // of 255 at most fit into 16 bits
-
-static void add_down(uint16_t *sum, const Byte *p, size_t n)
-{
-    size_t i = 0;
-    for (; i + 16 <= n; i += 16) {
-        const uint8x16_t v = vld1q_u8(p + i);
-        uint16x8x2_t a = vld1q_u16_x2(sum + i);
-        a.val[0] = vaddw_u8(a.val[0], vget_low_u8(v));
-        a.val[1] = vaddw_high_u8(a.val[1], v);
-        vst1q_u16_x2(sum + i, a);
-    }
-    for (; i < n; ++i) sum[i] = (uint16_t)(sum[i] + p[i]);
-}
-
-static void add_across(const Image *s, Band *b, uint16_t *sum)
-{
-    for (int x = s->from; x < s->to; ++x) {
-        const Footprint *c = &s->cols[x];
-        const uint16_t *p = sum + (size_t)c->first * 3;
-        if (c->left) {
-            b->left[x].r += p[-3];
-            b->left[x].g += p[-2];
-            b->left[x].b += p[-1];
-        }
-        uint32x4_t mid = vdupq_n_u32(0);
-        for (int j = c->first; j < c->limit; ++j, p += 3) mid = vaddw_u16(mid, vld1_u16(p));
-        if (c->limit > c->first) add_sum(&b->mid[x], mid);
-        if (c->right) {
-            b->right[x].r += p[0];
-            b->right[x].g += p[1];
-            b->right[x].b += p[2];
-        }
-    }
-    memset(sum, 0, tall_size(s) * sizeof *sum);
-}
-
-// A row that lies in two rows of the page, or in part outside.
-static void share_row(Image *s, int row_idx, const Byte *row)
-{
-    const double from = fmax(s->top + s->sy * row_idx, s->bounds.y0);
-    const double till = fmin(s->top + s->sy * (row_idx + 1), s->bounds.y1);
-    if (till <= from) return;
-    const int y = (int)floor(from);
-    for (int x = s->from; x < s->to; ++x) {
-        const Footprint *c = &s->cols[x];
-        const Byte *l = row + (size_t)c->first * 3 - 3, *r = row + (size_t)c->limit * 3;
-        const uint32x4_t sum = column_pixels(s, row, c);
-        Color v = {0, 0, 0};
-        if (c->left) {
-            v.r += l[0] * c->left;
-            v.g += l[1] * c->left;
-            v.b += l[2] * c->left;
-        }
-        v.r += vgetq_lane_u32(sum, 0) * s->sx;
-        v.g += vgetq_lane_u32(sum, 1) * s->sx;
-        v.b += vgetq_lane_u32(sum, 2) * s->sx;
-        if (c->right) {
-            v.r += r[0] * c->right;
-            v.g += r[1] * c->right;
-            v.b += r[2] * c->right;
-        }
-        s->horizontal[x] = v;
-    }
-    const double split = fmin(y + 1, till);
-    distribute_row(s, y, split - from);
-    distribute_row(s, y + 1, till - split);
-}
-
-// Pixels from..to of a row are there, at p.
-static inline void add_way(const Image *s, Way *w, const Byte *p, int from, int to, bool there)
-{
-    if (!w->band) return;
-    if (w->tall >= 0) add_down(s->tall + (size_t)w->tall * tall_size(s) + (size_t)from * 3, p, (size_t)(to - from) * 3);
-    else w->x = add_piece(s, w->band, p, w->x, from, to, there);
-}
-
-// Up to where w can go on now, at most to the end of its stretch.
-static int way_limit(const Way *w, const Way *above, const Way *below, int whole)
-{
-    const int stretch = w->done / STRETCH;
-    // The ring holds what the row below has not read.
-    if (w->needed && !w->dst && !(below && below->done >= below->end) &&
-        (below ? below->done : 0) < (stretch - RING + 1) * STRETCH)
-        return w->done;
-    int to = (stretch + 1) * STRETCH;
-    if (w->kind >= 3 && w->done < whole) {
-        if (to > whole) to = whole;
-        if (to > w->end) to = (w->end + 3) & ~3;
-        if (to > whole) to = whole;
-        if (above && above->done < to) to = above->done & ~3;
-    } else {
-        if (to > w->end) to = w->end;
-        if (w->kind >= 2 && above && above->done < to) to = above->done;
-    }
-    return to > w->done ? to : w->done;
-}
-
-// w has arrived: whose buffers nobody needs any more. A row that only needs the
-// visible pixels of the one above may arrive before it.
-static unsigned free_rooms(const Way *above, const Way *w, const Way *below)
-{
-    unsigned rooms = 0;
-    if (above && above->needed && above->room >= 0 && above->done >= above->end) rooms |= 1u << above->room;
-    if (w->room >= 0 && (!w->needed || (below && below->done >= below->end))) rooms |= 1u << w->room;
-    return rooms;
-}
-
-static bool process_piece(Image *s, const Rows *rows, int count, bool tail_need)
-{
-    const int start = s->row, whole = s->width >= 6 ? (s->width - 2) & ~3 : 0;
-    Way way[WAY];
-    unsigned taken = 0;  // buffers for whole rows
-    int first = 0, next = 0;
-    int tall_rows[8] = {0}, tall_y[8] = {0};  // added to each sum since it was used, and its row of the page
-    const bool narrow = s->tall && narrow_columns(s) && s->ring_count <= 8;
-    // The row above the first one, if that needs it.
-    Way before = {.row = s->prev, .done = s->width};
-    for (;;) {
-        while (first < next && way[first % WAY].done >= way[first % WAY].end) ++first;
-        if (first < count) {
-            const double earliest = fmax(s->top + s->sy * (start + first), s->bounds.y0);
-            if (earliest < s->bounds.y1) {
-                const int y = (int)floor(earliest);
-                for (int k = 0; narrow && k < s->ring_count; ++k)
-                    if (tall_rows[k] && tall_y[k] < y) {
-                        add_across(s, &s->ring[k], s->tall + (size_t)k * tall_size(s));
-                        tall_rows[k] = 0;
-                    }
-                advance_ring(s, y);
-            }
-        }
-        while (next < count && next - first < WAY - 1) {
-            const Byte *raw = row_in(rows, next, s->bytes);
-            const int r = start + next, y1 = last_row_of(s, r);
-            Way *w = &way[next % WAY];
-            int y = 0, kind = raw[0];
-            if (kind > 4 || r >= s->height) return false;
-            if (y1 >= s->ring_base + s->ring_count) {
-                if (first == next) return false;
-                break;
-            }
-            if (r == 0) kind = kind == 2 ? 0 : kind == 4 ? 1 : kind;
-            *w = (Way){.src = raw + 1,
-                       .kind = kind,
-                       .x = s->from,
-                       .room = -1,
-                       .tall = -1,
-                       .ring = s->way_buf + (size_t)(next % WAY) * RING * RING_STEP};
-            if (next == 0) before.row = r == 0 ? s->zero : s->prev;
-            if (next == 0 && kind >= 2 && !before.row) return false;
-            w->needed = next + 1 < count ? row_in(rows, next + 1, s->bytes)[0] >= 2 : tail_need;
-            const bool visible = y1 >= 0, inside = visible && row_is_complete(s, r, &y);
-            w->shared = visible && !inside;
-            if (inside) {
-                const int k = y % s->ring_count;
-                w->band = &s->ring[k];
-                w->band->active = true;
-                if (narrow) {
-                    // Rows on their way may still add to the sum behind this.
-                    if (tall_rows[k] >= TALL_ROWS - 1) {
-                        add_across(s, w->band, s->tall + (size_t)k * tall_size(s));
-                        tall_rows[k] = WAY;
-                    }
-                    w->tall = k;
-                    ++tall_rows[k];
-                    tall_y[k] = y;
-                }
-            }
-            w->end = w->needed ? s->width : visible ? last_pixel(s) : 0;
-            const bool tail = next + 1 == count && tail_need;
-            if (kind == 0) {
-                w->row = w->src;
-                add_way(s, w, w->src, 0, s->width, false);
-                if (w->shared) share_row(s, r, w->src);
-                if (tail) memcpy(s->cur_buf, w->src, s->row_bytes);
-                w->done = s->width;
-            } else if (tail) w->row = w->dst = s->cur_buf;
-            else if (w->shared && w->end) {
-                int k = 0;
-                while (k < 2 * MAX_POOL && taken >> k & 1) ++k;
-                if (k == 2 * MAX_POOL) break;
-                taken |= 1u << k;
-                w->room = (signed char)k;
-                w->row = w->dst = s->strip_buf[k / 2][k % 2];
-            }
-            ++next;
-        }
-        while (first < next && way[first % WAY].done >= way[first % WAY].end) ++first;
-        if (first == next) {
-            // Nobody is on the way, but the next one may need the last.
-            const Way *w = next ? &way[(next - 1) % WAY] : &before;
-            taken = next && w->needed && w->room >= 0 ? 1u << w->room : 0;
-            if (next == count) break;
-            continue;
-        }
-
-        // What needs no company goes on at once. Of the other rows the most
-        // of a kind are taken, the first ones first.
-        int found[2] = {0}, list[2][8], limit[2][8];
-        bool moved = false;
-        for (int i = first; i < next; ++i) {
-            Way *w = &way[i % WAY];
-            if (w->done >= w->end) continue;
-            const Way *above = i ? &way[(i - 1) % WAY] : &before, *below = i + 1 < next ? &way[(i + 1) % WAY] : NULL;
-            const int to = way_limit(w, above, below, whole);
-            if (to == w->done) continue;
-            if (w->kind >= 3 && w->done < whole) {
-                const int k = w->kind - 3;
-                if (found[k] < 8) {
-                    list[k][found[k]] = i;
-                    limit[k][found[k]++] = to;
-                }
-                continue;
-            }
-            const int j = w->done, n = to - j;
-            const Byte *src = w->src + (size_t)j * 3, *up = w->kind == 1 ? NULL : read_at(above, j);
-            Byte *dst = write_at(w, j);
-            if (w->kind >= 3)
-                for (int q = 0; q < n; ++q)
-                    restore_pixel(w->kind, src + 3 * q, up + 3 * q, dst + 3 * q, &w->left, &w->above);
-            else {
-                Byte l[4];
-                memcpy(l, &w->left, 4);
-                if (w->kind == 1) rgb_sub_span_simd(src, dst, n, l, l + 1, l + 2, NULL, NULL, NULL);
-                else rgb_up_span_simd(src, up, dst, n, l, l + 1, l + 2, NULL, NULL, NULL);
-                memcpy(&w->left, l, 4);
-            }
-            add_way(s, w, dst, j, to, true);
-            w->done = to;
-            moved = true;
-            if (to < w->end) continue;
-            if (w->shared) share_row(s, start + i, w->row);
-            taken &= ~free_rooms(i ? &way[(i - 1) % WAY] : NULL, w, i + 1 < next ? &way[(i + 1) % WAY] : NULL);
-        }
-        const int k = found[1] >= found[0];
-        if (!found[k]) {
-            if (!moved) return false;  // cannot be: the first row waits for nobody
-            continue;
-        }
-        const Byte *src[8], *prior[8];
-        Byte *dst[8];
-        uint32_t left[8], up[8];
-        int n = STRETCH;
-        for (int l = 0; l < found[k]; ++l) {
-            const int i = list[k][l];
-            const Way *w = &way[i % WAY], *above = i ? &way[(i - 1) % WAY] : &before;
-            src[l] = w->src + (size_t)w->done * 3;
-            prior[l] = read_at(above, w->done);
-            dst[l] = write_at(w, w->done);
-            left[l] = w->left;
-            up[l] = w->above;
-            if (limit[k][l] - w->done < n) n = limit[k][l] - w->done;
-        }
-        restore_group(k + 3, found[k], src, prior, dst, n, left, up);
-        for (int l = 0; l < found[k]; ++l) {
-            const int i = list[k][l];
-            Way *w = &way[i % WAY];
-            w->left = left[l];
-            w->above = up[l];
-            add_way(s, w, dst[l], w->done, w->done + n, true);
-            w->done += n;
-            if (w->done < w->end) continue;
-            if (w->shared) share_row(s, start + i, w->row);
-            taken &= ~free_rooms(i ? &way[(i - 1) % WAY] : NULL, w, i + 1 < next ? &way[(i + 1) % WAY] : NULL);
-        }
-    }
-    for (int k = 0; narrow && k < s->ring_count; ++k)
-        if (tall_rows[k]) add_across(s, &s->ring[k], s->tall + (size_t)k * tall_size(s));
-    if (tail_need) {
-        Byte *row = s->cur_buf;
-        s->cur_buf = s->prev_buf;
-        s->prev = s->prev_buf = row;
-    } else s->prev = NULL;
-    s->row = start + count;
-    return true;
 }
 #endif
 
-// =========================================================================
-// Fast direct reduction for unfiltered rows (JPEG, raw RGB/Gray, PNG kind 0)
-// =========================================================================
-
-static bool reduce_row_none(Image *s, int row_idx, const Byte *src, bool may_advance_ring)
+static uint64_t u16_gray_sum_simd(const uint16_t *p, int n)
 {
-    if (row_idx >= s->height) return false;
-    double r0 = s->top + s->sy * row_idx;
-    double r1 = s->top + s->sy * (row_idx + 1);
-    double top = fmax(r0, s->bounds.y0);
-    double bot = fmin(r1, s->bounds.y1);
-    if (bot <= top) return true;
-
-    int y = (int)floor(top);
-    if (may_advance_ring) advance_ring(s, y);
-    bool complete = (r0 >= s->bounds.y0) && (r1 <= s->bounds.y1) && (r1 <= y + 1);
-    const Footprint *cols = s->cols;
-    int from = s->from, to = s->to;
-
-    if (complete) {
-        Band *b = &s->ring[y % s->ring_count];
-        b->active = true;
-        Sum64 *mid = b->mid;
-        Sum64 *left = b->left, *right = b->right;
-#if defined(__aarch64__) && !defined(EMIPDF_SCALAR)
-        if (s->comps == 3) {
-            add_columns(s, b, src, from, s->width);
-            return true;
-        }
-#endif
-        if (s->comps == 3) {
-            for (int x = from; x < to; ++x) {
-                const Footprint *c = &cols[x];
-                int first = c->first, limit = c->limit;
-                const Byte *p = src + (size_t)first * 3;
-                if (c->left) {
-                    left[x].r += p[-3];
-                    left[x].g += p[-2];
-                    left[x].b += p[-1];
-                }
-                int n = limit - first;
-                if (n > 0) {
-                    uint32_t sr, sg, sb;
-                    if (n < 6) {
-                        sr = p[0];
-                        sg = p[1];
-                        sb = p[2];
-                        p += 3;
-                        for (int k = 1; k < n; ++k, p += 3) {
-                            sr += p[0];
-                            sg += p[1];
-                            sb += p[2];
-                        }
-                    } else {
-#if (defined(__AVX2__) || defined(__aarch64__)) && !defined(EMIPDF_SCALAR)
-                        rgb_none_sum_simd(p, n, &sr, &sg, &sb);
-#else
-                        sr = sg = sb = 0;
-                        for (int k = 0; k < n; ++k) {
-                            sr += p[3 * k];
-                            sg += p[3 * k + 1];
-                            sb += p[3 * k + 2];
-                        }
-#endif
-                        p += (size_t)n * 3;
-                    }
-                    mid[x].r += sr;
-                    mid[x].g += sg;
-                    mid[x].b += sb;
-                }
-                if (c->right) {
-                    right[x].r += p[0];
-                    right[x].g += p[1];
-                    right[x].b += p[2];
-                }
-            }
-        } else {
-            for (int x = from; x < to; ++x) {
-                const Footprint *c = &cols[x];
-                int first = c->first, limit = c->limit;
-                const Byte *p = src + first;
-                if (c->left) left[x].r += p[-1];
-                int n = limit - first;
-                if (n > 0) {
-                    uint32_t sg = 0;
-                    for (int k = 0; k < n; ++k) sg += p[k];
-                    mid[x].r += sg;
-                    p += n;
-                }
-                if (c->right) right[x].r += p[0];
-            }
-        }
-    } else {
-        double split = fmin(y + 1, bot);
-        double h0 = split - top, h1 = bot - split;
-        Band *b0 = (h0 > 0 && y >= 0 && y < s->rows_count) ? &s->ring[y % s->ring_count] : NULL;
-        Band *b1 = (h1 > 0 && y + 1 >= 0 && y + 1 < s->rows_count) ? &s->ring[(y + 1) % s->ring_count] : NULL;
-        if (b0) b0->active = true;
-        if (b1) b1->active = true;
-        Color *v0 = b0 ? b0->vert : NULL;
-        Color *v1 = b1 ? b1->vert : NULL;
-        double sx = s->sx;
-        if (s->comps == 3) {
-            for (int x = from; x < to; ++x) {
-                const Footprint *c = &cols[x];
-                int first = c->first, limit = c->limit;
-                const Byte *p = src + (size_t)first * 3;
-                double vr = 0, vg = 0, vb = 0;
-                if (c->left) {
-                    double cl = c->left;
-                    vr += p[-3] * cl;
-                    vg += p[-2] * cl;
-                    vb += p[-1] * cl;
-                }
-                int n = limit - first;
-                if (n > 0) {
-                    uint32_t sr, sg, sb;
-                    if (n < 6) {
-                        sr = p[0];
-                        sg = p[1];
-                        sb = p[2];
-                        p += 3;
-                        for (int k = 1; k < n; ++k, p += 3) {
-                            sr += p[0];
-                            sg += p[1];
-                            sb += p[2];
-                        }
-                    } else {
-#if (defined(__AVX2__) || defined(__aarch64__)) && !defined(EMIPDF_SCALAR)
-                        rgb_none_sum_simd(p, n, &sr, &sg, &sb);
-#else
-                        sr = sg = sb = 0;
-                        for (int k = 0; k < n; ++k) {
-                            sr += p[3 * k];
-                            sg += p[3 * k + 1];
-                            sb += p[3 * k + 2];
-                        }
-#endif
-                        p += (size_t)n * 3;
-                    }
-                    vr += sr * sx;
-                    vg += sg * sx;
-                    vb += sb * sx;
-                }
-                if (c->right) {
-                    double cr = c->right;
-                    vr += p[0] * cr;
-                    vg += p[1] * cr;
-                    vb += p[2] * cr;
-                }
-                if (v0) {
-                    v0[x].r += vr * h0;
-                    v0[x].g += vg * h0;
-                    v0[x].b += vb * h0;
-                }
-                if (v1) {
-                    v1[x].r += vr * h1;
-                    v1[x].g += vg * h1;
-                    v1[x].b += vb * h1;
-                }
-            }
-        } else {
-            for (int x = from; x < to; ++x) {
-                const Footprint *c = &cols[x];
-                int first = c->first, limit = c->limit;
-                const Byte *p = src + first;
-                double vg = 0;
-                if (c->left) vg += p[-1] * c->left;
-                int n = limit - first;
-                if (n > 0) {
-                    uint32_t sg = 0;
-                    for (int k = 0; k < n; ++k) sg += p[k];
-                    vg += sg * sx;
-                    p += n;
-                }
-                if (c->right) vg += p[0] * c->right;
-                if (v0) v0[x].r += vg * h0;
-                if (v1) v1[x].r += vg * h1;
-            }
-        }
-    }
-    return true;
-}
-
-// =========================================================================
-// Single-row driver (works for any row, any ring position, RGB8 or Gray8)
-// =========================================================================
-
-static bool process_row_at(Image *s, int row_idx, const Byte *raw_row, const Byte *prior_in, Byte *dst_buf,
-                           const Byte **next_prev, bool need_dst, bool may_advance_ring)
-{
-    if (row_idx >= s->height) return false;
-    int kind = s->filter ? raw_row[0] : 0;
-    if (kind > 4) return false;
-    const Byte *src = raw_row + s->filter;
-    const Byte *prior = row_idx ? prior_in : NULL;
-    if (row_idx == 0) {
-        if (kind == 2) kind = 0;
-        else if (kind == 4) kind = 1;
-        else if (kind == 3) prior = s->zero;
-    } else if (kind >= 2 && !prior) {
-        return false;
-    }
-    if (kind == 0) {
-        if (!reduce_row_none(s, row_idx, src, may_advance_ring)) return false;
-        if (next_prev) *next_prev = need_dst ? src : NULL;
-        return true;
-    }
-    Byte *dst = need_dst ? dst_buf : NULL;
-#if defined(__aarch64__) && !defined(EMIPDF_SCALAR)
-    if (dst_buf && s->comps == 3) {
-        const double y0 = s->top + s->sy * row_idx, y1 = s->top + s->sy * (row_idx + 1);
-        const double from = fmax(y0, s->bounds.y0), till = fmin(y1, s->bounds.y1);
-        const int y = (int)floor(from), end = need_dst ? s->width : last_pixel(s);
-        Band *b = NULL;
-        if (till > from) {
-            if (may_advance_ring) advance_ring(s, y);
-            if (y0 >= s->bounds.y0 && y1 <= s->bounds.y1 && y1 <= y + 1) {
-                b = &s->ring[y % s->ring_count];
-                b->active = true;
-            }
-        }
-        if (need_dst || till > from) restore_row(s, kind, src, prior, dst_buf, b, end);
-        if (till > from && !b) {
-            // This row belongs to two rows of the page, or in part to none.
-            for (int x = s->from; x < s->to; ++x) {
-                const Footprint *c = &s->cols[x];
-                const Byte *l = dst_buf + (size_t)c->first * 3 - 3, *r = dst_buf + (size_t)c->limit * 3;
-                const uint32x4_t sum = column_pixels(s, dst_buf, c);
-                Color v = {0, 0, 0};
-                if (c->left) {
-                    v.r += l[0] * c->left;
-                    v.g += l[1] * c->left;
-                    v.b += l[2] * c->left;
-                }
-                v.r += vgetq_lane_u32(sum, 0) * s->sx;
-                v.g += vgetq_lane_u32(sum, 1) * s->sx;
-                v.b += vgetq_lane_u32(sum, 2) * s->sx;
-                if (c->right) {
-                    v.r += r[0] * c->right;
-                    v.g += r[1] * c->right;
-                    v.b += r[2] * c->right;
-                }
-                s->horizontal[x] = v;
-            }
-            const double split = fmin(y + 1, till);
-            distribute_row(s, y, split - from);
-            distribute_row(s, y + 1, till - split);
-        }
-        if (next_prev) *next_prev = need_dst ? dst_buf : NULL;
-        return true;
-    }
-#endif
-
-    double r0 = s->top + s->sy * row_idx;
-    double r1 = s->top + s->sy * (row_idx + 1);
-    double top = fmax(r0, s->bounds.y0);
-    double bot = fmin(r1, s->bounds.y1);
-
-    RowState st = {0};
-    if (bot <= top) {
-        if (dst) {
-            if (s->comps == 3) rgb_step_span(kind, src, prior, dst, &st, s->width, s->width, NULL, NULL, NULL);
-            else gray_step_span(kind, src, prior, dst, &st, s->width, NULL);
-        }
-    } else {
-        int y = (int)floor(top);
-        if (may_advance_ring) advance_ring(s, y);
-        bool complete = (r0 >= s->bounds.y0) && (r1 <= s->bounds.y1) && (r1 <= y + 1);
-        if (complete) {
-            Band *b = &s->ring[y % s->ring_count];
-            b->active = true;
-            if (s->comps == 3) {
-                if (kind == 0) {
-                    for (int x = s->from; x < s->to; ++x) {
-                        const Footprint *c = &s->cols[x];
-                        if (c->left) {
-                            const Byte *q = src + (size_t)(c->first - 1) * 3;
-                            b->left[x].r += q[0];
-                            b->left[x].g += q[1];
-                            b->left[x].b += q[2];
-                        }
-                        int n = c->limit - c->first;
-                        if (n > 0) {
-                            uint32_t sr, sg, sb;
-#if (defined(__AVX2__) || defined(__aarch64__)) && !defined(EMIPDF_SCALAR)
-                            rgb_none_sum_simd(src + (size_t)c->first * 3, n, &sr, &sg, &sb);
-#else
-                            sr = sg = sb = 0;
-                            const Byte *p = src + (size_t)c->first * 3;
-                            for (int k = 0; k < n; ++k, p += 3) {
-                                sr += p[0];
-                                sg += p[1];
-                                sb += p[2];
-                            }
-#endif
-                            b->mid[x].r += sr;
-                            b->mid[x].g += sg;
-                            b->mid[x].b += sb;
-                        }
-                        if (c->right) {
-                            const Byte *p = src + (size_t)c->limit * 3;
-                            b->right[x].r += p[0];
-                            b->right[x].g += p[1];
-                            b->right[x].b += p[2];
-                        }
-                    }
-                    st.j = s->width;
-                } else if (kind == 2) {
-                    for (int x = s->from; x < s->to; ++x) {
-                        const Footprint *c = &s->cols[x];
-                        if (dst && st.j < c->first)
-                            rgb_step_span(2, src, prior, dst, &st, c->first, s->width, NULL, NULL, NULL);
-                        else st.j = c->first;
-                        if (c->left) {
-                            size_t off = (size_t)(c->first - 1) * 3;
-                            b->left[x].r += (Byte)(src[off] + prior[off]);
-                            b->left[x].g += (Byte)(src[off + 1] + prior[off + 1]);
-                            b->left[x].b += (Byte)(src[off + 2] + prior[off + 2]);
-                        }
-                        int n = c->limit - c->first;
-                        if (n > 0) {
-                            uint32_t sr, sg, sb;
-#if (defined(__AVX2__) || defined(__aarch64__)) && !defined(EMIPDF_SCALAR)
-                            rgb_up_span_simd(src + (size_t)c->first * 3, prior + (size_t)c->first * 3,
-                                             dst ? dst + (size_t)c->first * 3 : NULL, n, &st.a[0], &st.a[1], &st.a[2],
-                                             &sr, &sg, &sb);
-                            st.j = c->limit;
-#else
-                            rgb_step_span(2, src, prior, dst, &st, c->limit, s->width, &sr, &sg, &sb);
-#endif
-                            b->mid[x].r += sr;
-                            b->mid[x].g += sg;
-                            b->mid[x].b += sb;
-                        }
-                        if (c->right) {
-                            size_t off = (size_t)c->limit * 3;
-                            Byte ur = (Byte)(src[off] + prior[off]);
-                            Byte ug = (Byte)(src[off + 1] + prior[off + 1]);
-                            Byte ub = (Byte)(src[off + 2] + prior[off + 2]);
-                            if (dst) {
-                                dst[off] = ur;
-                                dst[off + 1] = ug;
-                                dst[off + 2] = ub;
-                            }
-                            b->right[x].r += ur;
-                            b->right[x].g += ug;
-                            b->right[x].b += ub;
-                            st.j = c->limit + 1;
-                        }
-                    }
-                } else if (kind == 1) {
-                    for (int x = s->from; x < s->to; ++x) {
-                        const Footprint *c = &s->cols[x];
-                        if (st.j < c->first)
-                            rgb_step_span(1, src, prior, dst, &st, c->first, s->width, NULL, NULL, NULL);
-                        if (c->left) {
-                            b->left[x].r += st.a[0];
-                            b->left[x].g += st.a[1];
-                            b->left[x].b += st.a[2];
-                        }
-                        int n = c->limit - c->first;
-                        if (n > 0) {
-                            uint32_t sr, sg, sb;
-#if (defined(__AVX2__) || defined(__aarch64__)) && !defined(EMIPDF_SCALAR)
-                            rgb_sub_span_simd(src + (size_t)c->first * 3, dst ? dst + (size_t)c->first * 3 : NULL, n,
-                                              &st.a[0], &st.a[1], &st.a[2], &sr, &sg, &sb);
-                            st.j = c->limit;
-#else
-                            rgb_step_span(1, src, prior, dst, &st, c->limit, s->width, &sr, &sg, &sb);
-#endif
-                            b->mid[x].r += sr;
-                            b->mid[x].g += sg;
-                            b->mid[x].b += sb;
-                        }
-                        if (c->right) {
-                            size_t off = (size_t)c->limit * 3;
-                            st.a[0] = (Byte)(st.a[0] + src[off]);
-                            st.a[1] = (Byte)(st.a[1] + src[off + 1]);
-                            st.a[2] = (Byte)(st.a[2] + src[off + 2]);
-                            if (dst) {
-                                dst[off] = st.a[0];
-                                dst[off + 1] = st.a[1];
-                                dst[off + 2] = st.a[2];
-                            }
-                            b->right[x].r += st.a[0];
-                            b->right[x].g += st.a[1];
-                            b->right[x].b += st.a[2];
-                            st.j = c->limit + 1;
-                        }
-                    }
-                } else {
-                    for (int x = s->from; x < s->to; ++x) {
-                        const Footprint *c = &s->cols[x];
-                        if (st.j < c->first)
-                            rgb_step_span(kind, src, prior, dst, &st, c->first, s->width, NULL, NULL, NULL);
-                        if (c->left) {
-                            b->left[x].r += st.a[0];
-                            b->left[x].g += st.a[1];
-                            b->left[x].b += st.a[2];
-                        }
-                        uint32_t sr, sg, sb;
-                        rgb_step_span(kind, src, prior, dst, &st, c->limit, s->width, &sr, &sg, &sb);
-                        b->mid[x].r += sr;
-                        b->mid[x].g += sg;
-                        b->mid[x].b += sb;
-                        if (c->right) {
-                            rgb_step_span(kind, src, prior, dst, &st, c->limit + 1, s->width, NULL, NULL, NULL);
-                            b->right[x].r += st.a[0];
-                            b->right[x].g += st.a[1];
-                            b->right[x].b += st.a[2];
-                        }
-                    }
-                }
-            } else {
-                for (int x = s->from; x < s->to; ++x) {
-                    const Footprint *c = &s->cols[x];
-                    if (c->left) {
-                        if (st.j < c->first) gray_step_span(kind, src, prior, dst, &st, c->first, NULL);
-                        b->left[x].r += st.a[0];
-                    } else if (st.j < c->first) {
-                        gray_step_span(kind, src, prior, dst, &st, c->first, NULL);
-                    }
-                    uint32_t sg;
-                    gray_step_span(kind, src, prior, dst, &st, c->limit, &sg);
-                    b->mid[x].r += sg;
-                    if (c->right) {
-                        gray_step_span(kind, src, prior, dst, &st, c->limit + 1, NULL);
-                        b->right[x].r += st.a[0];
-                    }
-                }
-            }
-        } else {
-            double sx = s->sx;
-            if (s->comps == 3) {
-                for (int x = s->from; x < s->to; ++x) {
-                    const Footprint *c = &s->cols[x];
-                    double vr = 0, vg = 0, vb = 0;
-                    if (c->left) {
-                        if (st.j < c->first)
-                            rgb_step_span(kind, src, prior, dst, &st, c->first, s->width, NULL, NULL, NULL);
-                        vr += st.a[0] * c->left;
-                        vg += st.a[1] * c->left;
-                        vb += st.a[2] * c->left;
-                    } else if (st.j < c->first) {
-                        rgb_step_span(kind, src, prior, dst, &st, c->first, s->width, NULL, NULL, NULL);
-                    }
-                    uint32_t sr, sg, sb;
-                    rgb_step_span(kind, src, prior, dst, &st, c->limit, s->width, &sr, &sg, &sb);
-                    vr += sr * sx;
-                    vg += sg * sx;
-                    vb += sb * sx;
-                    if (c->right) {
-                        rgb_step_span(kind, src, prior, dst, &st, c->limit + 1, s->width, NULL, NULL, NULL);
-                        vr += st.a[0] * c->right;
-                        vg += st.a[1] * c->right;
-                        vb += st.a[2] * c->right;
-                    }
-                    s->horizontal[x] = (Color){vr, vg, vb};
-                }
-            } else {
-                for (int x = s->from; x < s->to; ++x) {
-                    const Footprint *c = &s->cols[x];
-                    double vg = 0;
-                    if (c->left) {
-                        if (st.j < c->first) gray_step_span(kind, src, prior, dst, &st, c->first, NULL);
-                        vg += st.a[0] * c->left;
-                    } else if (st.j < c->first) {
-                        gray_step_span(kind, src, prior, dst, &st, c->first, NULL);
-                    }
-                    uint32_t sg;
-                    gray_step_span(kind, src, prior, dst, &st, c->limit, &sg);
-                    vg += sg * sx;
-                    if (c->right) {
-                        gray_step_span(kind, src, prior, dst, &st, c->limit + 1, NULL);
-                        vg += st.a[0] * c->right;
-                    }
-                    s->horizontal[x] = (Color){vg, vg, vg};
-                }
-            }
-            double split = fmin(y + 1, bot);
-            distribute_row(s, y, split - top);
-            distribute_row(s, y + 1, bot - split);
-        }
-        if (dst && st.j < s->width) {
-            if (s->comps == 3) rgb_step_span(kind, src, prior, dst, &st, s->width, s->width, NULL, NULL, NULL);
-            else gray_step_span(kind, src, prior, dst, &st, s->width, NULL);
-        }
-    }
-
-    if (next_prev) *next_prev = need_dst ? (kind == 0 ? src : dst) : NULL;
-    return true;
-}
-
-static bool process_single_row(Image *s, const Byte *raw_row, bool need_dst)
-{
-    const Byte *np = NULL;
-    if (!process_row_at(s, s->row, raw_row, s->prev, s->cur_buf, &np, need_dst, true)) return false;
-    if (np == s->cur_buf) {
-        Byte *tmp = s->prev_buf;
-        s->prev_buf = s->cur_buf;
-        s->cur_buf = tmp;
-        s->prev = s->prev_buf;
-    } else {
-        s->prev = np;
-    }
-    ++s->row;
-    return true;
-}
-
+    uint64_t total = 0;
+    int i = 0;
 #if defined(__AVX2__) && !defined(EMIPDF_SCALAR)
-typedef struct {
-    int cur, end;
-    int which;
-    bool active;
-    const Byte *prev;
-} Strip;
+    while (i + 16 <= n) {
+        int end = n;
+        if (end - i > 65536) end = i + 65536;
+        __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+        for (; i + 16 <= end; i += 16) {
+            __m256i x0 = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(p + i)));
+            __m256i x1 = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(p + i + 8)));
+            a0 = _mm256_add_epi32(a0, x0);
+            a1 = _mm256_add_epi32(a1, x1);
+        }
+        __m256i sum = _mm256_add_epi32(a0, a1);
+        __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
+        uint32_t tmp[4];
+        _mm_storeu_si128((__m128i *)tmp, s128);
+        total += (uint64_t)tmp[0] + tmp[1] + tmp[2] + tmp[3];
+    }
+#elif defined(__aarch64__) && !defined(EMIPDF_SCALAR)
+    while (i + 16 <= n) {
+        int end = n;
+        if (end - i > 16384) end = i + 16384;
+        uint32x4_t a0 = vdupq_n_u32(0), a1 = vdupq_n_u32(0);
+        for (; i + 16 <= end; i += 16) {
+            a0 = vpadalq_u16(a0, vld1q_u16(p + i));
+            a1 = vpadalq_u16(a1, vld1q_u16(p + i + 8));
+        }
+        total += (uint64_t)vaddvq_u32(vaddq_u32(a0, a1));
+    }
+#endif
+    for (; i < n; ++i) total += p[i];
+    return total;
+}
 
-static bool process_chunk_multi(Image *s, const Byte *base, int count, bool tail_need)
+typedef enum { GRAYS, COLORS, DEEP_GRAYS, DEEP_COLORS, PLACES, DEEP_PLACES } SampleKind;
+
+static inline SampleKind sample_kind(const Image *s)
 {
-    enum { LANES = 4, POOL_SLOTS = 8 };
-    int start_row = s->row;
-    Strip st[POOL_SLOTS] = {0};
-    int scan = 0;
-    int active_count = 0;
-    bool tail_saved = false;
+    if (s->mode == SM_PLACES) return s->extra->pal_u8 ? PLACES : DEEP_PLACES;
+    if (s->mode == SM_DEEP) return s->comps == 3 ? DEEP_COLORS : DEEP_GRAYS;
+    return s->comps == 3 ? COLORS : GRAYS;
+}
 
-    for (;;) {
-        // Advance ring past all output rows strictly before the earliest active/unscanned row.
-        int min_r = scan;
-        for (int k = 0; k < POOL_SLOTS; ++k)
-            if (st[k].active && st[k].cur < min_r) min_r = st[k].cur;
-        if (min_r < count) {
-            double earliest = fmax(s->top + s->sy * (start_row + min_r), s->bounds.y0);
-            if (earliest < s->bounds.y1) advance_ring(s, (int)floor(earliest));
+// Adds up n samples of a row, or those of them that are seen.
+static inline __attribute__((always_inline)) void sum_samples(SampleKind kind, const StreamExtra *e, const void *row,
+                                                              const Byte *seen, int from, int n, Sum64 *to, uint64_t *count)
+{
+    const size_t at = (size_t)from * (kind == COLORS || kind == DEEP_COLORS ? 3 : 1);
+    const Byte *p = (const Byte *)row + at;
+    const uint16_t *q = (const uint16_t *)row + at;
+    uint64_t r = 0, g = 0, b = 0;
+    if (seen) {
+        for (int i = 0; i < n; ++i) {
+            const uint64_t k = seen[from + i], all = -k;
+            const uint16_t *deep = kind == DEEP_COLORS ? q + 3 * i : kind == DEEP_PLACES ? e->pal16[p[i]] : NULL;
+            const Byte *byte = kind == COLORS ? p + 3 * i : kind == PLACES ? e->pal8[p[i]] : NULL;
+            *count += k;
+            r += all & (kind == GRAYS ? p[i] : kind == DEEP_GRAYS ? q[i] : byte ? byte[0] : deep[0]);
+            if (kind == GRAYS || kind == DEEP_GRAYS) continue;
+            g += all & (byte ? byte[1] : deep[1]);
+            b += all & (byte ? byte[2] : deep[2]);
         }
-
-        // Refill empty pool slots with independent strips (starting at filter 0 or 1).
-        while (active_count < POOL_SLOTS && scan < count) {
-            int s_start = scan;
-            Byte first_fk = base[(size_t)s_start * s->bytes];
-            if (first_fk > 4) return false;
-            int s_end = scan + 1;
-            int max_y = last_row_of(s, start_row + scan);
-            bool has_dep = (first_fk == 3 || first_fk == 4);
-            while (s_end < count) {
-                Byte fk = base[(size_t)s_end * s->bytes];
-                if (fk > 4) return false;
-                if (fk <= 1) break;
-                if (fk == 3 || fk == 4) has_dep = true;
-                int ry = last_row_of(s, start_row + s_end);
-                if (ry > max_y) max_y = ry;
-                ++s_end;
-            }
-            if (max_y >= s->ring_base + s->ring_count) {
-                if (active_count > 0) break;
-                // Single strip spans more output rows than the ring: run sequentially.
-                s->row = start_row + s_start;
-                for (int r = s_start; r < s_end; ++r) {
-                    bool need = (r + 1 < count) ? (base[(size_t)(r + 1) * s->bytes] >= 2) : tail_need;
-                    if (!process_single_row(s, base + (size_t)r * s->bytes, need)) return false;
-                }
-                scan = s_end;
-                continue;
-            }
-            // Standalone None/Sub row with no dependent followers needs no pool slot.
-            if (!has_dep && s_end == s_start + 1 && s_end < count && first_fk <= 1) {
-                const Byte *np = NULL;
-                if (!process_row_at(s, start_row + s_start, base + (size_t)s_start * s->bytes, NULL, NULL, &np, false,
-                                    false))
-                    return false;
-                scan = s_end;
-                continue;
-            }
-            int slot = -1;
-            for (int k = 0; k < POOL_SLOTS; ++k) {
-                if (!st[k].active) {
-                    slot = k;
-                    break;
-                }
-            }
-            st[slot].cur = s_start;
-            st[slot].end = s_end;
-            st[slot].which = 0;
-            st[slot].active = true;
-            st[slot].prev = (s_start == 0) ? s->prev : NULL;
-            ++active_count;
-            scan = s_end;
+    } else if (kind == GRAYS) {
+        for (int part; n > 0; n -= part, p += part) {
+            uint32_t sum = 0;
+            part = n < 1 << 24 ? n : 1 << 24;
+            for (int i = 0; i < part; ++i) sum += p[i];
+            r += sum;
         }
-
-        if (active_count == 0) {
-            if (scan >= count) break;
-            continue;
+    } else if (kind == COLORS) {
+        uint32_t sum[3] = {0};
+#if (defined(__AVX2__) || defined(__aarch64__)) && !defined(EMIPDF_SCALAR)
+        if (n >= 6) rgb_none_sum_simd(p, n, sum, sum + 1, sum + 2);
+        else
+#endif
+            for (int i = 0; i < n; ++i, p += 3) {
+                sum[0] += p[0];
+                sum[1] += p[1];
+                sum[2] += p[2];
+            }
+        r = sum[0];
+        g = sum[1];
+        b = sum[2];
+    } else if (kind == DEEP_GRAYS) {
+        if (n >= 16) r = u16_gray_sum_simd(q, n);
+        else
+            for (int i = 0; i < n; ++i) r += q[i];
+    } else if (kind == DEEP_COLORS) {
+        for (int i = 0; i < n; ++i, q += 3) {
+            r += q[0];
+            g += q[1];
+            b += q[2];
         }
-
-        // Drain non-pairable rows (0, 1, 2, row 0, clipped, boundary) from active strips.
-        bool freed_any = false;
-        int ready_kind[POOL_SLOTS] = {0}, ready_y[POOL_SLOTS] = {0};
-        for (int k = 0; k < POOL_SLOTS; ++k) {
-            if (!st[k].active) continue;
-            while (st[k].cur < st[k].end) {
-                int r = st[k].cur;
-                const Byte *raw_row = base + (size_t)r * s->bytes;
-                int fk = raw_row[0];
-                if (fk > 4) return false;
-                int y = 0;
-                if ((fk == 3 || fk == 4) && (start_row + r > 0) && st[k].prev &&
-                    row_is_complete(s, start_row + r, &y)) {
-                    ready_kind[k] = fk;
-                    ready_y[k] = y;
-                    break;
-                }
-                bool need = (r + 1 < st[k].end) ? true : (r + 1 == count && tail_need);
-                Byte *dst_b = s->strip_buf[k][st[k].which];
-                const Byte *np = NULL;
-                if (!process_row_at(s, start_row + r, raw_row, st[k].prev, dst_b, &np, need, false)) return false;
-                if (np == dst_b) st[k].which ^= 1;
-                st[k].prev = np;
-                ++st[k].cur;
-            }
-            if (st[k].cur == st[k].end) {
-                if (st[k].end == count && tail_need && st[k].prev) {
-                    memcpy(s->cur_buf, st[k].prev, s->row_bytes);
-                    tail_saved = true;
-                }
-                st[k].active = false;
-                --active_count;
-                freed_any = true;
-            }
+    } else if (kind == PLACES) {
+        // Three sums of 20 bits in one number, which so many samples cannot fill.
+        for (int part; n > 0; n -= part, p += part) {
+            part = n < 4000 ? n : 4000;
+            uint64_t sum[4] = {0};
+            int i = 0;
+            for (; i + 4 <= part; i += 4)
+                for (int k = 0; k < 4; ++k) sum[k] += e->pal64[p[i + k]];
+            for (; i < part; ++i) sum[0] += e->pal64[p[i]];
+            sum[0] += sum[1] + sum[2] + sum[3];
+            r += sum[0] >> 40;
+            g += sum[0] >> 20 & 0xFFFFF;
+            b += sum[0] & 0xFFFFF;
         }
-        // Immediately refill freed slots before pairing so the pigeonhole pool stays full.
-        if (freed_any && scan < count) continue;
-        if (active_count == 0) continue;
-
-        // Pick a filter (4 or 3) with at least LANES parked strips; choose the LANES earliest ones.
-        int c3 = 0, c4 = 0, min3 = count, min4 = count;
-        for (int k = 0; k < POOL_SLOTS; ++k) {
-            if (ready_kind[k] == 4) {
-                ++c4;
-                if (st[k].cur < min4) min4 = st[k].cur;
-            } else if (ready_kind[k] == 3) {
-                ++c3;
-                if (st[k].cur < min3) min3 = st[k].cur;
-            }
-        }
-        int chosen = 0;
-        if (c4 >= LANES && c3 >= LANES) chosen = (min4 <= min3) ? 4 : 3;
-        else if (c4 >= LANES) chosen = 4;
-        else if (c3 >= LANES) chosen = 3;
-
-        if (chosen) {
-            int idx[LANES];
-            bool picked[POOL_SLOTS] = {0};
-            for (int l = 0; l < LANES; ++l) {
-                int best = -1;
-                for (int k = 0; k < POOL_SLOTS; ++k) {
-                    if (ready_kind[k] == chosen && !picked[k]) {
-                        if (best < 0 || st[k].cur < st[best].cur) best = k;
-                    }
-                }
-                idx[l] = best;
-                picked[best] = true;
-            }
-            const Byte *srcs[LANES], *priors[LANES];
-            Byte *dsts[LANES];
-            Band *bands[LANES];
-            for (int l = 0; l < LANES; ++l) {
-                int k = idx[l];
-                int r = st[k].cur;
-                bool need = (r + 1 < st[k].end) ? true : (r + 1 == count && tail_need);
-                srcs[l] = base + (size_t)r * s->bytes + 1;
-                priors[l] = st[k].prev;
-                dsts[l] = need ? s->strip_buf[k][st[k].which] : NULL;
-                bands[l] = &s->ring[ready_y[k] % s->ring_count];
-            }
-            process_4rows_avx2(s, chosen, srcs, priors, dsts, bands);
-            for (int l = 0; l < LANES; ++l) {
-                int k = idx[l];
-                if (dsts[l]) {
-                    st[k].prev = dsts[l];
-                    st[k].which ^= 1;
-                } else {
-                    st[k].prev = NULL;
-                }
-                ++st[k].cur;
-                if (st[k].cur == st[k].end) {
-                    if (st[k].end == count && tail_need && st[k].prev) {
-                        memcpy(s->cur_buf, st[k].prev, s->row_bytes);
-                        tail_saved = true;
-                    }
-                    st[k].active = false;
-                    --active_count;
-                }
-            }
-        } else {
-            // Fewer than LANES parked on either filter: advance the earliest active strip.
-            int best = -1;
-            for (int k = 0; k < POOL_SLOTS; ++k) {
-                if (st[k].active && (best < 0 || st[k].cur < st[best].cur)) best = k;
-            }
-            int r = st[best].cur;
-            bool need = (r + 1 < st[best].end) ? true : (r + 1 == count && tail_need);
-            Byte *dst_b = s->strip_buf[best][st[best].which];
-            const Byte *np = NULL;
-            if (!process_row_at(s, start_row + r, base + (size_t)r * s->bytes, st[best].prev, dst_b, &np, need, false))
-                return false;
-            if (np == dst_b) st[best].which ^= 1;
-            st[best].prev = np;
-            ++st[best].cur;
-            if (st[best].cur == st[best].end) {
-                if (st[best].end == count && tail_need && st[best].prev) {
-                    memcpy(s->cur_buf, st[best].prev, s->row_bytes);
-                    tail_saved = true;
-                }
-                st[best].active = false;
-                --active_count;
-            }
+    } else {
+        for (int i = 0; i < n; ++i) {
+            const uint16_t *v = e->pal16[p[i]];
+            r += v[0];
+            g += v[1];
+            b += v[2];
         }
     }
+    to->r += r;
+    to->g += g;
+    to->b += b;
+}
 
-    if (tail_saved) {
-        Byte *tmp = s->prev_buf;
-        s->prev_buf = s->cur_buf;
-        s->cur_buf = tmp;
-        s->prev = s->prev_buf;
-    } else if (!tail_need) {
-        s->prev = NULL;
+// Adds a row, or so much of the height of one, to row y of the page.
+static void share_band(Image *s, const Band *from, int y, double height)
+{
+    if (height <= 0 || y < 0 || y >= s->rows_count) return;
+    Band *to = &s->ring[y % s->ring_count];
+    const double scaled = height * s->sample_scale;
+    to->active = true;
+    for (int x = s->from; x < s->to; ++x) {
+        const Footprint *c = &s->cols[x];
+        const Sum64 *left = &from->left[x], *mid = &from->mid[x], *right = &from->right[x];
+        to->vert[x].r += ((double)left->r * c->left + (double)mid->r * s->sx + (double)right->r * c->right) * scaled;
+        if (s->comps == 3) {
+            to->vert[x].g += ((double)left->g * c->left + (double)mid->g * s->sx + (double)right->g * c->right) * scaled;
+            to->vert[x].b += ((double)left->b * c->left + (double)mid->b * s->sx + (double)right->b * c->right) * scaled;
+        }
+        if (from->cov_mid)
+            to->cov_vert[x] += ((double)from->cov_left[x] * c->left + (double)from->cov_mid[x] * s->sx +
+                                (double)from->cov_right[x] * c->right) * height;
     }
-    s->row = start_row + count;
+}
+
+static inline __attribute__((always_inline)) void sum_columns_of(SampleKind kind, const Image *s, const void *row,
+                                                                 const Byte *seen, Band *b)
+{
+    const StreamExtra *e = s->extra;
+    for (int x = s->from; x < s->to; ++x) {
+        const Footprint *c = &s->cols[x];
+        if (c->left) sum_samples(kind, e, row, seen, c->first - 1, 1, b->left + x, seen ? b->cov_left + x : NULL);
+        if (c->limit > c->first)
+            sum_samples(kind, e, row, seen, c->first, c->limit - c->first, b->mid + x, seen ? b->cov_mid + x : NULL);
+        if (c->right) sum_samples(kind, e, row, seen, c->limit, 1, b->right + x, seen ? b->cov_right + x : NULL);
+    }
+}
+
+// Adds row r of the picture to the one or two rows of the page in which it lies.
+static bool sum_row(Image *s, int r, const void *row, bool may_advance_ring)
+{
+    if (r >= s->height) return false;
+    const double start = s->top + s->sy * r, end = s->top + s->sy * (r + 1);
+    const double top = fmax(start, s->bounds.y0), bottom = fmin(end, s->bounds.y1);
+    if (bottom <= top) return true;
+    const int y = (int)floor(top);
+    if (may_advance_ring) advance_ring(s, y);
+    const bool complete = start >= s->bounds.y0 && end <= s->bounds.y1 && end <= y + 1;
+    Band *b = complete ? &s->ring[y % s->ring_count] : &s->split;
+    const Byte *seen = s->has_ckey ? s->seen : NULL;
+    b->active = true;
+#define ADD(kind)                                                   \
+    case kind:                                                      \
+        if (seen) sum_columns_of(kind, s, row, seen, b);            \
+        else sum_columns_of(kind, s, row, NULL, b);                 \
+        break
+    switch (sample_kind(s)) {
+        ADD(GRAYS);
+#if defined(__aarch64__) && !defined(EMIPDF_SCALAR)
+    case COLORS:
+        if (seen) sum_columns_of(COLORS, s, row, seen, b);
+        else add_columns(s, b, row);
+        break;
+#else
+        ADD(COLORS);
+#endif
+        ADD(DEEP_GRAYS);
+        ADD(DEEP_COLORS);
+        ADD(PLACES);
+        ADD(DEEP_PLACES);
+    }
+#undef ADD
+    if (!complete) {
+        const double split = fmin(y + 1, bottom);
+        share_band(s, b, y, split - top);
+        share_band(s, b, y + 1, bottom - split);
+        clear_band(s, b);
+    }
     return true;
 }
-#endif
-
-// =========================================================================
-// General streaming row unfiltering & reduction (Indexed, 16-bit, sub-8,
-// TIFF Predictor 2, CMYK8, ICC8) — AVX2 + AArch64 NEON + scalar
-// =========================================================================
 
 static void tiff16_gray_unfilter(const Byte *restrict src, uint16_t *restrict dst, int w)
 {
@@ -3442,43 +875,6 @@ static void bswap16_row(const Byte *restrict src, uint16_t *restrict dst, int co
     for (; i < count; ++i) dst[i] = (uint16_t)(((unsigned)src[2 * i] << 8) | src[2 * i + 1]);
 }
 
-static uint64_t u16_gray_sum_simd(const uint16_t *p, int n)
-{
-    uint64_t total = 0;
-    int i = 0;
-#if defined(__AVX2__) && !defined(EMIPDF_SCALAR)
-    while (i + 16 <= n) {
-        int end = n;
-        if (end - i > 65536) end = i + 65536;
-        __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
-        for (; i + 16 <= end; i += 16) {
-            __m256i x0 = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(p + i)));
-            __m256i x1 = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(p + i + 8)));
-            a0 = _mm256_add_epi32(a0, x0);
-            a1 = _mm256_add_epi32(a1, x1);
-        }
-        __m256i sum = _mm256_add_epi32(a0, a1);
-        __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
-        uint32_t tmp[4];
-        _mm_storeu_si128((__m128i *)tmp, s128);
-        total += (uint64_t)tmp[0] + tmp[1] + tmp[2] + tmp[3];
-    }
-#elif defined(__aarch64__) && !defined(EMIPDF_SCALAR)
-    while (i + 16 <= n) {
-        int end = n;
-        if (end - i > 16384) end = i + 16384;
-        uint32x4_t a0 = vdupq_n_u32(0), a1 = vdupq_n_u32(0);
-        for (; i + 16 <= end; i += 16) {
-            a0 = vpadalq_u16(a0, vld1q_u16(p + i));
-            a1 = vpadalq_u16(a1, vld1q_u16(p + i + 8));
-        }
-        total += (uint64_t)vaddvq_u32(vaddq_u32(a0, a1));
-    }
-#endif
-    for (; i < n; ++i) total += p[i];
-    return total;
-}
-
 static void tiff8_unfilter(const Byte *restrict src, Byte *restrict dst, int w, int comps)
 {
     if (comps == 1) {
@@ -3512,45 +908,30 @@ static void tiff8_unfilter(const Byte *restrict src, Byte *restrict dst, int w, 
     }
 }
 
+// Samples of 1, 2 or 4 bits as bytes, times a factor.
 static void unpack_sub8_row(const Byte *restrict src, Byte *restrict dst, int count, int bpc, unsigned mult)
 {
-    int i = 0;
-    if (bpc == 4) {
-        for (; i + 2 <= count; i += 2) {
-            Byte v = src[i >> 1];
-            dst[i] = (Byte)((v >> 4) * mult);
-            dst[i + 1] = (Byte)((v & 15u) * mult);
+    const size_t n = (size_t)count, bits = (size_t)bpc, each = 8 / bits, whole = n / each;
+    const Byte k = (Byte)mult;
+    if (bpc == 4)
+        for (size_t i = 0; i < whole; ++i) {
+            dst[2 * i] = (Byte)((src[i] >> 4) * k);
+            dst[2 * i + 1] = (Byte)((src[i] & 15) * k);
         }
-        if (i < count) dst[i] = (Byte)((src[i >> 1] >> 4) * mult);
-    } else if (bpc == 2) {
-        for (; i + 4 <= count; i += 4) {
-            Byte v = src[i >> 2];
-            dst[i] = (Byte)(((v >> 6) & 3u) * mult);
-            dst[i + 1] = (Byte)(((v >> 4) & 3u) * mult);
-            dst[i + 2] = (Byte)(((v >> 2) & 3u) * mult);
-            dst[i + 3] = (Byte)((v & 3u) * mult);
+    else if (bpc == 2)
+        for (size_t i = 0; i < whole; ++i) {
+            dst[4 * i] = (Byte)((src[i] >> 6) * k);
+            dst[4 * i + 1] = (Byte)((src[i] >> 4 & 3) * k);
+            dst[4 * i + 2] = (Byte)((src[i] >> 2 & 3) * k);
+            dst[4 * i + 3] = (Byte)((src[i] & 3) * k);
         }
-        for (; i < count; ++i) {
-            int sh = 6 - 2 * (i & 3);
-            dst[i] = (Byte)(((src[i >> 2] >> sh) & 3u) * mult);
+    else
+        for (size_t i = 0; i < whole; ++i) {
+            // Copies of the byte, each nine bits further, have one of its bits each at the top of a byte.
+            const uint64_t v = (src[i] * 0x8040201008040201 >> 7 & 0x0101010101010101) * k;
+            memcpy(dst + 8 * i, &v, 8);
         }
-    } else {
-        for (; i + 8 <= count; i += 8) {
-            Byte v = src[i >> 3];
-            dst[i] = (Byte)(((v >> 7) & 1u) * mult);
-            dst[i + 1] = (Byte)(((v >> 6) & 1u) * mult);
-            dst[i + 2] = (Byte)(((v >> 5) & 1u) * mult);
-            dst[i + 3] = (Byte)(((v >> 4) & 1u) * mult);
-            dst[i + 4] = (Byte)(((v >> 3) & 1u) * mult);
-            dst[i + 5] = (Byte)(((v >> 2) & 1u) * mult);
-            dst[i + 6] = (Byte)(((v >> 1) & 1u) * mult);
-            dst[i + 7] = (Byte)((v & 1u) * mult);
-        }
-        for (; i < count; ++i) {
-            int sh = 7 - (i & 7);
-            dst[i] = (Byte)(((src[i >> 3] >> sh) & 1u) * mult);
-        }
-    }
+    for (size_t i = whole * each; i < n; ++i) dst[i] = (Byte)((src[whole] >> (8 - bits * (i % each + 1)) & ((1 << bits) - 1)) * k);
 }
 
 static void tiff_sub8_unfilter_unpack(const Byte *restrict src, Byte *restrict dst, int w, int comps, int bpc,
@@ -3571,686 +952,236 @@ static void tiff_sub8_unfilter_unpack(const Byte *restrict src, Byte *restrict d
     }
 }
 
-static bool reduce_row_indexed(Image *s, int row_idx, const Byte *src)
+// Which pixels of a row have a sample that the key does not hide.
+static void mark_seen(const Image *s, const void *row, Byte *seen)
 {
-    if (row_idx >= s->height) return false;
-    double r0 = s->top + s->sy * row_idx;
-    double r1 = s->top + s->sy * (row_idx + 1);
-    double top = fmax(r0, s->bounds.y0);
-    double bot = fmin(r1, s->bounds.y1);
-    if (bot <= top) return true;
+    const int n = s->raw_comps, *key = s->extra->key;
+    memset(seen, 0, (size_t)s->width);
+    for (int c = 0; c < n; ++c) {
+        const int low = key[2 * c], high = key[2 * c + 1];
+        const Byte *byte = (const Byte *)row + c;
+        const uint16_t *deep = (const uint16_t *)row + c;
+        if (s->bpc == 16)
+            for (int x = 0; x < s->width; ++x) seen[x] |= deep[x * n] < low || deep[x * n] > high;
+        else
+            for (int x = 0; x < s->width; ++x) seen[x] |= byte[x * n] < low || byte[x * n] > high;
+    }
+}
 
-    int y = (int)floor(top);
+// Undoes the predictor of TIFF, and gives the samples that it has unpacked while doing so.
+static const void *undo_differences(Image *s, const Byte **raw, unsigned scale)
+{
+    const int n = s->raw_comps;
+    if (s->bpc < 8 && n <= 4) {
+        tiff_sub8_unfilter_unpack(*raw, s->unpack_buf, s->width, n, s->bpc, scale);
+        return s->unpack_buf;
+    }
+    if (s->bpc == 16 && (n == 1 || n == 3)) {
+        if (n == 1) tiff16_gray_unfilter(*raw, s->u16_buf, s->width);
+        else tiff16_rgb_unfilter(*raw, s->u16_buf, s->width);
+        return s->u16_buf;
+    }
+    if (s->bpc == 8 && (n == 1 || n == 3 || n == 4)) tiff8_unfilter(*raw, s->cur_buf, s->width, n);
+    else {
+        Buffer row = {.data = memcpy(s->cur_buf, *raw, s->row_bytes), .len = s->row_bytes};
+        (void)tiff_rows(&row, (size_t)s->width, (size_t)n, (unsigned)s->bpc);
+    }
+    *raw = s->cur_buf;
+    return NULL;
+}
+
+static int pixel_bytes(const Image *s) { return (s->raw_comps * s->bpc + 7) / 8; }
+
+// The next row without its PNG predictor, or NULL if there is something wrong. Some rows are restored at once,
+// where they lie.
+static const Byte *plain_row(Image *s, const Byte *raw)
+{
+    if (s->row >= s->height) return NULL;
+    if (!s->filter) return raw;
+    if (!s->restored) {
+        const int some = s->bytes < 8192 ? (int)(65536 / s->bytes) : 8, n = s->left < some ? s->left : some;
+        if (raw[0] > 1 && s->row && !s->prev) return NULL;
+        if (!predict_rows((Byte *)raw, s->bytes, (size_t)n, s->row ? s->prev : NULL, s->row_bytes, pixel_bytes(s))) return NULL;
+        s->restored = n;
+    }
+    --s->restored;
+    --s->left;
+    return s->prev = raw + 1;
+}
+
+// The samples of a plain row as grays, colours or places in a palette: 16 bits or a byte for each.
+static const void *row_samples(Image *s, const Byte *raw)
+{
+    const StreamExtra *e = s->extra;
+    const int count = s->width * s->raw_comps;
+    const unsigned scale = s->bpc < 8 && s->mode != SM_PLACES ? 255u / ((1u << s->bpc) - 1u) : 1;
+    const void *row = s->pred == 2 ? undo_differences(s, &raw, scale) : NULL;
+    if (row) {
+    } else if (s->bpc == 16) {
+        bswap16_row(raw, s->u16_buf, count);
+        row = s->u16_buf;
+    } else if (s->bpc < 8) {
+        unpack_sub8_row(raw, s->unpack_buf, count, s->bpc, scale);
+        row = s->unpack_buf;
+    } else row = raw;
+    if (s->has_ckey) mark_seen(s, row, s->seen);
+    if (e && e->grid) {
+        codec_grid_row(e->grid, row, s->bpc == 16, s->width, s->color_buf);
+        return s->color_buf;
+    }
+    if (!s->is_cmyk && !s->icc) return row;
+    if (s->bpc == 16) {
+        for (int i = 0; i < count; ++i) s->unpack_buf[i] = (Byte)((s->u16_buf[i] + 128) / 257);
+        row = s->unpack_buf;
+    }
+    if (s->is_cmyk) codec_cmyk_row_u8(e->press, row, s->unpack_buf, s->width, e->has_cmyk_lut ? e->cmyk_lut : NULL);
+    else {
+        if (row == raw) memcpy(s->unpack_buf, raw, s->row_bytes);
+        codec_icc_apply_u8_inplace(s->icc, s->unpack_buf, s->width);
+    }
+    return s->unpack_buf;
+}
+
+static bool process_general_row(Image *s, const Byte *raw)
+{
+    const Byte *row = plain_row(s, raw);
+    if (!row || (first_row_of(s, s->row) >= 0 && !sum_row(s, s->row, row_samples(s, row), true))) return false;
+    ++s->row;
+    return true;
+}
+
+// How many of the next rows, count at most, lie in row y of the page and in no other.
+static int rows_within(const Image *s, int y, int count)
+{
+    const double top = fmax(y, s->bounds.y0), end = fmin(y + 1, s->bounds.y1);
+    if (s->top + s->sy * s->row < top) return 0;
+    int n = (int)fmin(count, fmax(0, floor((end - s->top) / s->sy - s->row) + 1));
+    while (n && s->top + s->sy * (s->row + n) > end) --n;
+    return n;
+}
+
+// Rows that lie in the same row of the page are first added down, each sample for itself, and their sums then
+// shared out once. Those of bytes have 16 bits, but not if the rows are short: then more of them count more.
+enum { SHORT_ROW = 128, LOW_ROWS = 257, WIDE_ROWS = 65537 };
+
+static bool wide_pile(const Image *s) { return s->mode == SM_DEEP || s->row_bytes <= SHORT_ROW; }
+
+// A palette gives the sums of whole rows faster.
+static bool has_pile(const Image *s)
+{ return !s->has_ckey && (s->mode != SM_PLACES || s->row_bytes <= SHORT_ROW); }
+
+static size_t pile_size(const Image *s)
+{ return has_pile(s) ? (size_t)s->width * (size_t)s->comps * (wide_pile(s) ? sizeof(uint32_t) : sizeof(uint16_t)) : 0; }
+
+static void lay_on_pile(const Image *s, const void *row)
+{
+    const size_t n = (size_t)s->width * (size_t)s->comps;
+    const Byte *restrict byte = row;
+    const uint16_t *restrict deep = row;
+    uint16_t *restrict low = s->pile;
+    uint32_t *restrict wide = s->pile;
+    if (!wide_pile(s))
+        for (size_t i = 0; i < n; ++i) low[i] = (uint16_t)(low[i] + byte[i]);
+    else if (s->mode == SM_DEEP)
+        for (size_t i = 0; i < n; ++i) wide[i] += deep[i];
+    else if (s->mode != SM_PLACES)
+        for (size_t i = 0; i < n; ++i) wide[i] += byte[i];
+    else
+        for (size_t i = 0; i < n; ++i)
+            wide[i] += s->extra->pal_u8 ? s->extra->pal8[byte[i / 3]][i % 3] : s->extra->pal16[byte[i / 3]][i % 3];
+}
+
+// Adds the pixels from one to another of the pile.
+static inline __attribute__((always_inline)) void take_from_pile(Sum64 *to, const void *pile, int from, int till, bool is_wide,
+                                                                 int comps)
+{
+    const uint16_t *low = (const uint16_t *)pile + (ptrdiff_t)from * comps;
+    const uint32_t *wide = (const uint32_t *)pile + (ptrdiff_t)from * comps;
+    uint64_t r = 0, g = 0, b = 0;
+    for (int i = from; i < till; ++i, low += comps, wide += comps) {
+        r += is_wide ? wide[0] : low[0];
+        if (comps == 1) continue;
+        g += is_wide ? wide[1] : low[1];
+        b += is_wide ? wide[2] : low[2];
+    }
+    to->r += r;
+    to->g += g;
+    to->b += b;
+}
+
+static inline __attribute__((always_inline)) void share_pile(const Image *s, Band *b, bool is_wide, int comps)
+{
+    for (int x = s->from; x < s->to; ++x) {
+        const Footprint *c = &s->cols[x];
+        take_from_pile(&b->mid[x], s->pile, c->first, c->limit, is_wide, comps);
+        if (c->left) take_from_pile(&b->left[x], s->pile, c->first - 1, c->first, is_wide, comps);
+        if (c->right) take_from_pile(&b->right[x], s->pile, c->limit, c->limit + 1, is_wide, comps);
+    }
+}
+
+// There are 256 rows of a byte. Many of them are counted, and only then looked at.
+static bool count_on_pile(Image *s, const Byte *raw, int count)
+{
+    uint32_t times[256] = {0}, *pile = s->pile, sums[24] = {0};
+    const int n = s->width * s->comps;
+    for (int r = 0; r < count; ++r, raw += s->bytes, ++s->row) {
+        const Byte *row = plain_row(s, raw);
+        if (!row) return false;
+        ++times[*row];
+    }
+    for (int v = 0; v < 256; ++v) {
+        if (!times[v]) continue;
+        memset(pile, 0, pile_size(s));
+        lay_on_pile(s, row_samples(s, &(Byte){(Byte)v}));
+        for (int i = 0; i < n; ++i) sums[i] += times[v] * pile[i];
+    }
+    memcpy(pile, sums, pile_size(s));
+    return true;
+}
+
+// Adds up the next rows, which lie in row y of the page and in no other.
+static bool add_pile(Image *s, const Byte *raw, int count, int y)
+{
+    if (s->row_bytes == 1 && count > 256) {
+        if (!count_on_pile(s, raw, count)) return false;
+    } else {
+        memset(s->pile, 0, pile_size(s));
+        for (int r = 0; r < count; ++r, raw += s->bytes, ++s->row) {
+            const Byte *row = plain_row(s, raw);
+            if (!row) return false;
+            lay_on_pile(s, row_samples(s, row));
+        }
+    }
     advance_ring(s, y);
-    bool complete = (r0 >= s->bounds.y0) && (r1 <= s->bounds.y1) && (r1 <= y + 1);
-    const Footprint *cols = s->cols;
-    int from = s->from, to = s->to;
-    const StreamExtra *ex = s->extra;
+    Band *b = &s->ring[y % s->ring_count];
+    b->active = true;
+    if (s->comps == 1) wide_pile(s) ? share_pile(s, b, true, 1) : share_pile(s, b, false, 1);
+    else wide_pile(s) ? share_pile(s, b, true, 3) : share_pile(s, b, false, 3);
+    return true;
+}
 
-    if (ex->pal_u8) {
-        const uint64_t *pal64 = ex->pal64;
-        const Byte(*pal8)[3] = ex->pal8;
-        if (complete) {
-            Band *b = &s->ring[y % s->ring_count];
-            b->active = true;
-            Sum64 *mid = b->mid, *left = b->left, *right = b->right;
-            for (int x = from; x < to; ++x) {
-                const Footprint *c = &cols[x];
-                int first = c->first, limit = c->limit;
-                const Byte *p = src + first;
-                if (c->left) {
-                    const Byte *q = pal8[p[-1]];
-                    left[x].r += q[0];
-                    left[x].g += q[1];
-                    left[x].b += q[2];
-                }
-                int rem = limit - first;
-                if (rem > 0) {
-                    uint64_t sr = 0, sg = 0, sb = 0;
-                    while (rem > 0) {
-                        int ch = rem > 4000 ? 4000 : rem;
-                        uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-                        int k = 0;
-                        for (; k + 4 <= ch; k += 4) {
-                            a0 += pal64[p[k]];
-                            a1 += pal64[p[k + 1]];
-                            a2 += pal64[p[k + 2]];
-                            a3 += pal64[p[k + 3]];
-                        }
-                        uint64_t acc = a0 + a1 + a2 + a3;
-                        for (; k < ch; ++k) acc += pal64[p[k]];
-                        sr += acc >> 40;
-                        sg += (acc >> 20) & 0xFFFFFu;
-                        sb += acc & 0xFFFFFu;
-                        p += ch;
-                        rem -= ch;
-                    }
-                    mid[x].r += sr;
-                    mid[x].g += sg;
-                    mid[x].b += sb;
-                }
-                if (c->right) {
-                    const Byte *q = pal8[p[0]];
-                    right[x].r += q[0];
-                    right[x].g += q[1];
-                    right[x].b += q[2];
-                }
-            }
-        } else {
-            double split = fmin(y + 1, bot);
-            double h0 = split - top, h1 = bot - split;
-            Band *b0 = (h0 > 0 && y >= 0 && y < s->rows_count) ? &s->ring[y % s->ring_count] : NULL;
-            Band *b1 = (h1 > 0 && y + 1 >= 0 && y + 1 < s->rows_count) ? &s->ring[(y + 1) % s->ring_count] : NULL;
-            if (b0) b0->active = true;
-            if (b1) b1->active = true;
-            Color *v0 = b0 ? b0->vert : NULL;
-            Color *v1 = b1 ? b1->vert : NULL;
-            double sx = s->sx;
-            for (int x = from; x < to; ++x) {
-                const Footprint *c = &cols[x];
-                int first = c->first, limit = c->limit;
-                const Byte *p = src + first;
-                double vr = 0, vg = 0, vb = 0;
-                if (c->left) {
-                    const Byte *q = pal8[p[-1]];
-                    vr += q[0] * c->left;
-                    vg += q[1] * c->left;
-                    vb += q[2] * c->left;
-                }
-                int rem = limit - first;
-                if (rem > 0) {
-                    uint64_t sr = 0, sg = 0, sb = 0;
-                    while (rem > 0) {
-                        int ch = rem > 4000 ? 4000 : rem;
-                        uint64_t acc = 0;
-                        for (int k = 0; k < ch; ++k) acc += pal64[p[k]];
-                        sr += acc >> 40;
-                        sg += (acc >> 20) & 0xFFFFFu;
-                        sb += acc & 0xFFFFFu;
-                        p += ch;
-                        rem -= ch;
-                    }
-                    vr += (double)sr * sx;
-                    vg += (double)sg * sx;
-                    vb += (double)sb * sx;
-                }
-                if (c->right) {
-                    const Byte *q = pal8[p[0]];
-                    vr += q[0] * c->right;
-                    vg += q[1] * c->right;
-                    vb += q[2] * c->right;
-                }
-                if (v0) {
-                    v0[x].r += vr * h0;
-                    v0[x].g += vg * h0;
-                    v0[x].b += vb * h0;
-                }
-                if (v1) {
-                    v1[x].r += vr * h1;
-                    v1[x].g += vg * h1;
-                    v1[x].b += vb * h1;
-                }
-            }
-        }
-    } else {
-        const uint16_t (*pal16)[3] = ex->pal16;
-        if (complete) {
-            Band *b = &s->ring[y % s->ring_count];
-            b->active = true;
-            Sum64 *mid = b->mid, *left = b->left, *right = b->right;
-            for (int x = from; x < to; ++x) {
-                const Footprint *c = &cols[x];
-                int first = c->first, limit = c->limit;
-                const Byte *p = src + first;
-                if (c->left) {
-                    const uint16_t *q = pal16[p[-1]];
-                    left[x].r += q[0];
-                    left[x].g += q[1];
-                    left[x].b += q[2];
-                }
-                int n = limit - first;
-                if (n > 0) {
-                    uint64_t sr = 0, sg = 0, sb = 0;
-                    for (int k = 0; k < n; ++k) {
-                        const uint16_t *q = pal16[p[k]];
-                        sr += q[0];
-                        sg += q[1];
-                        sb += q[2];
-                    }
-                    mid[x].r += sr;
-                    mid[x].g += sg;
-                    mid[x].b += sb;
-                    p += n;
-                }
-                if (c->right) {
-                    const uint16_t *q = pal16[p[0]];
-                    right[x].r += q[0];
-                    right[x].g += q[1];
-                    right[x].b += q[2];
-                }
-            }
-        } else {
-            double split = fmin(y + 1, bot);
-            double sc = s->sample_scale;
-            double h0 = (split - top) * sc, h1 = (bot - split) * sc;
-            Band *b0 = (h0 > 0 && y >= 0 && y < s->rows_count) ? &s->ring[y % s->ring_count] : NULL;
-            Band *b1 = (h1 > 0 && y + 1 >= 0 && y + 1 < s->rows_count) ? &s->ring[(y + 1) % s->ring_count] : NULL;
-            if (b0) b0->active = true;
-            if (b1) b1->active = true;
-            Color *v0 = b0 ? b0->vert : NULL;
-            Color *v1 = b1 ? b1->vert : NULL;
-            double sx = s->sx;
-            for (int x = from; x < to; ++x) {
-                const Footprint *c = &cols[x];
-                int first = c->first, limit = c->limit;
-                const Byte *p = src + first;
-                double vr = 0, vg = 0, vb = 0;
-                if (c->left) {
-                    const uint16_t *q = pal16[p[-1]];
-                    vr += q[0] * c->left;
-                    vg += q[1] * c->left;
-                    vb += q[2] * c->left;
-                }
-                int n = limit - first;
-                if (n > 0) {
-                    uint64_t sr = 0, sg = 0, sb = 0;
-                    for (int k = 0; k < n; ++k) {
-                        const uint16_t *q = pal16[p[k]];
-                        sr += q[0];
-                        sg += q[1];
-                        sb += q[2];
-                    }
-                    vr += (double)sr * sx;
-                    vg += (double)sg * sx;
-                    vb += (double)sb * sx;
-                    p += n;
-                }
-                if (c->right) {
-                    const uint16_t *q = pal16[p[0]];
-                    vr += q[0] * c->right;
-                    vg += q[1] * c->right;
-                    vb += q[2] * c->right;
-                }
-                if (v0) {
-                    v0[x].r += vr * h0;
-                    v0[x].g += vg * h0;
-                    v0[x].b += vb * h0;
-                }
-                if (v1) {
-                    v1[x].r += vr * h1;
-                    v1[x].g += vg * h1;
-                    v1[x].b += vb * h1;
-                }
-            }
-        }
+// Restores rows that lie together and adds them up. What is complete goes to the page.
+static bool reduce_run(Image *s, const Byte *raw, int count)
+{
+    const int most = wide_pile(s) ? WIDE_ROWS : LOW_ROWS;
+    s->left = count;
+    s->restored = 0;
+    while (count) {
+        const int y = s->pile ? first_row_of(s, s->row) : -1, n = y < 0 ? 0 : rows_within(s, y, count < most ? count : most);
+        if (n > 1 ? !add_pile(s, raw, n, y) : !process_general_row(s, raw)) return false;
+        raw += (size_t)(n > 1 ? n : 1) * s->bytes;
+        count -= n > 1 ? n : 1;
     }
     return true;
 }
 
-static bool reduce_row_u16(Image *s, int row_idx, const uint16_t *src)
-{
-    if (row_idx >= s->height) return false;
-    double r0 = s->top + s->sy * row_idx;
-    double r1 = s->top + s->sy * (row_idx + 1);
-    double top = fmax(r0, s->bounds.y0);
-    double bot = fmin(r1, s->bounds.y1);
-    if (bot <= top) return true;
-
-    int y = (int)floor(top);
-    advance_ring(s, y);
-    bool complete = (r0 >= s->bounds.y0) && (r1 <= s->bounds.y1) && (r1 <= y + 1);
-    const Footprint *cols = s->cols;
-    int from = s->from, to = s->to;
-
-    if (complete) {
-        Band *b = &s->ring[y % s->ring_count];
-        b->active = true;
-        Sum64 *mid = b->mid, *left = b->left, *right = b->right;
-        if (s->comps == 1) {
-            for (int x = from; x < to; ++x) {
-                const Footprint *c = &cols[x];
-                int first = c->first, limit = c->limit;
-                const uint16_t *p = src + first;
-                if (c->left) left[x].r += p[-1];
-                int n = limit - first;
-                if (n > 0) {
-                    uint64_t sg;
-                    if (n < 16) {
-                        sg = p[0];
-                        for (int k = 1; k < n; ++k) sg += p[k];
-                    } else {
-                        sg = u16_gray_sum_simd(p, n);
-                    }
-                    mid[x].r += sg;
-                    p += n;
-                }
-                if (c->right) right[x].r += p[0];
-            }
-        } else {
-            for (int x = from; x < to; ++x) {
-                const Footprint *c = &cols[x];
-                int first = c->first, limit = c->limit;
-                const uint16_t *p = src + (size_t)first * 3;
-                if (c->left) {
-                    left[x].r += p[-3];
-                    left[x].g += p[-2];
-                    left[x].b += p[-1];
-                }
-                int n = limit - first;
-                if (n > 0) {
-                    uint64_t sr = 0, sg = 0, sb = 0;
-                    for (int k = 0; k < n; ++k, p += 3) {
-                        sr += p[0];
-                        sg += p[1];
-                        sb += p[2];
-                    }
-                    mid[x].r += sr;
-                    mid[x].g += sg;
-                    mid[x].b += sb;
-                }
-                if (c->right) {
-                    right[x].r += p[0];
-                    right[x].g += p[1];
-                    right[x].b += p[2];
-                }
-            }
-        }
-    } else {
-        double split = fmin(y + 1, bot);
-        double sc = s->sample_scale;
-        double h0 = (split - top) * sc, h1 = (bot - split) * sc;
-        Band *b0 = (h0 > 0 && y >= 0 && y < s->rows_count) ? &s->ring[y % s->ring_count] : NULL;
-        Band *b1 = (h1 > 0 && y + 1 >= 0 && y + 1 < s->rows_count) ? &s->ring[(y + 1) % s->ring_count] : NULL;
-        if (b0) b0->active = true;
-        if (b1) b1->active = true;
-        Color *v0 = b0 ? b0->vert : NULL;
-        Color *v1 = b1 ? b1->vert : NULL;
-        double sx = s->sx;
-        if (s->comps == 1) {
-            for (int x = from; x < to; ++x) {
-                const Footprint *c = &cols[x];
-                int first = c->first, limit = c->limit;
-                const uint16_t *p = src + first;
-                double vg = 0;
-                if (c->left) vg += p[-1] * c->left;
-                int n = limit - first;
-                if (n > 0) {
-                    uint64_t sg = (n < 16) ? 0 : u16_gray_sum_simd(p, n);
-                    if (n < 16) {
-                        for (int k = 0; k < n; ++k) sg += p[k];
-                    }
-                    vg += (double)sg * sx;
-                    p += n;
-                }
-                if (c->right) vg += p[0] * c->right;
-                if (v0) v0[x].r += vg * h0;
-                if (v1) v1[x].r += vg * h1;
-            }
-        } else {
-            for (int x = from; x < to; ++x) {
-                const Footprint *c = &cols[x];
-                int first = c->first, limit = c->limit;
-                const uint16_t *p = src + (size_t)first * 3;
-                double vr = 0, vg = 0, vb = 0;
-                if (c->left) {
-                    vr += p[-3] * c->left;
-                    vg += p[-2] * c->left;
-                    vb += p[-1] * c->left;
-                }
-                int n = limit - first;
-                if (n > 0) {
-                    uint64_t sr = 0, sg = 0, sb = 0;
-                    for (int k = 0; k < n; ++k, p += 3) {
-                        sr += p[0];
-                        sg += p[1];
-                        sb += p[2];
-                    }
-                    vr += (double)sr * sx;
-                    vg += (double)sg * sx;
-                    vb += (double)sb * sx;
-                }
-                if (c->right) {
-                    vr += p[0] * c->right;
-                    vg += p[1] * c->right;
-                    vb += p[2] * c->right;
-                }
-                if (v0) {
-                    v0[x].r += vr * h0;
-                    v0[x].g += vg * h0;
-                    v0[x].b += vb * h0;
-                }
-                if (v1) {
-                    v1[x].r += vr * h1;
-                    v1[x].g += vg * h1;
-                    v1[x].b += vb * h1;
-                }
-            }
-        }
-    }
-    return true;
-}
-
-static bool reduce_row_ckey8(Image *s, int row_idx, const Byte *src)
-{
-    if (row_idx >= s->height) return false;
-    double r0 = s->top + s->sy * row_idx;
-    double r1 = s->top + s->sy * (row_idx + 1);
-    double top = fmax(r0, s->bounds.y0);
-    double bot = fmin(r1, s->bounds.y1);
-    if (bot <= top) return true;
-
-    int y = (int)floor(top);
-    advance_ring(s, y);
-    bool complete = (r0 >= s->bounds.y0) && (r1 <= s->bounds.y1) && (r1 <= y + 1);
-    const Footprint *cols = s->cols;
-    int from = s->from, to = s->to;
-    const int lo0 = s->extra->ck_lo[0], hi0 = s->extra->ck_hi[0];
-    const int lo1 = s->extra->ck_lo[1], hi1 = s->extra->ck_hi[1];
-    const int lo2 = s->extra->ck_lo[2], hi2 = s->extra->ck_hi[2];
-
-    if (complete) {
-        Band *b = &s->ring[y % s->ring_count];
-        b->active = true;
-        Sum64 *mid = b->mid, *left = b->left, *right = b->right;
-        uint64_t *cmid = b->cov_mid, *cleft = b->cov_left, *cright = b->cov_right;
-        if (s->comps == 3) {
-            for (int x = from; x < to; ++x) {
-                const Footprint *c = &cols[x];
-                int first = c->first, limit = c->limit;
-                const Byte *p = src + (size_t)first * 3;
-                if (c->left) {
-                    int r = p[-3], g = p[-2], bv = p[-1];
-                    if (!(r >= lo0 && r <= hi0 && g >= lo1 && g <= hi1 && bv >= lo2 && bv <= hi2)) {
-                        left[x].r += (uint64_t)r;
-                        left[x].g += (uint64_t)g;
-                        left[x].b += (uint64_t)bv;
-                        cleft[x] += 1;
-                    }
-                }
-                int n = limit - first;
-                if (n > 0) {
-                    uint32_t sr = 0, sg = 0, sb = 0, sc = 0;
-                    for (int k = 0; k < n; ++k, p += 3) {
-                        int r = p[0], g = p[1], bv = p[2];
-                        if (!(r >= lo0 && r <= hi0 && g >= lo1 && g <= hi1 && bv >= lo2 && bv <= hi2)) {
-                            sr += (uint32_t)r;
-                            sg += (uint32_t)g;
-                            sb += (uint32_t)bv;
-                            ++sc;
-                        }
-                    }
-                    mid[x].r += sr;
-                    mid[x].g += sg;
-                    mid[x].b += sb;
-                    cmid[x] += sc;
-                }
-                if (c->right) {
-                    int r = p[0], g = p[1], bv = p[2];
-                    if (!(r >= lo0 && r <= hi0 && g >= lo1 && g <= hi1 && bv >= lo2 && bv <= hi2)) {
-                        right[x].r += (uint64_t)r;
-                        right[x].g += (uint64_t)g;
-                        right[x].b += (uint64_t)bv;
-                        cright[x] += 1;
-                    }
-                }
-            }
-        } else {
-            for (int x = from; x < to; ++x) {
-                const Footprint *c = &cols[x];
-                int first = c->first, limit = c->limit;
-                const Byte *p = src + first;
-                if (c->left) {
-                    int g = p[-1];
-                    if (g < lo0 || g > hi0) {
-                        left[x].r += (uint64_t)g;
-                        cleft[x] += 1;
-                    }
-                }
-                int n = limit - first;
-                if (n > 0) {
-                    uint32_t sg = 0, sc = 0;
-                    for (int k = 0; k < n; ++k) {
-                        int g = p[k];
-                        if (g < lo0 || g > hi0) {
-                            sg += (uint32_t)g;
-                            ++sc;
-                        }
-                    }
-                    mid[x].r += sg;
-                    cmid[x] += sc;
-                    p += n;
-                }
-                if (c->right) {
-                    int g = p[0];
-                    if (g < lo0 || g > hi0) {
-                        right[x].r += (uint64_t)g;
-                        cright[x] += 1;
-                    }
-                }
-            }
-        }
-    } else {
-        double split = fmin(y + 1, bot);
-        double h0 = split - top, h1 = bot - split;
-        Band *b0 = (h0 > 0 && y >= 0 && y < s->rows_count) ? &s->ring[y % s->ring_count] : NULL;
-        Band *b1 = (h1 > 0 && y + 1 >= 0 && y + 1 < s->rows_count) ? &s->ring[(y + 1) % s->ring_count] : NULL;
-        if (b0) b0->active = true;
-        if (b1) b1->active = true;
-        Color *v0 = b0 ? b0->vert : NULL, *v1 = b1 ? b1->vert : NULL;
-        double *cv0 = b0 ? b0->cov_vert : NULL, *cv1 = b1 ? b1->cov_vert : NULL;
-        double sx = s->sx;
-        if (s->comps == 3) {
-            for (int x = from; x < to; ++x) {
-                const Footprint *c = &cols[x];
-                int first = c->first, limit = c->limit;
-                const Byte *p = src + (size_t)first * 3;
-                double vr = 0, vg = 0, vb = 0, vc = 0;
-                if (c->left) {
-                    int r = p[-3], g = p[-2], bv = p[-1];
-                    if (!(r >= lo0 && r <= hi0 && g >= lo1 && g <= hi1 && bv >= lo2 && bv <= hi2)) {
-                        vr += r * c->left;
-                        vg += g * c->left;
-                        vb += bv * c->left;
-                        vc += c->left;
-                    }
-                }
-                int n = limit - first;
-                if (n > 0) {
-                    uint32_t sr = 0, sg = 0, sb = 0, sc = 0;
-                    for (int k = 0; k < n; ++k, p += 3) {
-                        int r = p[0], g = p[1], bv = p[2];
-                        if (!(r >= lo0 && r <= hi0 && g >= lo1 && g <= hi1 && bv >= lo2 && bv <= hi2)) {
-                            sr += (uint32_t)r;
-                            sg += (uint32_t)g;
-                            sb += (uint32_t)bv;
-                            ++sc;
-                        }
-                    }
-                    vr += sr * sx;
-                    vg += sg * sx;
-                    vb += sb * sx;
-                    vc += sc * sx;
-                }
-                if (c->right) {
-                    int r = p[0], g = p[1], bv = p[2];
-                    if (!(r >= lo0 && r <= hi0 && g >= lo1 && g <= hi1 && bv >= lo2 && bv <= hi2)) {
-                        vr += r * c->right;
-                        vg += g * c->right;
-                        vb += bv * c->right;
-                        vc += c->right;
-                    }
-                }
-                if (v0) {
-                    v0[x].r += vr * h0;
-                    v0[x].g += vg * h0;
-                    v0[x].b += vb * h0;
-                    cv0[x] += vc * h0;
-                }
-                if (v1) {
-                    v1[x].r += vr * h1;
-                    v1[x].g += vg * h1;
-                    v1[x].b += vb * h1;
-                    cv1[x] += vc * h1;
-                }
-            }
-        } else {
-            for (int x = from; x < to; ++x) {
-                const Footprint *c = &cols[x];
-                int first = c->first, limit = c->limit;
-                const Byte *p = src + first;
-                double vg = 0, vc = 0;
-                if (c->left) {
-                    int g = p[-1];
-                    if (g < lo0 || g > hi0) {
-                        vg += g * c->left;
-                        vc += c->left;
-                    }
-                }
-                int n = limit - first;
-                if (n > 0) {
-                    uint32_t sg = 0, sc = 0;
-                    for (int k = 0; k < n; ++k) {
-                        int g = p[k];
-                        if (g < lo0 || g > hi0) {
-                            sg += (uint32_t)g;
-                            ++sc;
-                        }
-                    }
-                    vg += sg * sx;
-                    vc += sc * sx;
-                    p += n;
-                }
-                if (c->right) {
-                    int g = p[0];
-                    if (g < lo0 || g > hi0) {
-                        vg += g * c->right;
-                        vc += c->right;
-                    }
-                }
-                if (v0) {
-                    v0[x].r += vg * h0;
-                    cv0[x] += vc * h0;
-                }
-                if (v1) {
-                    v1[x].r += vg * h1;
-                    cv1[x] += vc * h1;
-                }
-            }
-        }
-    }
-    return true;
-}
-
-static bool process_general_row(Image *s, const Byte *raw_row)
-{
-    if (s->row >= s->height) return false;
-    const Byte *unfilt = NULL;
-    if (s->pred == 1) {
-        unfilt = raw_row;
-    } else if (s->pred >= 10) {
-        int kind = raw_row[0];
-        if (kind > 4 || (kind >= 2 && s->row && !s->prev)) return false;
-        memcpy(s->cur_buf, raw_row + 1, s->row_bytes);
-        int bpp = (s->raw_comps * s->bpc + 7) / 8;
-        if (bpp < 1) bpp = 1;
-        if (!predict_row(s->cur_buf, s->row ? s->prev : NULL, s->row_bytes, bpp, kind)) return false;
-        Byte *tmp = s->prev_buf;
-        s->prev_buf = s->cur_buf;
-        s->cur_buf = tmp;
-        s->prev = s->prev_buf;
-        unfilt = s->prev;
-    } else if (s->pred == 2) {
-        if (s->mode == SM_U16) {
-            if (s->comps == 1) tiff16_gray_unfilter(raw_row, s->u16_buf, s->width);
-            else tiff16_rgb_unfilter(raw_row, s->u16_buf, s->width);
-            if (!reduce_row_u16(s, s->row, s->u16_buf)) return false;
-            ++s->row;
-            return true;
-        } else if (s->bpc == 8) {
-            tiff8_unfilter(raw_row, s->cur_buf, s->width, s->raw_comps);
-            unfilt = s->cur_buf;
-        } else {
-            unsigned mult = (s->mode == SM_INDEXED) ? 1u : (255u / ((1u << s->bpc) - 1u));
-            tiff_sub8_unfilter_unpack(raw_row, s->unpack_buf, s->width, s->raw_comps, s->bpc, mult);
-            bool ok = (s->mode == SM_INDEXED) ? reduce_row_indexed(s, s->row, s->unpack_buf)
-                                              : reduce_row_none(s, s->row, s->unpack_buf, true);
-            if (!ok) return false;
-            ++s->row;
-            return true;
-        }
-    } else {
-        return false;
-    }
-
-    bool ok = false;
-    switch (s->mode) {
-    case SM_INDEXED:
-        if (s->bpc == 8) {
-            ok = reduce_row_indexed(s, s->row, unfilt);
-        } else {
-            unpack_sub8_row(unfilt, s->unpack_buf, s->width, s->bpc, 1u);
-            ok = reduce_row_indexed(s, s->row, s->unpack_buf);
-        }
-        break;
-    case SM_U16:
-        bswap16_row(unfilt, s->u16_buf, s->width * s->comps);
-        ok = reduce_row_u16(s, s->row, s->u16_buf);
-        break;
-    case SM_SUB8: {
-        unsigned mult = 255u / ((1u << s->bpc) - 1u);
-        unpack_sub8_row(unfilt, s->unpack_buf, s->width * s->comps, s->bpc, mult);
-        ok = reduce_row_none(s, s->row, s->unpack_buf, true);
-        break;
-    }
-    case SM_CONVERT_8:
-        if (s->is_cmyk) {
-            codec_cmyk_row_u8(s->extra->press, unfilt, s->unpack_buf, s->width,
-                              s->extra->has_cmyk_lut ? s->extra->cmyk_lut : NULL);
-            ok = reduce_row_none(s, s->row, s->unpack_buf, true);
-        } else if (s->icc) {
-            memcpy(s->unpack_buf, unfilt, s->row_bytes);
-            codec_icc_apply_u8_inplace(s->icc, s->unpack_buf, s->width);
-            ok = reduce_row_none(s, s->row, s->unpack_buf, true);
-        } else {
-            ok = reduce_row_none(s, s->row, unfilt, true);
-        }
-        break;
-    case SM_CKEY_8: ok = reduce_row_ckey8(s, s->row, unfilt); break;
-    default: return false;
-    }
-    if (ok) ++s->row;
-    return ok;
-}
-
-static bool reduce_run(Image *s, const Byte *raw, int count, bool tail_need)
-{
-#if defined(__AVX2__) && !defined(EMIPDF_SCALAR)
-    if (s->strip_buf[0][0] && count >= 4) return process_chunk_multi(s, raw, count, tail_need);
-#endif
-    for (int r = 0; r < count; ++r, raw += s->bytes) {
-        const bool need = r + 1 < count ? s->filter && raw[s->bytes] >= 2 : tail_need;
-        if (!(s->mode == SM_RGB8 ? process_single_row(s, raw, need) : process_general_row(s, raw))) return false;
-    }
-    return true;
-}
-
-// Restores the next rows of a picture and adds them up. What is complete goes to the page. The
-// last row is kept if the one behind it needs it.
+// The same for the next rows of a picture. The last one is kept if the one behind it needs it.
 static bool reduce_rows(Image *s, const Rows *rows, int count, bool tail_need)
 {
-#if defined(__aarch64__) && !defined(EMIPDF_SCALAR)
-    if (s->way_buf) return process_piece(s, rows, count, tail_need);
-#endif
-    for (int k = 0, done = 0; done < count; ++k) {
-        const int n = rows->count[k];
-        done += n;
-        const bool need = done == count ? tail_need : s->filter && row_in(rows, done, s->bytes)[0] >= 2;
-        if (!reduce_run(s, rows->at[k], n, need)) return false;
-    }
-    if (tail_need && s->prev != s->prev_buf) {
-        memcpy(s->prev_buf, s->prev, s->row_bytes);
-        s->prev = s->prev_buf;
-    }
+    for (int k = 0, done = 0; done < count; done += rows->count[k++])
+        if (!reduce_run(s, rows->at[k], rows->count[k])) return false;
+    if (!tail_need) s->prev = NULL;
+    else if (s->prev != s->prev_buf) s->prev = memcpy(s->prev_buf, s->prev, s->row_bytes);
     return true;
 }
 
@@ -4292,7 +1223,7 @@ static bool jpeg_seq_strip(void *ctx, int slot_id, int y0, int nrows, Byte *rows
     Image *s = ctx;
     for (int i = 0; i < nrows; ++i) {
         Byte *row = jpeg_strip_prepare_row(s, rows, i);
-        if (!reduce_row_none(s, y0 + i, row, true)) return false;
+        if (!sum_row(s, y0 + i, row, true)) return false;
     }
     s->row += nrows;
     return true;
@@ -4303,7 +1234,6 @@ static bool jpeg_par_strip(void *ctx, int slot_id, int y0, int nrows, Byte *rows
     JpegParCtx *pc = ctx;
     JpegParSlot *sl = &pc->slots[slot_id];
     Image *sub = &sl->sub;
-    size_t cn = (size_t)(sub->to - sub->from);
     for (int i = 0; i < nrows; ++i) {
         int r = y0 + i;
         int my = first_row_of(sub, r);
@@ -4316,16 +1246,9 @@ static bool jpeg_par_strip(void *ctx, int slot_id, int y0, int nrows, Byte *rows
                 if (sub->ring_base == sl->head_y) {
                     Band *hb = &sub->ring[sl->head_y % JPEG_SLOT_RING];
                     if (hb->active) {
-                        sl->head_band.active = true;
-                        memcpy(sl->head_band.mid + sub->from, hb->mid + sub->from, cn * sizeof *hb->mid);
-                        memcpy(sl->head_band.left + sub->from, hb->left + sub->from, cn * sizeof *hb->left);
-                        memcpy(sl->head_band.right + sub->from, hb->right + sub->from, cn * sizeof *hb->right);
-                        memcpy(sl->head_band.vert + sub->from, hb->vert + sub->from, cn * sizeof *hb->vert);
-                        memset(hb->mid + sub->from, 0, cn * sizeof *hb->mid);
-                        memset(hb->left + sub->from, 0, cn * sizeof *hb->left);
-                        memset(hb->right + sub->from, 0, cn * sizeof *hb->right);
-                        memset(hb->vert + sub->from, 0, cn * sizeof *hb->vert);
-                        hb->active = false;
+                        const Band empty = sl->head_band;
+                        sl->head_band = *hb;
+                        *hb = empty;
                         sl->head_saved = true;
                     }
                 } else {
@@ -4335,7 +1258,7 @@ static bool jpeg_par_strip(void *ctx, int slot_id, int y0, int nrows, Byte *rows
             }
         }
         Byte *row = jpeg_strip_prepare_row(sub, rows, i);
-        if (!reduce_row_none(sub, r, row, false)) return false;
+        if (!sum_row(sub, r, row, false)) return false;
     }
     return true;
 }
@@ -4829,13 +1752,14 @@ static bool jpeg_vpar_merge(void *ctx, int slot_id, int y0, int nrows)
     return true;
 }
 
+// Whether rows are added up down the picture before they are shared out to the pixels.
+static bool down_first(const Image *s) { return !s->cover && !s->slant && s->row_bytes <= 65536 && s->sy >= 0.005; }
+
 // Stream a JPEG (raw DCTDecode or Flate-wrapped DCTDecode) directly into the
 // exact integer box-filter reducer with scaled block-average IDCT and clipping.
 static bool jpeg_rows(Image *s, Bytes data, int color_transform, Pool *pool)
 {
-    if (data.len < 4 || data.data[0] != 255 || data.data[1] != 216 ||
-        (uint64_t)s->jpeg_orig_w * (uint64_t)s->jpeg_orig_h > (1ULL << 30))
-        return false;
+    if (data.len < 4 || data.data[0] != 255 || data.data[1] != 216) return false;
 
     JpegStreamOpts opts = {.scale_div = s->jpeg_scale,
                            .clip_x0 = s->vis_x0,
@@ -4845,11 +1769,12 @@ static bool jpeg_rows(Image *s, Bytes data, int color_transform, Pool *pool)
                            .begun = &s->flushed_any};
 
     int nt = pool ? pool_threads(pool) : 1;
-    bool use_par = nt >= 2 && codec_jpeg_large(data.len, s->width, s->height, s->raw_comps) && s->cols_count <= 4096;
+    bool use_par = nt >= 2 && codec_jpeg_large(data.len, s->width, s->height, s->raw_comps) &&
+                   s->cols_count <= (s->slant ? 1 << 15 : 1 << 12);
 
     // Vertical-first SIMD reduction: exact u16 vertical sum + f32 boundary rows.
     // sy >= 0.005 guarantees <= 200 complete source rows per band (200 * 255 <= 65535).
-    if (s->row_bytes <= 65536 && s->sy >= 0.005) {
+    if (down_first(s)) {
         if (!use_par) {
             JpegVSeqCtx vc = {.s = s, .ring_base = s->ring_base};
             bool ok = vband_alloc(&vc.ring[0], s->row_bytes) && vband_alloc(&vc.ring[1], s->row_bytes);
@@ -4918,9 +1843,9 @@ static bool jpeg_rows(Image *s, Bytes data, int color_transform, Pool *pool)
         sl->sub.ring_count = JPEG_SLOT_RING;
         sl->sub.ring_base = -1;
         sl->head_y = -1;
-        sl->sub.horizontal = NULL;
-        ok = open_band(&sl->head_band, s->cols_count, false);
-        for (int k = 0; ok && k < JPEG_SLOT_RING; ++k) ok = open_band(&sl->ring[k], s->cols_count, false);
+        sl->sub.split = (Band){0};
+        ok = open_band(&sl->head_band, s) && open_band(&sl->sub.split, s);
+        for (int k = 0; ok && k < JPEG_SLOT_RING; ++k) ok = open_band(&sl->ring[k], s);
     }
     if (ok) {
         ok = codec_decode_jpeg_stream(data, s->jpeg_orig_w, s->jpeg_orig_h, s->raw_comps, color_transform, &opts,
@@ -4929,6 +1854,7 @@ static bool jpeg_rows(Image *s, Bytes data, int color_transform, Pool *pool)
     for (int i = 0; i < pc->nslots; ++i) {
         JpegParSlot *sl = &pc->slots[i];
         close_band(&sl->head_band);
+        close_band(&sl->sub.split);
         for (int k = 0; k < JPEG_SLOT_RING; ++k) close_band(&sl->ring[k]);
     }
     mem_free(pc);
@@ -4938,7 +1864,7 @@ static bool jpeg_rows(Image *s, Bytes data, int color_transform, Pool *pool)
 // A large picture is read in pieces. A piece has the rows of one chunk of data, from the first one that does
 // not need the row above to the next such row in the chunk behind. Threads restore its rows, add them up and
 // paint the rows of the page that belong to it alone. Only the first and the last ones it shares with others.
-enum { MOST_PIECES = 16, PIECE_BANDS = 4, CREW_BYTES = 96 << 20 };
+enum { MOST_PIECES = 16, PIECE_BANDS = 4, CREW_BYTES = 96 << 20, HELD_BYTES = 192 << 20 };
 
 typedef struct Piece Piece;
 struct Piece {
@@ -4948,7 +1874,6 @@ struct Piece {
     int first, count;
     int last_y;             // the last row of the page
     Band kept;              // the sums for the first one
-    Piece *after;           // the piece before, if the first row needs the last one of that
     bool tail_need;
     Byte *seam;  // two rows that lie across the ends of chunks
     Bytes chunk;
@@ -4958,13 +1883,44 @@ struct Piece {
 typedef struct {
     Image *s;
     Pool *pool;
-    FlateFlow *flow;  // takes back the memory of chunks, or
+    FlateFlow *flow;  // these two take back the memory of chunks, or
+    FilterFlow *words;
     bool mapped;      // they are parts of the file
     Piece *piece, *open;  // the open one waits for the next chunk
     int size, head, tail, count;
+    size_t held;                // the memory of the pieces that are not done
     Buffer spare[MOST_PIECES];  // memory for a decoder that has no flow
     int spares;
 } Crew;
+
+static int most_comps(const Image *s) { return s->raw_comps > s->comps ? s->raw_comps : s->comps; }
+
+// The buffers in which row_samples() works.
+static bool open_buffers(Image *s, size_t width)
+{
+    const size_t samples = width * (size_t)most_comps(s) + 64;
+    s->unpack_buf = mem_new(samples, 1);
+    s->u16_buf = s->bpc == 16 ? mem_new(samples, sizeof *s->u16_buf) : NULL;
+    s->color_buf = s->extra && s->extra->grid ? mem_new(width, 3 * sizeof *s->color_buf) : NULL;
+    s->seen = s->has_ckey ? mem_new(width, 1) : NULL;
+    return s->unpack_buf && (s->u16_buf || s->bpc != 16) && (s->color_buf || !s->extra || !s->extra->grid) &&
+           (s->seen || !s->has_ckey);
+}
+
+static void close_buffers(Image *s)
+{
+    mem_free(s->unpack_buf);
+    mem_free(s->u16_buf);
+    mem_free(s->color_buf);
+    mem_free(s->seen);
+}
+
+// What a thread needs for the rows that it restores and adds up.
+static size_t desk_rows(const Image *s)
+{
+    const size_t samples = (size_t)s->width * (size_t)most_comps(s), size = s->mode == SM_DEEP ? 2 : 1;
+    return 4 * s->row_bytes + samples * size + pile_size(s);
+}
 
 // The memory in which a thread restores rows and adds them up.
 static bool open_desk(Image *s, int bands)
@@ -4973,58 +1929,43 @@ static bool open_desk(Image *s, int bands)
     s->ring_count = bands;
     s->ring = mem_zero((size_t)bands, sizeof *s->ring);
     bool ok = s->ring != NULL;
-    for (int k = 0; ok && k < bands; ++k) ok = open_band(s->ring + k, (size_t)s->cols_count, s->has_ckey);
+    for (int k = 0; ok && k < bands; ++k) ok = open_band(s->ring + k, s);
     s->cur_buf = mem_new(row, 1);
     s->prev_buf = mem_new(row, 1);
-    ok = ok && s->cur_buf && s->prev_buf;
-    if (s->mode == SM_RGB8) ok = (s->horizontal = mem_new((size_t)s->cols_count, sizeof *s->horizontal)) && ok;
-    if (s->mode == SM_U16) ok = (s->u16_buf = mem_new(w * (size_t)s->comps + 16, sizeof *s->u16_buf)) && ok;
-    if (s->mode == SM_SUB8 || s->mode == SM_INDEXED || s->mode == SM_CONVERT_8)
-        ok = (s->unpack_buf = mem_new(w * (size_t)s->comps + 64, 1)) && ok;
-#if (defined(__AVX2__) || defined(__aarch64__)) && !defined(EMIPDF_SCALAR)
-    if (s->mode != SM_RGB8 || !s->filter || s->comps != 3 || row > (256u << 10)) return ok;
-    for (int k = 0; ok && k < MAX_POOL; ++k)
-        for (int i = 0; i < 2; ++i) ok = (s->strip_buf[k][i] = mem_new(row, 1)) && ok;
-#endif
-#if defined(__aarch64__) && !defined(EMIPDF_SCALAR)
-    ok = (s->way_buf = mem_new(WAY_BYTES, 1)) && ok;
-    if (narrow_columns(s)) ok = (s->tall = mem_zero((size_t)bands, tall_size(s) * sizeof *s->tall)) && ok;
-#endif
+    ok = open_buffers(s, w) && open_band(&s->split, s) && ok && s->cur_buf && s->prev_buf;
+    if (has_pile(s)) ok = (s->pile = mem_new(pile_size(s) + 16, 1)) && ok;
     return ok;
 }
 
 static void close_desk(Image *s)
 {
     for (int k = 0; s->ring && k < s->ring_count; ++k) close_band(s->ring + k);
+    close_band(&s->split);
+    close_buffers(s);
     mem_free(s->ring);
     mem_free(s->cur_buf);
     mem_free(s->prev_buf);
-    mem_free(s->horizontal);
-    mem_free(s->u16_buf);
-    mem_free(s->unpack_buf);
-    for (int k = 0; k < MAX_POOL; ++k)
-        for (int i = 0; i < 2; ++i) mem_free(s->strip_buf[k][i]);
-    mem_free(s->way_buf);
-    mem_free(s->tall);
+    mem_free(s->pile);
 }
 
 static bool open_piece_desk(Piece *p, const Image *s)
 {
     p->sub = *s;
     p->sub.ring = NULL;
-    p->sub.cur_buf = p->sub.prev_buf = p->sub.unpack_buf = p->sub.way_buf = NULL;
-    p->sub.horizontal = NULL;
-    p->sub.u16_buf = p->sub.tall = NULL;
-    memset(p->sub.strip_buf, 0, sizeof p->sub.strip_buf);
+    p->sub.split = (Band){0};
+    p->sub.cur_buf = p->sub.prev_buf = p->sub.unpack_buf = p->sub.seen = NULL;
+    p->sub.u16_buf = p->sub.color_buf = NULL;
+    p->sub.pile = NULL;
     p->sub.kept = &p->kept;
     p->seam = mem_new(2 * s->bytes + 64, 1);
-    return open_desk(&p->sub, PIECE_BANDS) && open_band(&p->kept, (size_t)s->cols_count, s->has_ckey) && p->seam;
+    return open_desk(&p->sub, PIECE_BANDS) && open_band(&p->kept, s) && p->seam;
 }
 
 static void let_go(Crew *c, Bytes chunk, Buffer *memory)
 {
     if (c->mapped && chunk.len) mem_past(chunk.data, chunk.len);
-    if (c->flow || !memory->data || c->spares == MOST_PIECES) flate_recycle(c->flow, memory);
+    if (c->words) filter_recycle(c->words, memory);
+    else if (c->flow || !memory->data || c->spares == MOST_PIECES) flate_recycle(c->flow, memory);
     else {
         c->spare[c->spares++] = *memory;
         *memory = (Buffer){0};
@@ -5051,12 +1992,11 @@ static void hire(Crew *c)
 {
     const Image *s = c->s;
     const int threads = pool_threads(c->pool);
-    // Restored and added up at once, rows need less time than their data. Others are converted besides.
-    int size = s->mode == SM_RGB8 ? 6 : threads + 2;
-    const size_t desk = 24 * s->row_bytes + (PIECE_BANDS + 1) * (size_t)s->cols_count * 4 * sizeof(Sum64);
+    int size = threads + 2;
+    const size_t desk = desk_rows(s) + (PIECE_BANDS + 2) * (size_t)s->cols_count * 4 * sizeof(Sum64);
     if (size > MOST_PIECES) size = MOST_PIECES;
     if ((size_t)size > CREW_BYTES / desk) size = (int)(CREW_BYTES / desk);
-    if (threads < 2 || size < 2 || !(c->piece = mem_zero((size_t)size, sizeof *c->piece))) return;
+    if (threads < 2 || size < 2 || s->lengthy || !(c->piece = mem_zero((size_t)size, sizeof *c->piece))) return;
     c->size = size;
     for (int i = 0; i < size; ++i)
         if (!open_piece_desk(c->piece + i, s)) {
@@ -5078,6 +2018,7 @@ static bool retire(Crew *c)
 {
     Piece *p = c->piece + c->head;
     const bool ok = receive_ticket(c->pool, &p->ticket);
+    c->held -= p->memory.cap;
     let_go(c, p->chunk, &p->memory);
     if (ok) {
         merge_band(c->s, &p->kept, p->sub.kept_y);
@@ -5097,11 +2038,6 @@ static bool close_piece(Crew *c, bool tail_need)
     p->tail_need = tail_need;
     s->row = p->first;
     s->prev = NULL;
-    if (p->after) {
-        if (!receive_ticket(c->pool, &p->after->ticket)) return false;
-        memcpy(s->prev_buf, p->after->sub.prev, s->row_bytes);
-        s->prev = s->prev_buf;
-    }
     int r = p->first, end = p->first + p->count;
     while (r < end && first_row_of(s, r) < 0) ++r;
     while (r < end && last_row_of(s, end - 1) < 0) --end;
@@ -5134,20 +2070,18 @@ static bool restore_rows(Crew *c, const Rows *rows, int count)
         memcpy(s->prev_buf, before->sub.prev, s->row_bytes);
         s->prev = s->prev_buf;
     }
-    const int step = (s->raw_comps * s->bpc + 7) / 8;
     const Byte *above = s->prev;
-    for (int r = 0; r < count; ++r) {
-        Byte *row = (Byte *)row_in(rows, r, s->bytes);
-        if (!predict_row(row + 1, above, s->row_bytes, step, row[0])) return false;
-        row[0] = 0;
-        above = row + 1;
+    for (int k = 0, done = 0; done < count; done += rows->count[k++]) {
+        if (!rows->count[k]) continue;
+        if (!predict_rows((Byte *)rows->at[k], s->bytes, (size_t)rows->count[k], above, s->row_bytes, pixel_bytes(s))) return false;
+        above = rows->at[k] + (size_t)(rows->count[k] - 1) * s->bytes + 1;
     }
     memcpy(s->prev_buf, above, s->row_bytes);
     return true;
 }
 
 // Rows of one chunk, the first of them perhaps across its beginning. Those in front of the first one that
-// stands alone belong to the piece before. If there is none, the next piece goes on where that one ends.
+// stands alone belong to the piece before.
 static bool share_rows(Crew *c, const Rows *rows, int count, Bytes *chunk, Buffer *memory)
 {
     Image *s = c->s;
@@ -5158,30 +2092,26 @@ static bool share_rows(Crew *c, const Rows *rows, int count, Bytes *chunk, Buffe
         if (kind > 4) return false;
         if (kind <= 1) break;
     }
-    if (from == count && s->mode != SM_RGB8) {
+    if (from == count) {
         if (!restore_rows(c, rows, count)) return false;
         from = 0;
     } else s->prev = NULL;
-    Piece *before = NULL, *open = c->open;
+    Piece *open = c->open;
     if (open) {
-        if (from == count) {
-            before = open;
-            from = 0;
-        } else if (from) {
-            if (seam) extend(open, memcpy(open->seam + s->bytes, rows->at[0], s->bytes), 1);
-            extend(open, rows->at[1], from - seam);
-        }
+        if (from && seam) extend(open, memcpy(open->seam + s->bytes, rows->at[0], s->bytes), 1);
+        if (from) extend(open, rows->at[1], from - seam);
         s->row += from;
-        if (!close_piece(c, before != NULL)) return false;
+        if (!close_piece(c, false)) return false;
     } else if (from) return false;
-    if (c->count == c->size && !retire(c)) return false;
+    while (c->count && (c->count == c->size || c->held > HELD_BYTES))
+        if (!retire(c)) return false;
     Piece *p = c->open = c->piece + c->tail;
-    p->after = before;
     p->first = s->row;
     p->count = 0;
     p->rows = (Rows){0};
     p->chunk = *chunk;
     p->memory = *memory;
+    c->held += memory->cap;
     *chunk = (Bytes){0};
     *memory = (Buffer){0};
     if (seam && !from) extend(p, memcpy(p->seam, rows->at[0], s->bytes), 1);
@@ -5191,13 +2121,182 @@ static bool share_rows(Crew *c, const Rows *rows, int count, Bytes *chunk, Buffe
     return true;
 }
 
+// Rows so long that not even two threads can have some of them are read in stretches by this one.
+enum { LENGTHY = CREW_BYTES / 2, STRETCH_PIXELS = 1 << 16 };
+
+typedef struct Lengthy {
+    Image part;           // a stretch, as if it were a picture with one row and without a predictor
+    Byte *hold;           // its bytes, behind those of the eight pixels to the left
+    Byte *above;          // as many zeros and the row above, which this row replaces bit by bit
+    Byte corner[16];      // what was above the pixel to the left
+    size_t group, size;   // the bytes of eight pixels and of a whole stretch
+    size_t at, have;      // the bytes of the row in front of the stretch, and those in hold
+    int kind;             // the predictor of the row, or -1 as long as it is unknown
+    int x;                // the first column of the page that needs more samples
+    Band sum;
+} Lengthy;
+
+static bool open_lengthy(Image *s)
+{
+    Lengthy *l = s->lengthy = mem_zero(1, sizeof *l);
+    if (!l) return false;
+    l->part = *s;
+    l->part.pred = 1;
+    l->part.filter = 0;
+    l->group = (size_t)(s->raw_comps * s->bpc);
+    l->size = l->group * (STRETCH_PIXELS / 8);
+    l->kind = -1;
+    l->x = s->from;
+    l->hold = mem_zero(l->group + l->size + 64, 1);
+    if (s->filter && s->height > 1) l->above = mem_zero(l->group + s->row_bytes, 1);
+    s->ring = mem_zero(2, sizeof *s->ring);
+    s->ring_count = s->ring ? 2 : 0;
+    return s->ring && open_band(s->ring, s) && open_band(s->ring + 1, s) && open_band(&l->sum, s) &&
+           open_buffers(&l->part, STRETCH_PIXELS) && l->hold &&
+           (l->above || !s->filter || s->height == 1);
+}
+
+static void close_lengthy(Image *s)
+{
+    Lengthy *l = s->lengthy;
+    if (!l) return;
+    mem_free(l->hold);
+    mem_free(l->above);
+    close_buffers(&l->part);
+    close_band(&l->sum);
+    mem_free(l);
+    s->lengthy = NULL;
+}
+
+// Adds n samples from the one at the given place on to the sums of their columns.
+static void add_stretch(Image *s, const void *row, int at, int n)
+{
+    Lengthy *l = s->lengthy;
+    Band *b = &l->sum;
+    const SampleKind kind = sample_kind(s);
+    const Byte *seen = s->has_ckey ? l->part.seen : NULL;
+    const int end = at + n;
+    for (int x = l->x; x < s->to; l->x = ++x) {
+        const Footprint *c = &s->cols[x];
+        const int from = c->first > at ? c->first : at, till = c->limit < end ? c->limit : end;
+        if (c->left && c->first > at && c->first <= end)
+            sum_samples(kind, s->extra, row, seen, c->first - 1 - at, 1, b->left + x, seen ? b->cov_left + x : NULL);
+        if (till > from) sum_samples(kind, s->extra, row, seen, from - at, till - from, b->mid + x, seen ? b->cov_mid + x : NULL);
+        if (c->right && c->limit >= at && c->limit < end)
+            sum_samples(kind, s->extra, row, seen, c->limit - at, 1, b->right + x, seen ? b->cov_right + x : NULL);
+        if (c->limit + (c->right > 0) > end) return;
+    }
+}
+
+static void end_lengthy_row(Image *s)
+{
+    Lengthy *l = s->lengthy;
+    const double top = fmax(s->top + s->sy * s->row, s->bounds.y0), bottom = fmin(s->top + s->sy * (s->row + 1), s->bounds.y1);
+    const int y = first_row_of(s, s->row);
+    if (y >= 0 && rows_within(s, y, 1)) {
+        l->sum.active = true;
+        merge_band(s, &l->sum, y);
+    } else if (y >= 0) {
+        const double split = fmin(y + 1, bottom);
+        advance_ring(s, y);
+        share_band(s, &l->sum, y, split - top);
+        share_band(s, &l->sum, y + 1, bottom - split);
+        clear_band(s, &l->sum);
+    }
+    memset(l->hold, 0, l->group);
+    memset(l->corner, 0, sizeof l->corner);
+    l->at = 0;
+    l->kind = -1;
+    l->x = s->from;
+    ++s->row;
+}
+
+// Undoes the predictor for the n bytes in hold. Those to the left of them are done already.
+static bool restore_stretch(Image *s, size_t n)
+{
+    Lengthy *l = s->lengthy;
+    Byte *fresh = l->hold + l->group;
+    if (s->pred == 2) {
+        Buffer row = {.data = l->hold, .len = l->group + n};
+        const size_t columns = 8 + (l->at + n == s->row_bytes ? (size_t)s->width - l->at / l->group * 8 : n / l->group * 8);
+        return tiff_rows(&row, columns, (size_t)s->raw_comps, (unsigned)s->bpc);
+    }
+    if (!s->filter) return true;
+    const size_t step = (l->group + 7) / 8;
+    Byte *old = l->above ? l->above + l->group + l->at : NULL, *const left = fresh - step;
+    if (old && l->kind >= 2) {
+        // The pixel to the left goes through it once more and has to come out unchanged.
+        memcpy(old - step, l->corner, step);
+        for (size_t i = 0; i < step; ++i) left[i] -= l->kind == 3 ? l->corner[i] >> 1 : l->corner[i];
+    }
+    if (!predict_row(left, old ? old - step : NULL, step + n, (int)step, l->kind)) return false;
+    if (old) {
+        memcpy(l->corner, old + n - step, step);
+        memcpy(old, fresh, n);
+    }
+    return true;
+}
+
+static bool end_stretch(Image *s)
+{
+    Lengthy *l = s->lengthy;
+    const size_t n = l->have, first = l->at / l->group * 8;
+    const bool last = l->at + n == s->row_bytes;
+    if (!restore_stretch(s, n)) return false;
+    l->part.width = last ? s->width - (int)first : STRETCH_PIXELS;
+    l->part.row_bytes = n;
+    if (first_row_of(s, s->row) >= 0)
+        add_stretch(s, row_samples(&l->part, l->hold + l->group), (int)first, l->part.width);
+    l->at += n;
+    l->have = 0;
+    if (last) {
+        end_lengthy_row(s);
+        return true;
+    }
+    memcpy(l->hold, l->hold + n, l->group);
+    if (s->pred == 2) {
+        // Of the eight pixels to the left only the last one counts for the next.
+        const size_t bits = 7 * l->group;
+        memset(l->hold, 0, bits / 8);
+        l->hold[bits / 8] &= (Byte)(0xFF >> bits % 8);
+    }
+    return true;
+}
+
+static bool take_stretches(Image *s, Bytes chunk)
+{
+    Lengthy *l = s->lengthy;
+    const Byte *p = chunk.data, *end = p + chunk.len;
+    while (p < end) {
+        if (s->row == s->height) return true;
+        if (s->filter && l->kind < 0) {
+            l->kind = *p++;
+            if (l->kind > 4) return false;
+            continue;
+        }
+        const size_t rest = s->row_bytes - l->at, size = rest < l->size ? rest : l->size;
+        const size_t n = size - l->have < (size_t)(end - p) ? size - l->have : (size_t)(end - p);
+        memcpy(l->hold + l->group + l->have, p, n);
+        p += n;
+        l->have += n;
+        if (l->have == size && !end_stretch(s)) return false;
+    }
+    return true;
+}
+
 // Takes the next bytes of the data, and the memory in which they lie.
 static bool take_chunk(Crew *c, Bytes chunk, Buffer *memory)
 {
     Image *s = c->s;
     const Byte *raw = chunk.data;
-    size_t left = chunk.len;
+    const size_t missing = (size_t)(s->height - s->row) * s->bytes - s->used;
+    size_t left = chunk.len < missing ? chunk.len : missing;
     bool seam = false, ok = true;
+    if (s->lengthy) {
+        ok = take_stretches(s, chunk);
+        let_go(c, chunk, memory);
+        return ok;
+    }
     while (ok && c->count && ready(c->pool, &c->piece[c->head].ticket)) ok = retire(c);
     if (s->used) {
         const size_t n = s->bytes - s->used < left ? s->bytes - s->used : left;
@@ -5209,7 +2308,6 @@ static bool take_chunk(Crew *c, Bytes chunk, Buffer *memory)
         if (seam) s->used = 0;
     }
     const size_t whole = left / s->bytes, part = left % s->bytes;
-    ok = ok && whole + seam + (part != 0) <= (size_t)(s->height - s->row);
     const int count = ok ? (int)whole + seam : 0;
     const Rows rows = {{s->carry, raw}, {seam, count - seam}};
     const Byte *behind = raw + whole * s->bytes;
@@ -5234,495 +2332,389 @@ static bool take_over_chunk(void *ctx, Bytes chunk, Buffer *memory)
     return ok;
 }
 
-// The rows of a picture from its data, which are compressed or not.
-static bool stream_rows(Image *s, Pool *pool, Bytes data, bool compressed)
+// The rows of a picture from its data, which have one filter left or none. A little more behind the last row
+// is ignored.
+static bool stream_rows(Image *s, Pool *pool)
 {
     enum { FLOW = 4 << 20, SLICE = 8 << 20, HUGE = 32 << 20 };
-    const size_t size = s->bytes * (size_t)s->height;
-    if (!compressed && data.len != size) return false;
-    FlateFlow *flow = compressed && data.len >= FLOW ? flate_window(data, size, pool) : NULL;
+    const Bytes data = s->data;
+    const size_t size = s->bytes * (size_t)s->height, most = size + size / 8 + 65536;
+    const bool plain = stream_plain(&s->packing);
+    const Packing kind = plain ? BY_FLATE : s->packing.filter[0].kind;
+    if (plain && data.len < size) return false;
+    FlateFlow *flow = !plain && kind == BY_FLATE && data.len >= FLOW ? flate_window(data, most, pool) : NULL;
     const bool brief = !flow && pool_mine(pool) && begin_brief(pool);
-    Crew c = {.s = s, .pool = flow || brief ? pool : NULL, .flow = flow, .mapped = !compressed && size >= HUGE};
-    bool ok = true;
+    Crew c = {.s = s, .pool = flow || brief ? pool : NULL, .flow = flow, .mapped = plain && size >= HUGE};
+    if (kind == BY_LZW || kind == BY_RUNS)
+        c.words = filter_flow(kind == BY_RUNS ? RUN_FILTER : LZW_FILTER, data, most, s->early, c.pool);
+    bool ok = c.words || kind == BY_FLATE || kind == BY_FAX || kind == BY_JBIG2;
     hire(&c);
-    for (bool more = flow != NULL; ok && more;) {
+    size_t have = 0;
+    for (bool more = flow || c.words; ok && more;) {
         Bytes chunk = {0};
         Buffer memory = {0};
-        ok = flate_borrow(flow, &chunk, &memory);
+        ok = flow ? flate_borrow(flow, &chunk, &memory) : filter_next(c.words, &chunk, &memory);
         more = ok && chunk.len;
         if (more) ok = take_chunk(&c, chunk, &memory);
+        else let_go(&c, chunk, &memory);
+        // Runs and words have no checksum: when all rows are there, their end may be missing.
+        have += chunk.len;
+        more = more && (flow || have < size);
     }
-    if (compressed && !flow) ok = flate_give(data, take_over_chunk, &c, size);
-    for (size_t at = 0; !compressed && ok && at < size; at += SLICE) {
+    if (kind == BY_FAX) ok = t6_give(data, s->width, s->height, s->aligned, s->black, take_over_chunk, &c);
+    else if (kind == BY_JBIG2) ok = jbig2_give(data, s->width, s->height, take_over_chunk, &c);
+    else if (!plain && !flow && !c.words) ok = ok && flate_give(data, take_over_chunk, &c, most);
+    for (size_t at = 0; plain && ok && at < size; at += SLICE) {
         Buffer none = {0};
         ok = take_chunk(&c, (Bytes){data.data + at, size - at < SLICE ? size - at : SLICE}, &none);
     }
     if (c.open && ok) ok = close_piece(&c, false);
     while (c.count) ok = retire(&c) && ok;
+    dismiss(&c);
+    filter_end(c.words);
     if (flow) ok = flate_end(flow) && ok;
     if (brief) (void)finish_stream(pool);
-    dismiss(&c);
-    if (compressed && !flow && data.len >= HUGE) mem_past(data.data, data.len);
+    if (!plain && !flow && data.len >= HUGE) mem_past(data.data, data.len);
     return ok;
 }
 
-// Any in-range linear Decode [lo, hi] subset of [0, 1] commutes with area
-// filtering (no per-sample clamping occurs). Apply it once to the integral.
-static bool linear_decode_ex(File *file, Obj decode, int comps, bool inverted[3], bool *custom_decode, double dec_lo[3],
-                             double dec_span[3])
+static bool absent(Obj v) { return !v.kind || word(v, "null"); }
+
+// A list of exactly n numbers, which may be references.
+static bool read_numbers(File *file, Obj list, double *v, int n)
 {
-    double v[6];
-    *custom_decode = false;
+    if (list.kind != ARRAY) return false;
+    Lexer lx = elements(list);
+    for (int i = 0; i < n; ++i) {
+        const Obj e = resolve(file, object(&lx));
+        if (e.kind != NUMBER || !isfinite(e.num)) return false;
+        v[i] = e.num;
+    }
+    return !token(&lx).kind;
+}
+
+// Any /Decode that stays from 0 to 1 can be applied to the means instead of the samples.
+static bool linear_decode(File *file, Obj decode, Image *s)
+{
+    double v[6] = {0, 1, 0, 1, 0, 1};
+    const int n = s->comps == 1 ? 2 : 6;
+    if (!absent(decode) && !read_numbers(file, decode, v, n)) return false;
+    for (int i = 0; i < n; ++i)
+        if (v[i] < 0 || v[i] > 1) return false;
     for (int i = 0; i < 3; ++i) {
-        inverted[i] = false;
-        dec_lo[i] = 0.0;
-        dec_span[i] = 1.0;
+        const double *at = v + (n == 2 ? 0 : 2 * i);
+        s->invert[i] = at[0] == 1 && at[1] == 0;
+        s->dec_lo[i] = at[0];
+        s->dec_span[i] = at[1] - at[0];
+        if (!s->invert[i] && (at[0] != 0 || at[1] != 1)) s->custom_decode = true;
     }
-    if (!decode.kind || word(decode, "null")) return true;
-    if (decode.kind != ARRAY) return false;
-    Lexer lx = elements(decode);
-    int got = 0;
-    while (got < 6) {
-        Obj e = resolve(file, object(&lx));
-        if (!e.kind) break;
-        if (e.kind != NUMBER) return false;
-        v[got++] = e.num;
-    }
-    if (got != comps * 2 || token(&lx).kind) return false;
-    bool any_custom = false;
-    for (int i = 0; i < comps; ++i) {
-        double lo = v[2 * i], hi = v[2 * i + 1];
-        if (!(lo >= 0.0 && lo <= 1.0 && hi >= 0.0 && hi <= 1.0)) return false;
-        dec_lo[i] = lo;
-        dec_span[i] = hi - lo;
-        if (lo == 1.0 && hi == 0.0) inverted[i] = true;
-        else if (!(lo == 0.0 && hi == 1.0)) any_custom = true;
-    }
-    if (comps == 1) {
-        inverted[1] = inverted[2] = inverted[0];
-        dec_lo[1] = dec_lo[2] = dec_lo[0];
-        dec_span[1] = dec_span[2] = dec_span[0];
-    }
-    *custom_decode = any_custom;
     return true;
 }
 
-static bool parse_cmyk_decode_lut(File *file, Obj decode, Byte lut[4][256], bool *has_lut)
+static bool cmyk_decode_lut(File *file, Obj decode, StreamExtra *extra)
 {
-    *has_lut = false;
-    if (!decode.kind || word(decode, "null")) return true;
-    if (decode.kind != ARRAY) return false;
     double v[8];
-    Lexer lx = elements(decode);
-    int got = 0;
-    while (got < 8) {
-        Obj e = resolve(file, object(&lx));
-        if (!e.kind) break;
-        if (e.kind != NUMBER) return false;
-        v[got++] = e.num;
-    }
-    if (got != 8 || token(&lx).kind) return false;
-    bool ident = true;
+    if (absent(decode)) return true;
+    if (!read_numbers(file, decode, v, 8)) return false;
     for (int c = 0; c < 4; ++c) {
-        double lo = v[2 * c], hi = v[2 * c + 1];
-        if (lo != 0.0 || hi != 1.0) ident = false;
-        for (int k = 0; k < 256; ++k) {
-            double x = lo + (hi - lo) * (k / 255.0);
-            if (x < 0.0) x = 0.0;
-            else if (x > 1.0) x = 1.0;
-            lut[c][k] = (Byte)(x * 255.0 + 0.5);
-        }
+        const double lo = v[2 * c], hi = v[2 * c + 1];
+        if (lo != 0 || hi != 1) extra->has_cmyk_lut = true;
+        for (int k = 0; k < 256; ++k) extra->cmyk_lut[c][k] = channel255(fmax(0, fmin(1, lo + (hi - lo) * (k / 255.0))) * 255);
     }
-    *has_lut = !ident;
     return true;
+}
+
+// Whether a /Decode or a /Range has the usual values for n components, as it does if there is none.
+static bool zero_to_one(File *file, Obj list, int n)
+{
+    double v[8];
+    if (absent(list)) return true;
+    if (!read_numbers(file, list, v, 2 * n)) return false;
+    for (int i = 0; i < 2 * n; ++i)
+        if (v[i] != (i & 1)) return false;
+    return true;
+}
+
+// Whether a space has nothing but four inks from 0 to 1, and their profile if there is one.
+static bool four_inks(File *file, Obj space, Obj *profile)
+{
+    *profile = (Obj){0};
+    if (name(space, "DeviceCMYK") || name(space, "CMYK")) return true;
+    if (space.kind != ARRAY || !name(resolve(file, item(space, 0)), "ICCBased")) return false;
+    const Obj d = resolve(file, item(space, 1));
+    size_t n = 0;
+    if (d.kind != DICT || !natural(get(file, d, "N"), 4, &n) || n != 4) return false;
+    *profile = d;
+    return zero_to_one(file, get(file, d, "Range"), 4);
+}
+
+static Obj color_space(File *file, Obj d)
+{
+    const Obj space = get(file, d, "ColorSpace");
+    return space.kind == ARRAY && !item(space, 1).kind && item(space, 0).kind ? resolve(file, item(space, 0)) : space;
+}
+
+// How many components the samples of a picture have, as far as its colour space tells.
+static size_t components(File *file, Obj d)
+{
+    const Obj space = color_space(file, d), family = space.kind == ARRAY ? resolve(file, item(space, 0)) : space;
+    size_t n = 1;
+    if (name(family, "DeviceRGB") || name(family, "RGB") || name(family, "CalRGB") || name(family, "Lab")) n = 3;
+    else if (name(family, "DeviceCMYK") || name(family, "CMYK")) n = 4;
+    else if (name(family, "ICCBased")) (void)natural(get(file, resolve(file, item(space, 1)), "N"), 4, &n);
+    else if (name(family, "DeviceN")) {
+        const Obj names = resolve(file, item(space, 1));
+        for (n = 0; n < 32 && names.kind == ARRAY && item(names, (int)n).kind;) ++n;
+    }
+    return n;
+}
+
+// More samples or a larger mask than the codec keeps.
+static bool beyond_codec(File *file, Obj d)
+{
+    size_t w, h, bits = 1;
+    if (d.kind != DICT || !natural(get(file, d, "Width"), 1u << 30, &w) || !natural(get(file, d, "Height"), 1u << 30, &h))
+        return false;
+    (void)natural(get(file, d, "BitsPerComponent"), 16, &bits);
+    return !codec_takes(w, h, components(file, d) * bits);
+}
+
+// A list of the samples that are not seen.
+static bool open_key(File *file, Obj key, Image *s)
+{
+    double v[16];
+    if (s->jpeg || !read_numbers(file, key, v, 2 * s->raw_comps)) return false;
+    // Samples of less than eight bits are unpacked to 255 for all, but for places in a palette.
+    const int scale = s->bpc < 8 && s->mode != SM_PLACES ? 255 / ((1 << s->bpc) - 1) : 1;
+    for (int i = 0; i < 2 * s->raw_comps; ++i) s->extra->key[i] = scale * (int)fmax(-1, fmin(65536, v[i]));
+    return s->has_ckey = true;
+}
+
+// How the samples become colours. veil: the picture is a mask, which has only grays.
+static bool open_colors(File *file, Obj d, bool veil, Image *s)
+{
+    const Obj space = color_space(file, d), decode = get(file, d, "Decode"), key = veil ? (Obj){0} : get(file, d, "Mask");
+    const bool rgb = name(space, "DeviceRGB") || name(space, "RGB");
+    const bool gray = name(space, "DeviceGray") || name(space, "G") || (veil && absent(space));
+    const size_t n = components(file, d);
+    StreamExtra *e = s->extra = mem_zero(1, sizeof *e);
+    Obj profile;
+    if (!e || (veil && !gray)) return false;
+    s->mode = SM_BYTES;
+    s->comps = s->raw_comps = gray ? 1 : 3;
+    if ((rgb || gray) && linear_decode(file, decode, s)) {
+        if (s->bpc == 16) s->mode = SM_DEEP;
+    } else if (four_inks(file, space, &profile)) {
+        s->raw_comps = 4;
+        s->is_cmyk = true;
+        if (!(e->press = press_open(file, profile)) || !cmyk_decode_lut(file, decode, e)) return false;
+    } else if (space.kind == ARRAY && n <= 4 && zero_to_one(file, decode, (int)n) &&
+               (s->icc = codec_icc_acquire(file, space, &s->comps)))
+        s->raw_comps = s->comps;
+    else if (s->jpeg || veil) return false;
+    else if (s->bpc <= 8 && codec_palette(file, space, s->bpc, decode, e->pal16, e->pal8, &e->pal_u8)) {
+        s->mode = SM_PLACES;
+        s->comps = 3;
+        s->raw_comps = 1;
+        for (int k = 0; e->pal_u8 && k < 256; ++k)
+            e->pal64[k] = (uint64_t)e->pal8[k][0] << 40 | (uint64_t)e->pal8[k][1] << 20 | e->pal8[k][2];
+    } else {
+        s->mode = SM_DEEP;
+        s->comps = 3;
+        if (!(e->grid = codec_grid_open(file, space, s->bpc, decode, beyond_codec(file, d), &s->raw_comps))) return false;
+    }
+    if (s->mode == SM_DEEP || (s->mode == SM_PLACES && !e->pal_u8)) s->sample_scale = 255.0 / 65535.0;
+    return key.kind != ARRAY || open_key(file, key, s);
+}
+
+static bool open_predictor(File *file, Obj params, Image *s)
+{
+    const Obj kind = get(file, params, "Predictor");
+    if (!kind.kind || kind.num == 1) return true;
+    const Obj colors = get(file, params, "Colors"), columns = get(file, params, "Columns"),
+              bits = get(file, params, "BitsPerComponent");
+    if ((kind.num != 2 && !(kind.num >= 10 && kind.num <= 15)) ||
+        (colors.kind ? colors.num : 1) != s->raw_comps || (columns.kind ? columns.num : 1) != s->width ||
+        (bits.kind ? bits.num : 8) != s->bpc)
+        return false;
+    s->pred = (int)kind.num;
+    s->filter = s->pred >= 10;
+    return true;
+}
+
+// Finds out how the rows of a picture can be read one after the other. The samples of a mask, one of eight
+// bits or a stencil, are how much it lets through. close_rows() has to follow in any case.
+static bool open_rows(File *file, Obj d, bool veil, Image *s)
+{
+    size_t w, h, bits = 1;
+    const bool stencil = word(get(file, d, "ImageMask"), "true");
+    const Obj depth = get(file, d, "BitsPerComponent");
+    *s = (Image){.pred = 1, .sample_scale = 1, .early = 1};
+    if (!natural(get(file, d, "Width"), 1u << 30, &w) || !natural(get(file, d, "Height"), 1u << 30, &h) || !w || !h ||
+        field(d, "Alternates").kind || field(d, "SMaskInData").kind || (stencil && depth.kind && depth.num != 1) ||
+        (!stencil && !natural(depth, 16, &bits)) || !bits || (bits & (bits - 1)) || !stream_open(file, d, &s->packing))
+        return false;
+    Payload *packing = &s->packing;
+    const int last = packing->count - 1;
+    const Packing kind = last < 0 ? BY_FLATE : packing->filter[last].kind;
+    const Obj params = last < 0 ? (Obj){0} : packing->filter[last].params;
+    s->width = (int)w;
+    s->height = (int)h;
+    s->bpc = (int)bits;
+    s->jpeg = bits == 8 && kind == BY_DCT;
+    if (!open_colors(file, d, veil, s)) return false;
+    if (stencil) s->invert[0] = !s->invert[0];
+    if (s->jpeg) {
+        if (!jpeg_transform(file, params, &s->transform) || !stream_front(file, packing)) return false;
+        s->data = packing->data;
+        s->hostile = codec_jpeg_unreasonable(s->data, s->width, s->height, s->raw_comps);
+        s->row_bytes = s->bytes = w * (size_t)s->comps;
+        return !s->hostile && codec_jpeg_streamable(s->data, s->width, s->height, s->raw_comps);
+    }
+    // What is compressed stays so. Digits in front of it, or alone, are decoded as a whole.
+    const bool fax = kind == BY_FAX && bits * (size_t)s->raw_comps == 1 &&
+                     codec_group_4(file, params, s->width, s->height, &s->aligned, &s->black);
+    const bool scan = kind == BY_JBIG2 && bits * (size_t)s->raw_comps == 1 && absent(get(file, params, "JBIG2Globals"));
+    const bool pressed = last >= 0 && (kind <= BY_LZW || kind == BY_RUNS || fax || scan);
+    const Obj early = get(file, params, "EarlyChange");
+    if ((kind > BY_RUNS && !fax && !scan) || (kind <= BY_LZW && !open_predictor(file, params, s)) ||
+        (kind == BY_LZW && !absent(early) && !natural(early, 1, &s->early)) ||
+        !stream_strip(file, packing, pressed, (size_t)1 << 30) ||
+        (scan && !jbig2_flows(packing->data, s->width, s->height)))
+        return false;
+    s->data = packing->data;
+    s->row_bytes = (w * (size_t)s->raw_comps * bits + 7) / 8;
+    s->bytes = s->row_bytes + (size_t)s->filter;
+    return s->bytes <= ((size_t)1 << 34) / h;
+}
+
+static void close_rows(Image *s)
+{
+    stream_close(&s->packing);
+    codec_icc_release(s->icc);
+    if (s->extra) codec_grid_close(s->extra->grid);
+    mem_free(s->extra);
+}
+
+// Paints the picture that open_rows() has found into the window. The samples have to contract, or at least
+// not to grow.
+static bool read_rows(File *file, Image *s, Frame *im, Matrix m, Box window)
+{
+    // Work in a logical frame whose axes follow source rows and
+    // columns, including page rotations and reflected image matrices.
+    s->im = im;
+    s->transpose = !m.a;
+    const double u = s->transpose ? m.b : m.a, v = s->transpose ? -m.c : -m.d;
+    const int cols = s->transpose ? im->h : im->w, rows = s->transpose ? im->w : im->h, w = s->width, h = s->height;
+    s->cols_count = cols;
+    s->rows_count = rows;
+    s->flip_x = u < 0;
+    s->flip_y = v < 0;
+    double ax = s->flip_x ? -1 : 1, ay = s->flip_y ? -1 : 1;
+    Matrix logical = {s->transpose ? 0 : ax, s->transpose ? ay : 0, s->transpose ? ax : 0,
+                      s->transpose ? 0 : ay, s->flip_x ? cols : 0,  s->flip_y ? rows : 0};
+    m = concat(logical, m);
+    window = intersect(mapped_box(logical, window), (Box){0, 0, cols, rows});
+    const Box bounds = s->bounds = intersect(mapped_box(m, (Box){0, 0, 1, 1}), window);
+    if (!nonempty(bounds)) return true;
+    s->jpeg_orig_w = w;
+    s->jpeg_orig_h = h;
+    s->jpeg_scale = 1;
+    s->sx = m.a / w;
+    s->sy = -m.d / h;
+    s->top = m.f + m.d;
+    if (s->slant) s->bounds = window;  // the last cells may have fewer samples
+    if (s->jpeg) {
+        double rmin = fmin(w / fabs(u), h / fabs(v));
+        // Keep >= 3x oversampling for 2x2 and 1x1 block-average IDCTs to preserve
+        // sharp scanned text; exact 4x4 block-average IDCT stays tight from >= 3x shrink.
+        int sd = (rmin >= 24.0) ? 8 : (rmin >= 12.0) ? 4 : (rmin >= 3.0) ? 2 : 1;
+        if (s->slant) sd = (int)(fmin(rmin, 8) + .5);  // a cell is made of whole averages
+        while (sd > 1 && (w < 16 * sd || h < 16 * sd)) sd >>= 1;
+        s->jpeg_scale = sd;
+        s->width = (w + sd - 1) / sd;
+        s->height = (h + sd - 1) / sd;
+        s->sx *= sd;
+        s->sy *= sd;
+        s->row_bytes = s->bytes = (size_t)s->width * (size_t)s->comps;
+    }
+    s->from = (int)floor(bounds.x0);
+    s->to = (int)ceil(bounds.x1);
+    s->ring_base = (int)floor(bounds.y0);
+    const bool own_bands = s->jpeg && down_first(s);
+    s->ring_count = 2;
+    s->cols = mem_new((size_t)cols, sizeof *s->cols);
+    bool ok = s->cols != NULL;
+    if (s->jpeg) {
+        s->ring = own_bands ? NULL : mem_zero((size_t)s->ring_count, sizeof *s->ring);
+        ok = ok && (own_bands || (s->ring && open_band(&s->split, s)));
+        for (int k = 0; ok && s->ring && k < s->ring_count; ++k) ok = open_band(s->ring + k, s);
+    } else if (desk_rows(s) > LENGTHY) ok = open_lengthy(s) && ok;
+    else {
+        s->carry = mem_new(s->bytes + 64, 1);
+        ok = open_desk(s, s->ring_count) && s->carry && ok;
+    }
+    if (ok) {
+        s->vis_x0 = s->width;
+        s->vis_x1 = 0;
+        for (int x = s->from; x < s->to; ++x) {
+            const Footprint c = s->cols[x] = column(x, s->bounds.x0, s->bounds.x1, m.e, s->sx, s->width);
+            const int first = c.left ? c.first - 1 : c.first, limit = c.right ? c.limit + 1 : c.limit;
+            if (c.area > 0 && first < s->vis_x0) s->vis_x0 = first;
+            if (c.area > 0 && limit > s->vis_x1) s->vis_x1 = limit;
+        }
+        if (s->vis_x1 < s->vis_x0) s->vis_x0 = s->vis_x1 = 0;
+        s->vis_y0 = (int)fmin(s->height, fmax(0, floor((bounds.y0 - s->top) / s->sy)));
+        s->vis_y1 = (int)fmax(s->vis_y0, fmin(s->height, ceil((bounds.y1 - s->top) / s->sy)));
+        if (s->jpeg) ok = jpeg_rows(s, s->data, s->transform, file_pool(file));
+        else ok = stream_rows(s, file_pool(file)) && s->row == s->height && !s->used;
+        if (ok && s->ring) flush_all(s);
+    }
+    close_lengthy(s);
+    close_desk(s);
+    mem_free(s->carry);
+    mem_free(s->cols);
+    return ok;
 }
 
 // Fewer bytes are unpacked as a whole. Then all threads can take part in what follows.
 enum { STREAM_BYTES = 8 << 20 };
 
-static bool try_stream_rgb8(File *file, Frame *im, const Placed *op, bool bare, bool *handled)
+static bool worth_streaming(File *file, Obj d, size_t w, size_t h)
+{
+    Payload packing;
+    size_t bits;
+    if (!natural(get(file, d, "BitsPerComponent"), 16, &bits)) return false;
+    if (bits == 8 && stream_open(file, d, &packing)) {
+        const bool jpeg = stream_codec(&packing) == BY_DCT;
+        stream_close(&packing);
+        if (jpeg) return true;
+    }
+    // Samples of one bit stay packed. Counting them is faster than adding up colours.
+    if (bits == 1 && w <= 32768 && h <= 32768 && w * h <= 1u << 29) return false;
+    return (double)w * h * components(file, d) * bits > 8. * STREAM_BYTES;
+}
+
+// Paints a large upright picture from its rows, if nothing hides or changes it. handled: nobody else can.
+static bool stream_picture(File *file, Frame *im, const Placed *op, bool bare, bool *handled)
 {
     *handled = false;
-    Obj d = op->draw->resource;
-    Matrix m = op->ctm;
+    const Obj d = op->draw->resource, key = get(file, d, "Mask");
+    const Matrix m = op->ctm;
+    const double u = m.a ? m.a : m.b, v = m.a ? m.d : m.c;
     Box window;
-    bool transpose = !m.a;
-    double u = transpose ? m.b : m.a, v = transpose ? -m.c : -m.d;
-    size_t w, h, bpc_val;
+    size_t w, h;
     // Both axes must contract by at least two, and the image must be large enough
     // that streaming beats Tier 2's cached decoded planes (small icons belong in Tier 2).
-    if (!plain(op->draw->ink) || !axial(m) || !u || !v || !natural(get(file, d, "Width"), 1u << 22, &w) ||
-        !natural(get(file, d, "Height"), 1u << 22, &h) || !w || !h || w * h < (1u << 16) || fabs(u) > .5 * w ||
-        fabs(v) > .5 * h || w * h > (size_t)1 << 32 || picture_clip(op, &window))
+    if (!plain(op->draw->ink) || !axial(m) || !u || !v || !natural(get(file, d, "Width"), 1u << 30, &w) ||
+        !natural(get(file, d, "Height"), 1u << 30, &h) || w * h < 1u << 16 || fabs(u) > .5 * w || fabs(v) > .5 * h ||
+        picture_clip(op, &window) || (!absent(key) && key.kind != ARRAY) || (!bare && field(d, "SMask").kind) ||
+        word(get(file, d, "ImageMask"), "true") || !worth_streaming(file, d, w, h))
         return false;
-    Obj mask_obj = get(file, d, "Mask");
-    bool has_mask_arr = mask_obj.kind == ARRAY;
-    if ((mask_obj.kind && !word(mask_obj, "null") && !has_mask_arr) || (!bare && field(d, "SMask").kind) ||
-        field(d, "Alternates").kind || word(get(file, d, "ImageMask"), "true") || field(d, "SMaskInData").kind ||
-        field(d, "OC").kind || !natural(get(file, d, "BitsPerComponent"), 16, &bpc_val) ||
-        (bpc_val != 1 && bpc_val != 2 && bpc_val != 4 && bpc_val != 8 && bpc_val != 16))
-        return false;
-
-    int bpc = (int)bpc_val;
-    Obj filters = get(file, d, "Filter");
-    Obj f0 = filters.kind == ARRAY ? resolve(file, item(filters, 0)) : filters;
-    Obj f1 = filters.kind == ARRAY ? resolve(file, item(filters, 1)) : (Obj){0};
-    Obj f2 = filters.kind == ARRAY ? resolve(file, item(filters, 2)) : (Obj){0};
-    bool flate_dct = bpc == 8 && filters.kind == ARRAY && (name(f0, "FlateDecode") || name(f0, "Fl")) &&
-                     (name(f1, "DCTDecode") || name(f1, "DCT")) && !f2.kind;
-    bool dct_plain = bpc == 8 && (name(filters, "DCTDecode") || name(filters, "DCT") ||
-                                  (filters.kind == ARRAY && (name(f0, "DCTDecode") || name(f0, "DCT")) && !f1.kind));
-    int dct_ct = -1;
-    if (dct_plain || flate_dct) {
-        Obj dp = get(file, d, "DecodeParms");
-        if (word(dp, "null")) dp = (Obj){0};
-        Obj dct_dp = {0};
-        if (flate_dct) {
-            if (dp.kind) {
-                if (dp.kind != ARRAY || item(dp, 2).kind) return false;
-                Obj dp0 = resolve(file, item(dp, 0));
-                Obj dp1 = resolve(file, item(dp, 1));
-                if (!dp0.kind || !dp1.kind) return false;
-                if (!word(dp0, "null")) {
-                    if (dp0.kind != DICT) return false;
-                    Obj pred0 = get(file, dp0, "Predictor");
-                    if (pred0.kind && !word(pred0, "null") && (pred0.kind != NUMBER || pred0.num != 1)) return false;
-                }
-                if (!word(dp1, "null")) dct_dp = dp1;
-            }
-        } else {
-            if (dp.kind == ARRAY && !item(dp, 1).kind && item(dp, 0).kind) dp = resolve(file, item(dp, 0));
-            if (dp.kind && !word(dp, "null")) dct_dp = dp;
-        }
-        if (dct_dp.kind) {
-            if (dct_dp.kind != DICT) return false;
-            Obj cto = get(file, dct_dp, "ColorTransform");
-            if (cto.kind && !word(cto, "null")) {
-                if (cto.kind != NUMBER || !(cto.num == 0 || cto.num == 1)) return false;
-                dct_ct = (int)cto.num;
-            }
-        }
-    }
-    bool is_jpeg = dct_plain || flate_dct;
-
-    Obj cs = get(file, d, "ColorSpace");
-    if (cs.kind == ARRAY && !item(cs, 1).kind && item(cs, 0).kind) cs = resolve(file, item(cs, 0));
-    bool cs_rgb = name(cs, "DeviceRGB") || name(cs, "RGB");
-    bool cs_gray = name(cs, "DeviceGray") || name(cs, "G");
-    bool cs_cmyk = bpc == 8 && (name(cs, "DeviceCMYK") || name(cs, "CMYK"));
-    Obj icc_cmyk_stm = {0};
-    if (!cs_cmyk && bpc == 8 && cs.kind == ARRAY && name(resolve(file, item(cs, 0)), "ICCBased")) {
-        Obj stm = resolve(file, item(cs, 1));
-        size_t icc_n = 0;
-        if (stm.kind == DICT && natural(get(file, stm, "N"), 4, &icc_n) && icc_n == 4) {
-            Obj ro = get(file, stm, "Range");
-            bool range_ok = !ro.kind || word(ro, "null");
-            if (!range_ok && ro.kind == ARRAY) {
-                double rv[8];
-                Lexer rl = elements(ro);
-                int got = 0;
-                while (got < 8) {
-                    Obj e = resolve(file, object(&rl));
-                    if (!e.kind) break;
-                    if (e.kind != NUMBER) {
-                        got = -1;
-                        break;
-                    }
-                    rv[got++] = e.num;
-                }
-                if (got == 8 && !token(&rl).kind) {
-                    range_ok = true;
-                    for (int c = 0; c < 4; ++c)
-                        if (rv[2 * c] != 0.0 || rv[2 * c + 1] != 1.0) range_ok = false;
-                }
-            }
-            if (range_ok) {
-                cs_cmyk = true;
-                icc_cmyk_stm = stm;
-            }
-        }
-    }
-    bool cs_idx = !is_jpeg && bpc <= 8 && cs.kind == ARRAY &&
-                  (name(resolve(file, item(cs, 0)), "Indexed") || name(resolve(file, item(cs, 0)), "I"));
-    if (!is_jpeg) {
-        size_t n = cs_rgb ? 3 : cs_cmyk ? 4 : 1;
-        if (cs.kind == ARRAY && !cs_cmyk && !cs_idx) (void)natural(get(file, resolve(file, item(cs, 1)), "N"), 4, &n);
-        if ((w * n * bpc + 7) / 8 * h <= STREAM_BYTES) return false;
-    }
-
-    // Samples of one bit stay packed. Counting them is faster than adding up colours.
-    if (bpc == 1 && w <= 32768 && h <= 32768 && w * h <= 1u << 29) return false;
-
-    Image s = {.im = im, .transpose = transpose, .bpc = bpc, .pred = 1, .sample_scale = 1.0};
-    Obj dec_obj = get(file, d, "Decode");
-    IccNative *icc = NULL;
-    StreamExtra *extra = NULL;
-
-    if (cs_rgb || cs_gray) {
-        s.comps = s.raw_comps = cs_rgb ? 3 : 1;
-        if (!linear_decode_ex(file, dec_obj, s.comps, s.invert, &s.custom_decode, s.dec_lo, s.dec_span)) return false;
-        if (has_mask_arr) {
-            if (is_jpeg || bpc != 8) return false;
-            extra = mem_zero(1, sizeof *extra);
-            if (!extra) return false;
-            Lexer lx = elements(mask_obj);
-            int got = 0, mv[6];
-            while (got < 6) {
-                Obj e = resolve(file, object(&lx));
-                if (!e.kind) break;
-                if (e.kind != NUMBER || !isfinite(e.num)) {
-                    mem_free(extra);
-                    return false;
-                }
-                mv[got++] = e.num < -1.0 ? -1 : (e.num > 256.0 ? 256 : (int)e.num);
-            }
-            if (got != s.comps * 2 || token(&lx).kind) {
-                mem_free(extra);
-                return false;
-            }
-            for (int c = 0; c < s.comps; ++c) {
-                extra->ck_lo[c] = mv[2 * c];
-                extra->ck_hi[c] = mv[2 * c + 1];
-            }
-            s.has_ckey = true;
-            s.mode = SM_CKEY_8;
-            s.extra = extra;
-        } else if (bpc == 8) s.mode = SM_RGB8;
-        else if (bpc == 16) {
-            s.mode = SM_U16;
-            s.sample_scale = 255.0 / 65535.0;
-        } else s.mode = SM_SUB8;
-    } else if (has_mask_arr) {
-        return false;
-    } else if (cs_idx) {
-        extra = mem_zero(1, sizeof *extra);
-        if (!extra) return false;
-        if (!codec_indexed_palette(file, cs, bpc, dec_obj, extra->pal16, extra->pal8, &extra->pal_u8)) {
-            mem_free(extra);
-            return false;
-        }
-        if (extra->pal_u8) {
-            for (int k = 0; k < 256; ++k) {
-                extra->pal64[k] = ((uint64_t)extra->pal8[k][0] << 40) | ((uint64_t)extra->pal8[k][1] << 20) |
-                                  (uint64_t)extra->pal8[k][2];
-            }
-            s.sample_scale = 1.0;
-        } else {
-            s.sample_scale = 255.0 / 65535.0;
-        }
-        s.mode = SM_INDEXED;
-        s.comps = 3;
-        s.raw_comps = 1;
-        s.extra = extra;
-    } else if (cs_cmyk) {
-        Press *pr = press_open(file, icc_cmyk_stm);
-        if (!pr) return false;
-        extra = mem_zero(1, sizeof *extra);
-        if (!extra) return false;
-        if (!parse_cmyk_decode_lut(file, dec_obj, extra->cmyk_lut, &extra->has_cmyk_lut)) {
-            mem_free(extra);
-            return false;
-        }
-        s.mode = is_jpeg ? SM_RGB8 : SM_CONVERT_8;
-        s.comps = 3;
-        s.raw_comps = 4;
-        s.is_cmyk = true;
-        extra->press = pr;
-        s.extra = extra;
-    } else if (bpc == 8 && cs.kind == ARRAY) {
-        int icc_n = 0;
-        icc = codec_icc_acquire(file, cs, &icc_n);
-        if (!icc) return false;
-        if (!linear_decode_ex(file, dec_obj, icc_n, s.invert, &s.custom_decode, s.dec_lo, s.dec_span) || s.invert[0] ||
-            s.invert[1] || s.invert[2] || s.custom_decode) {
-            codec_icc_release(icc);
-            return false;
-        }
-        s.comps = s.raw_comps = icc_n;
-        s.icc = icc;
-        s.mode = is_jpeg ? SM_RGB8 : SM_CONVERT_8;
-    } else {
-        return false;
-    }
-
-    Bytes raw = {0};
-    Buffer inner = {0};
-    bool compressed = false;
-    Obj params = {0};
-    if (dct_plain) {
-        if (!stream_payload(file, d, &raw)) {
-            codec_icc_release(icc);
-            mem_free(extra);
-            return false;
-        }
-        if (codec_jpeg_unreasonable(raw, (int)w, (int)h, s.raw_comps)) {
-            codec_icc_release(icc);
-            mem_free(extra);
-            *handled = true;
-            return false;
-        }
-        if (!codec_jpeg_streamable(raw, (int)w, (int)h, s.raw_comps)) {
-            codec_icc_release(icc);
-            mem_free(extra);
-            return false;
-        }
-    } else if (flate_dct) {
-        if (!inflate_payload(file, d, &inner, 64u << 20)) {
-            discard(&inner);
-            codec_icc_release(icc);
-            mem_free(extra);
-            return false;
-        }
-        if (codec_jpeg_unreasonable(bytes(&inner), (int)w, (int)h, s.raw_comps)) {
-            discard(&inner);
-            codec_icc_release(icc);
-            mem_free(extra);
-            *handled = true;
-            return false;
-        }
-        if (!codec_jpeg_streamable(bytes(&inner), (int)w, (int)h, s.raw_comps)) {
-            discard(&inner);
-            codec_icc_release(icc);
-            mem_free(extra);
-            return false;
-        }
-    } else {
-        Payload packing;
-        bool ok = stream_open(file, d, &packing) && stream_front(file, &packing) &&
-                  (stream_plain(&packing) || packing.filter[0].kind == BY_FLATE);
-        raw = packing.data;
-        inner = packing.own;
-        compressed = packing.count;
-        if (compressed) params = packing.filter[0].params;
-        if (!ok) {
-            discard(&inner);
-            codec_icc_release(icc);
-            mem_free(extra);
-            return false;
-        }
-    }
-    Obj pred = get(file, params, "Predictor");
-    if (pred.kind && pred.num != 1) {
-        Obj pcolors = get(file, params, "Colors");
-        Obj pcols = get(file, params, "Columns");
-        Obj pbpc = get(file, params, "BitsPerComponent");
-        bool colors_ok = pcolors.kind ? pcolors.num == s.raw_comps : s.raw_comps == 1;
-        bool cols_ok = pcols.kind ? pcols.num == w : w == 1;
-        bool bpc_ok = pbpc.kind ? pbpc.num == bpc : bpc == 8;
-        bool pred_png = (pred.num >= 10 && pred.num <= 15);
-        bool pred_tiff = (pred.num == 2);
-        if (!compressed || !(pred_png || pred_tiff) || !colors_ok || !cols_ok || !bpc_ok) {
-            discard(&inner);
-            codec_icc_release(icc);
-            mem_free(extra);
-            return false;
-        }
-        s.pred = (int)pred.num;
-        if (pred_png) {
-            s.filter = 1;
-        } else if (pred_tiff && s.mode == SM_RGB8) {
-            s.mode = SM_CONVERT_8;
-        }
-    }
-    *handled = true;
-    // Work in a logical frame whose axes follow source rows and
-    // columns, including page rotations and reflected image matrices.
-    int cols = s.transpose ? im->h : im->w, rows = s.transpose ? im->w : im->h;
-    s.cols_count = cols;
-    s.rows_count = rows;
-    s.flip_x = u < 0;
-    s.flip_y = v < 0;
-    double ax = s.flip_x ? -1 : 1, ay = s.flip_y ? -1 : 1;
-    Matrix logical = {s.transpose ? 0 : ax, s.transpose ? ay : 0, s.transpose ? ax : 0,
-                      s.transpose ? 0 : ay, s.flip_x ? cols : 0,  s.flip_y ? rows : 0};
-    m = concat(logical, m);
-    window = intersect(mapped_box(logical, window), (Box){0, 0, cols, rows});
-    Box bounds = intersect(mapped_box(m, (Box){0, 0, 1, 1}), window);
-    if (!nonempty(bounds)) {
-        discard(&inner);
-        codec_icc_release(icc);
-        mem_free(extra);
-        return true;
-    }
-    s.width = (int)w;
-    s.height = (int)h;
-    s.jpeg_orig_w = (int)w;
-    s.jpeg_orig_h = (int)h;
-    s.jpeg_scale = 1;
-    s.sx = m.a / (double)w;
-    s.sy = -m.d / (double)h;
-    s.top = m.f + m.d;
-    if (is_jpeg) {
-        double rmin = fmin((double)w / fabs(u), (double)h / fabs(v));
-        // Keep >= 3x oversampling for 2x2 and 1x1 block-average IDCTs to preserve
-        // sharp scanned text; exact 4x4 block-average IDCT stays tight from >= 3x shrink.
-        int sd = (rmin >= 24.0) ? 8 : (rmin >= 12.0) ? 4 : (rmin >= 3.0) ? 2 : 1;
-        while (sd > 1 && ((int)w < 16 * sd || (int)h < 16 * sd)) sd >>= 1;
-        s.jpeg_scale = sd;
-        s.width = ((int)w + sd - 1) / sd;
-        s.height = ((int)h + sd - 1) / sd;
-        s.sx = (m.a / (double)w) * (double)sd;
-        s.sy = (-m.d / (double)h) * (double)sd;
-    }
-    s.bounds = bounds;
-    s.from = (int)floor(bounds.x0);
-    s.to = (int)ceil(bounds.x1);
-    s.ring_base = (int)floor(bounds.y0);
-    if (s.ring_base < 0) s.ring_base = 0;
-    s.row_bytes = is_jpeg ? ((size_t)s.width * (size_t)s.comps) : ((w * (size_t)s.raw_comps * (size_t)bpc + 7) / 8);
-    s.bytes = s.row_bytes + s.filter;
-    bool use_vband = is_jpeg && s.row_bytes <= 65536 && s.sy >= 0.005;
-    s.ring_count = is_jpeg ? 2 : (s.mode == SM_RGB8 && cols <= 2048 ? 8 : 2);
-    s.cols = mem_new(cols, sizeof *s.cols);
-    bool ok = s.cols != NULL;
-    if (is_jpeg) {
-        s.ring = use_vband ? NULL : mem_zero(s.ring_count, sizeof *s.ring);
-        ok = ok && (use_vband || s.ring);
-        for (int k = 0; ok && s.ring && k < s.ring_count; ++k) ok = open_band(s.ring + k, (size_t)cols, false);
-    } else {
-        s.carry = mem_new(s.bytes + 64, 1);
-        s.zero = mem_zero(s.row_bytes + 64, 1);
-        ok = open_desk(&s, s.ring_count) && s.carry && s.zero && ok;
-    }
-    if (ok) {
-        int vx0 = s.width, vx1 = 0;
-        for (int x = s.from; x < s.to; ++x) {
-            s.cols[x] = column(x, bounds.x0, bounds.x1, m.e, s.sx, s.width);
-            if (s.cols[x].area > 0) {
-                int lo = s.cols[x].left ? s.cols[x].first - 1 : s.cols[x].first;
-                int hi = s.cols[x].right ? s.cols[x].limit + 1 : s.cols[x].limit;
-                if (lo < vx0) vx0 = lo;
-                if (hi > vx1) vx1 = hi;
-            }
-        }
-        if (vx0 < 0) vx0 = 0;
-        if (vx1 > s.width) vx1 = s.width;
-        if (vx1 < vx0) vx0 = vx1 = 0;
-        s.vis_x0 = vx0;
-        s.vis_x1 = vx1;
-        int vy0 = (int)floor((bounds.y0 - s.top) / s.sy);
-        int vy1 = (int)ceil((bounds.y1 - s.top) / s.sy);
-        if (vy0 < 0) vy0 = 0;
-        if (vy1 > s.height) vy1 = s.height;
-        if (vy1 < vy0) vy0 = vy1 = 0;
-        s.vis_y0 = vy0;
-        s.vis_y1 = vy1;
-        if (dct_plain) {
-            ok = jpeg_rows(&s, raw, dct_ct, file_pool(file));
-        } else if (flate_dct) {
-            ok = jpeg_rows(&s, bytes(&inner), dct_ct, file_pool(file));
-        } else ok = stream_rows(&s, file_pool(file), raw, compressed);
-        ok = ok && (is_jpeg || (s.row == s.height && !s.used));
-        if (ok && s.ring) flush_all(&s);
-        else if (!ok && is_jpeg && !s.flushed_any) *handled = false;
-    }
-    discard(&inner);
-    codec_icc_release(icc);
-    mem_free(extra);
-    close_desk(&s);
-    mem_free(s.carry);
-    mem_free(s.zero);
-    mem_free(s.cols);
+    Image s;
+    const bool open = open_rows(file, d, false, &s), ok = open && read_rows(file, &s, im, m, window);
+    *handled = ok || s.hostile || (open && (!s.jpeg || s.flushed_any));
+    close_rows(&s);
     return ok;
 }
 
@@ -5776,16 +2768,6 @@ static inline void poly_clip(const Poly *in, Poly *out, int axis, int sign, doub
     }
 }
 
-typedef struct {
-    int i0;
-    float w0, w1, ucov;
-    uint16_t iw0, iw1;
-} FastCol;
-typedef struct {
-    int i0, i1;
-    float w0, w1;
-    uint16_t iw0, iw1;
-} BilinCol;
 typedef struct Veil Veil;
 
 typedef struct {
@@ -5801,17 +2783,12 @@ typedef struct {
     Ink ink;
     // Transform info
     bool is_axial, is_transpose;
+    bool smooth;               // from the middle of a sample to that of the next one, where samples are larger than pixels
     double sx, sy, left, top;  // for axial: u = (X-left)*sx, v = (Y-top)*sy (swapped if transpose)
-    // Precomputed horizontal footprints for enlarged pictures
-    const FastCol *fast_cols;
-    const BilinCol *bilin_cols;
-    int ax_cmin, ax_cmax;
-    int k_in0, k_in1;
     // For general affine: maps device (X, Y) -> normalized (s, tau) in [0, 1]^2
     double ia, ib, ic, id, ie, inf;
-    double abs_det;  // |det(T_tex_to_dev)| = |det(m)|
-    // Scratch row buffers per worker slot
-    void *slot_rb[32];
+    double wide, high;  // a pixel, in parts of the picture
+    double abs_det;     // |det(T_tex_to_dev)| = |det(m)|
 } RenderJob;
 
 static inline double row_clip_cov(const float *ealpha, const Byte *calpha, int k)
@@ -5834,13 +2811,6 @@ static inline bool row_any_byte(const Byte *p, int n)
     return false;
 }
 
-static inline bool row_any(const float *p, int n)
-{
-    for (int i = 0; i < n; ++i)
-        if (p[i] > 0) return true;
-    return false;
-}
-
 static inline bool row_all_255(const Byte *p, int n)
 {
     int i = 0;
@@ -5855,12 +2825,6 @@ static inline bool row_all_255(const Byte *p, int n)
 }
 
 static inline double clamp01_i(double x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
-
-static inline Byte mul255(Byte d, Byte s)
-{
-    uint32_t t = (uint32_t)d * (uint32_t)s + 128u;
-    return (Byte)((t + (t >> 8)) >> 8);
-}
 
 static inline void composite_pixel(Byte *dst, Color rgb_premul, double alpha, double opacity, double clip_cov,
                                    Blend mode)
@@ -5900,13 +2864,11 @@ static inline void composite_pixel(Byte *dst, Color rgb_premul, double alpha, do
 // Colours up to 255 and an opacity up to 1, with the errors of rounding.
 static inline Fine fine(Four c)
 {
-    typedef int32_t Whole __attribute__((vector_size(16)));
     Whole v = __builtin_convertvector(c * (Four){257, 257, 257, 65535} + .5f, Whole), over = v > 65535;
     return __builtin_convertvector((v & ~over) | (over & 65535), Fine);
 }
 static inline Four coarse(Fine v, float share)
 {
-    typedef int32_t Whole __attribute__((vector_size(16)));
     return __builtin_convertvector(__builtin_convertvector(v, Whole), Four) *
            ((Four){1 / 257.f, 1 / 257.f, 1 / 257.f, 1 / 65535.f} * share);
 }
@@ -5984,6 +2946,17 @@ static inline AxisSpan axis_span(int pixel, double lo, double hi, double origin,
     double low = fmax(0, fmin(extent, fmin(a, b)));
     double high = fmax(0, fmin(extent, fmax(a, b)));
     return (AxisSpan){low, high, high > low ? 1.0 / fabs(inv_step) : 0};
+}
+
+// How many pixels a sample needs at least to be smoothed. With fewer it makes no difference.
+#define ENLARGED 1.001
+
+// The same for a smoothed picture. A pixel has a mix of the two samples whose middles are around the middle
+// of what is covered of it, and all together that part of them.
+static inline AxisSpan smooth_span(AxisSpan s, int extent)
+{
+    const double at = fmax(0, fmin(extent - 1, (s.low + s.high - 1) / 2));
+    return s.scale > ENLARGED ? (AxisSpan){at, at + 1, (s.high - s.low) * s.scale} : s;
 }
 
 static const float *row_alpha(const RenderJob *j, int row, int slot, const Byte **levels);
@@ -6154,6 +3127,48 @@ static inline void lay(const RenderJob *j, size_t at, Four own)
     else lay_on(j->im->data + 3 * at, own, j->ink.mode);
 }
 
+enum { PART = 32 };                    // pixels side by side that are painted at a time
+static const float WHOLE = 1 - 1e-6f;  // more of a pixel is all of it
+
+// Colours by a factor, of 65536, and more of them, of 256 for a level.
+static void scale_and_add(Byte *restrict q, const uint16_t *restrict times, const uint16_t *restrict more, int n)
+{
+    for (int k = 0; k < n; ++k) {
+        const uint16_t old = (uint16_t)(q[k] << 8), left = (uint16_t)((uint32_t)old * times[k] >> 16);
+        q[k] = (Byte)((uint16_t)(left + more[k]) >> 8);
+    }
+}
+
+// Lay colours on some pixels, and also on those below them in so many rows.
+static void lay_part(Byte *q, ptrdiff_t line, const Four *own, int n, int rows, Blend mode)
+{
+    bool any = false;
+    for (int k = 0; k < n; ++k) any |= own[k][3] > 0;
+    if (!any) return;
+    if (mode != NORMAL && mode != MULTIPLY) {
+        for (; rows--; q += line)
+            for (int k = 0; k < n; ++k)
+                if (own[k][3] > 0) lay_on(q + 3 * k, own[k], mode);
+        return;
+    }
+    // Each pixel takes three numbers. The fourth is overwritten next.
+    uint16_t times[3 * PART + 1], more[3 * PART + 1];
+    for (int k = 0; k < n; ++k) {
+        const float a = own[k][3] > WHOLE ? 1 : own[k][3], half = a < 1 || mode == MULTIPLY ? 129 : 128;
+        const Four most = {255 * a, 255 * a, 255 * a, 255 * a};
+        const Whole less = own[k] < most;
+        const Four add = (Four)(((Whole)own[k] & less) | ((Whole)most & ~less));
+        const Four left = mode == MULTIPLY ? 1 - a + add * (1 / 255.f) : (Four){1 - a, 1 - a, 1 - a};
+        // A half to round, and one more of 256 for the digits of a product that are cut off
+        const Whole factor = __builtin_convertvector(left * 65535 + .5f, Whole),
+                    sum = __builtin_convertvector((mode == MULTIPLY ? (Four){0} : add * 256) + half, Whole);
+        const Fine two[2] = {__builtin_convertvector(factor, Fine), __builtin_convertvector(sum, Fine)};
+        memcpy(times + 3 * k, two, sizeof *two);
+        memcpy(more + 3 * k, two + 1, sizeof *two);
+    }
+    for (; rows--; q += line) scale_and_add(q, times, more, 3 * n);
+}
+
 // The columns of samples that each pixel of a row lies on.
 typedef struct {
     int first, count;  // those that show at all
@@ -6161,7 +3176,7 @@ typedef struct {
     int *from;         // the first one for each pixel,
     float *share;      // as many shares,
     float *cover;      // and all of these together
-    bool all;          // every pixel is covered
+    int full, end;     // from the first to the last pixel that is covered
 } Columns;
 
 static void drop_columns(Columns *c)
@@ -6171,12 +3186,14 @@ static void drop_columns(Columns *c)
     mem_free(c->cover);
 }
 
-static bool look_up_columns(Columns *c, int x0, int n, double lo, double hi, double origin, double step, int extent)
+static bool look_up_columns(Columns *c, int x0, int n, double lo, double hi, double origin, double step, int extent,
+                            bool smooth)
 {
     int last = 0;
-    *c = (Columns){.first = extent, .taps = 1, .all = true};
+    *c = (Columns){.first = extent, .taps = 1, .end = n};
     for (int x = 0; x < n; ++x) {
         AxisSpan u = axis_span(x0 + x, lo, hi, origin, step, extent);
+        if (smooth) u = smooth_span(u, extent);
         if (!(u.scale > 0)) continue;
         const int from = (int)u.low, to = (int)ceil(u.high);
         if (from < c->first) c->first = from;
@@ -6191,18 +3208,17 @@ static bool look_up_columns(Columns *c, int x0, int n, double lo, double hi, dou
     if (!c->from || !c->cover || !c->share) return false;
     for (int x = 0; x < n; ++x) {
         AxisSpan u = axis_span(x0 + x, lo, hi, origin, step, extent);
-        if (!(u.scale > 0)) {
-            c->all = false;
-            continue;
-        }  // a pixel beside the picture
+        if (smooth) u = smooth_span(u, extent);
+        if (!(u.scale > 0)) continue;  // a pixel beside the picture
         const int from = (int)u.low;
         c->from[x] = from - c->first;
         c->cover[x] = (float)((u.high - u.low) * u.scale);
-        if (!(c->cover[x] > 1 - 1e-6f)) c->all = false;
         for (int i = from; i < u.high; ++i)
             c->share[(size_t)x * (size_t)c->taps + (size_t)(i - from)] =
                 (float)((fmin(i + 1, u.high) - fmax(i, u.low)) * u.scale);
     }
+    while (c->full < c->end && !(c->cover[c->full] > WHOLE)) ++c->full;
+    while (c->full < c->end && !(c->cover[c->end - 1] > WHOLE)) --c->end;
     return true;
 }
 
@@ -6213,8 +3229,9 @@ static bool look_up_columns(Columns *c, int x0, int n, double lo, double hi, dou
 typedef struct {
     const RenderJob *job;
     const DecodedImage *img;
-    double top, step;  // rows of pixels against rows of samples
     Columns c;
+    int top;      // of the rows of samples that there are
+    int rows;     // of pixels for a task
     int wide;     // numbers for a sum: without opacity 3, else 4
     bool plain;   // nothing of the page is seen through the picture
     size_t room;  // for each thread
@@ -6226,7 +3243,7 @@ enum { SHRINK_ROWS = 8 };
 static void add_samples(const Shrink *b, float *restrict sum, int r, int from, int to, float share, bool begin)
 {
     const DecodedImage *img = b->img;
-    const size_t at = (size_t)r * (size_t)img->w + (size_t)(b->c.first + from), n = 3 * (size_t)(to - from);
+    const size_t at = (size_t)(r - b->top) * (size_t)img->w + (size_t)(b->c.first + from), n = 3 * (size_t)(to - from);
     const uint16_t *a = img->alpha ? img->alpha + at : NULL;
     sum += b->wide * from;
     if (b->wide == 3) {
@@ -6266,9 +3283,9 @@ static void add_samples(const Shrink *b, float *restrict sum, int r, int from, i
     }
 }
 
-// A row of pixels, how much of each can be seen, and which of them at all.
+// Some rows of pixels that are alike, how much of each pixel can be seen, and which of them at all.
 typedef struct {
-    int y, from, to;
+    int y, count, from, to;
     float rows;
     const float *clip;
     const Byte *levels;
@@ -6276,61 +3293,103 @@ typedef struct {
 
 // With constants for the last two, so that the loop goes away.
 static inline __attribute__((always_inline)) void shrink_across(const Shrink *b, const float *sum, const Shown *s,
-                                                                int taps, int wide)
+                                                                bool plain, int taps, int wide)
 {
     const RenderJob *j = b->job;
-    const float *clip = s->clip, rows = s->rows;
-    const Byte *calpha = s->levels;
-    size_t at = (size_t)s->y * (size_t)j->im->w + (size_t)(j->wx0 + s->from);
     const float *share = b->c.share + (size_t)s->from * (size_t)b->c.taps;
-    const bool plain = b->plain && rows > 1 - 1e-6f && (!calpha || row_all_255(calpha + s->from, s->to - s->from));
-    for (int x = s->from; x < s->to; ++x, ++at, share += b->c.taps) {
-        const float *p = sum + (size_t)wide * (size_t)b->c.from[x];
-        Four own = four(p) * share[0];
-        for (int t = 1; t < taps; ++t) own += four(p + wide * t) * share[t];
-        if (plain) {
-            // The byte behind them is overwritten next.
-            Quad v = narrow(own + .5001f);
-            memcpy(j->im->data + 3 * at, &v, x + 1 < s->to ? 4 : 3);
-            continue;
+    const ptrdiff_t across = j->im->w;
+    for (int x = s->from; x < s->to; x += PART) {
+        const int n = s->to - x < PART ? s->to - x : PART;
+        const size_t at = (size_t)s->y * (size_t)across + (size_t)(j->wx0 + x);
+        Byte *q = j->im->data ? j->im->data + 3 * at : NULL;
+        Four own[PART];
+        for (int k = 0; k < n; ++k, share += b->c.taps) {
+            const float *p = sum + (size_t)wide * (size_t)b->c.from[x + k];
+            Four c = four(p) * share[0];
+            for (int t = 1; t < taps; ++t) c += four(p + wide * t) * share[t];
+            if (plain) {
+                // The byte behind them is overwritten next.
+                Quad v = narrow(c + .5001f);
+                memcpy(q + 3 * k, &v, k + 1 < n ? 4 : 3);
+                continue;
+            }
+            if (wide == 3) c[3] = b->c.cover[x + k] * s->rows;
+            float more = (float)j->ink.alpha;
+            if (s->clip) more *= s->clip[x + k];
+            else if (s->levels) more *= s->levels[x + k] * (1 / 255.f);
+            own[k] = c * more;
         }
-        if (wide == 3) own[3] = b->c.cover[x] * rows;
-        float more = (float)j->ink.alpha;
-        if (clip) more *= clip[x];
-        else if (calpha) more *= calpha[x] * (1 / 255.f);
-        own *= more;
-        if (own[3] > 0) lay(j, at, own);
+        if (plain) continue;
+        if (!j->layer) lay_part(q, 3 * across, own, n, s->count, j->ink.mode);
+        else
+            for (int r = 0; r < s->count; ++r)
+                for (int k = 0; k < n; ++k)
+                    if (own[k][3] > 0) j->layer[at + (size_t)(across * r + k)] = fine(own[k]);
     }
+    if (!plain || s->from >= s->to) return;
+    Byte *q = pixel_at(j->im, j->wx0 + s->from, s->y);
+    for (int r = 1; r < s->count; ++r) memcpy(q + 3 * across * r, q, 3 * (size_t)(s->to - s->from));
+}
+
+static void lay_shrunk(const Shrink *b, const float *sum, Shown s, int from, int to, bool plain)
+{
+    const int taps = b->c.taps;
+    if (from > s.from) s.from = from;
+    if (to < s.to) s.to = to;
+    if (b->wide == 3 && taps == 2) shrink_across(b, sum, &s, plain, 2, 3);
+    else if (b->wide == 3 && taps == 3) shrink_across(b, sum, &s, plain, 3, 3);
+    else if (b->wide == 3) shrink_across(b, sum, &s, plain, taps, 3);
+    else if (taps == 2) shrink_across(b, sum, &s, false, 2, 4);
+    else if (taps == 3) shrink_across(b, sum, &s, false, 3, 4);
+    else shrink_across(b, sum, &s, false, taps, 4);
 }
 
 static inline bool shown_pixel(const Shrink *b, const Shown *s, int x)
 { return b->c.cover[x] > 0 && (s->clip ? s->clip[x] > 0 : !s->levels || s->levels[x]); }
 
+// The rows of samples that a row of pixels shows. A part of one is like the whole of it.
+static AxisSpan row_span(const RenderJob *j, int y, int w, int h)
+{
+    const bool turn = j->is_transpose;
+    const int extent = turn ? w : h;
+    AxisSpan v = axis_span(y, j->rect_bounds.y0, j->rect_bounds.y1, turn ? j->left : j->top, turn ? j->sx : j->sy, extent);
+    if (j->smooth) v = smooth_span(v, extent);
+    const double low = floor(v.low);
+    return v.high > v.low && v.high <= low + 1 ? (AxisSpan){low, low + 1, (float)((v.high - v.low) * v.scale)} : v;
+}
+
+// How many rows of pixels show the same, from one on, at most so many.
+static int rows_alike(const RenderJob *j, int y, int most);
+
 static bool shrink_rows(void *arg, int band, int slot)
 {
     const Shrink *b = arg;
     const RenderJob *j = b->job;
+    const Columns *c = &b->c;
     float *sum = b->sums + (size_t)slot * b->room;
-    for (int i = band * SHRINK_ROWS; i < j->bh && i < (band + 1) * SHRINK_ROWS; ++i) {
+    const int end = (band + 1) * b->rows < j->bh ? (band + 1) * b->rows : j->bh;
+    for (int i = band * b->rows, count; i < end; i += count) {
+        count = 1;
         if (j->clip_alpha && !row_any_byte(j->clip_alpha + (size_t)i * (size_t)j->bw, j->bw)) continue;
-        AxisSpan v = axis_span(j->wy0 + i, j->rect_bounds.y0, j->rect_bounds.y1, b->top, b->step, b->img->h);
+        const AxisSpan v = row_span(j, j->wy0 + i, j->img->w, j->img->h);
         if (!(v.scale > 0)) continue;
-        Shown s = {.y = j->wy0 + i, .to = j->bw, .rows = (float)((v.high - v.low) * v.scale)};
+        count = rows_alike(j, j->wy0 + i, end - i);
+        Shown s = {.y = j->wy0 + i, .count = count, .to = j->bw, .rows = (float)((v.high - v.low) * v.scale)};
         s.clip = row_alpha(j, i, slot, &s.levels);
         while (s.from < s.to && !shown_pixel(b, &s, s.from)) ++s.from;
         while (s.from < s.to && !shown_pixel(b, &s, s.to - 1)) --s.to;
         if (s.from == s.to) continue;
-        const int taps = b->c.taps, first = (int)v.low, one = b->c.from[s.from], other = b->c.from[s.to - 1];
-        const int from = one < other ? one : other, limit = (one > other ? one : other) + taps;
-        const int to = limit < b->c.count ? limit : b->c.count;
+        const int first = (int)v.low, one = c->from[s.from], other = c->from[s.to - 1];
+        const int from = one < other ? one : other, limit = (one > other ? one : other) + c->taps;
+        const int to = limit < c->count ? limit : c->count;
         for (int r = first; r < v.high; ++r)
             add_samples(b, sum, r, from, to, (float)((fmin(r + 1, v.high) - fmax(r, v.low)) * v.scale), r == first);
-        if (b->wide == 3 && taps == 2) shrink_across(b, sum, &s, 2, 3);
-        else if (b->wide == 3 && taps == 3) shrink_across(b, sum, &s, 3, 3);
-        else if (b->wide == 3) shrink_across(b, sum, &s, taps, 3);
-        else if (taps == 2) shrink_across(b, sum, &s, 2, 4);
-        else if (taps == 3) shrink_across(b, sum, &s, 3, 4);
-        else shrink_across(b, sum, &s, taps, 4);
+        const bool plain = b->plain && s.rows > WHOLE && c->full < c->end &&
+                           (!s.levels || row_all_255(s.levels + s.from, s.to - s.from));
+        lay_shrunk(b, sum, s, 0, plain ? c->full : j->bw, false);
+        if (!plain) continue;
+        lay_shrunk(b, sum, s, c->full, c->end, true);
+        lay_shrunk(b, sum, s, c->end, j->bw, false);
     }
     return true;
 }
@@ -6339,7 +3398,7 @@ static bool shrink_rows(void *arg, int band, int slot)
 typedef struct {
     const Byte *from;
     Byte *to;
-    size_t size;
+    size_t size, across;  // of a sample, and samples in a row
     int w, h;
 } Turn;
 enum { TURN = 32 };
@@ -6348,9 +3407,9 @@ static inline __attribute__((always_inline)) void turn_block(const Turn *t, int 
 {
     const int x1 = x0 + TURN < t->w ? x0 + TURN : t->w, y1 = y0 + TURN < t->h ? y0 + TURN : t->h;
     for (int x = x0; x < x1; ++x) {
-        const Byte *p = t->from + ((size_t)y0 * (size_t)t->w + (size_t)x) * size;
+        const Byte *p = t->from + ((size_t)y0 * t->across + (size_t)x) * size;
         Byte *q = t->to + ((size_t)x * (size_t)t->h + (size_t)y0) * size;
-        for (int y = y0; y < y1; ++y, p += (size_t)t->w * size, q += size) memcpy(q, p, size);
+        for (int y = y0; y < y1; ++y, p += t->across * size, q += size) memcpy(q, p, size);
     }
 }
 
@@ -6367,10 +3426,14 @@ static bool turn_rows(void *arg, int band, int slot)
     return true;
 }
 
-static void *turned(Pool *pool, const void *from, size_t size, int w, int h)
+typedef struct {
+    int x, y, w, h;
+} Part;
+static void *turned(Pool *pool, const void *from, size_t size, int across, Part p)
 {
-    Turn t = {from, mem_new((size_t)w * (size_t)h, size), size, w, h};
-    if (t.to) parallel(pool, (w + TURN - 1) / TURN, turn_rows, &t);
+    const Byte *first = (const Byte *)from + ((size_t)p.y * (size_t)across + (size_t)p.x) * size;
+    Turn t = {first, mem_new((size_t)p.w * (size_t)p.h, size), size, (size_t)across, p.w, p.h};
+    if (t.to) parallel(pool, (p.w + TURN - 1) / TURN, turn_rows, &t);
     return t.to;
 }
 
@@ -6434,8 +3497,8 @@ static bool draw_veil(Pool *pool, const Byte *sample, int w, int h, Matrix m, Cu
                .step = turn ? y : -y};
     Byte *own = NULL;
     if ((double)w * h + (double)s->w * s->h < 1 << 16) pool = NULL;
-    if (turn && !(b.sample = own = turned(pool, sample, 1, w, h))) return false;
-    bool ok = look_up_columns(&b.c, 0, s->w, 0, s->w, turn ? m.e + m.c : m.e, turn ? -x : x, b.across);
+    if (turn && !(b.sample = own = turned(pool, sample, 1, w, (Part){0, 0, w, h}))) return false;
+    bool ok = look_up_columns(&b.c, 0, s->w, 0, s->w, turn ? m.e + m.c : m.e, turn ? -x : x, b.across, false);
     b.out = s->veil = mem_zero((size_t)s->w * (size_t)s->h, 1);
     if (ok && b.out && b.c.count > 0) {
         b.room = (size_t)(b.c.count + b.c.taps) + 4;
@@ -6448,26 +3511,42 @@ static bool draw_veil(Pool *pool, const Byte *sample, int w, int h, Matrix m, Cu
     return ok && b.out;
 }
 
+// Of a picture on its side only the rows and columns that are asked for are stood up.
+static bool stand_up(Pool *pool, Shrink *b, DecodedImage *own)
+{
+    const RenderJob *j = b->job;
+    const DecodedImage *img = j->img;
+    int first = img->w, end = 0;
+    for (int y = j->wy0; y < j->wy0 + j->bh; ++y) {
+        const AxisSpan v = row_span(j, y, img->w, img->h);
+        if (!(v.scale > 0)) continue;
+        if (v.low < first) first = (int)v.low;
+        if (v.high > end) end = (int)ceil(v.high);
+    }
+    if (first >= end) b->c.count = 0;
+    if (b->c.count <= 0) return true;
+    const Part p = {first, b->c.first, end - first, b->c.count};
+    b->top = first;
+    b->c.first = 0;
+    own->w = p.h;
+    own->h = p.w;
+    if (own->rgb8) own->rgb8 = turned(pool, img->rgb8, 3, img->w, p);
+    else if (own->rgb) own->rgb = turned(pool, img->rgb, 6, img->w, p);
+    if (own->alpha) own->alpha = turned(pool, img->alpha, 2, img->w, p);
+    return !img->rgb8 == !own->rgb8 && (own->rgb8 || !img->rgb == !own->rgb) && !img->alpha == !own->alpha;
+}
+
 static bool render_shrunk(Pool *pool, const RenderJob *j)
 {
     const bool turn = j->is_transpose;
     const double left = turn ? j->top : j->left, step = turn ? j->sy : j->sx;
     DecodedImage own = *j->img;
-    bool ok = true;
-    if (turn) {
-        own.w = j->img->h;
-        own.h = j->img->w;
-        if (own.rgb8) own.rgb8 = turned(pool, own.rgb8, 3, j->img->w, j->img->h);
-        else if (own.rgb) own.rgb = turned(pool, own.rgb, 6, j->img->w, j->img->h);
-        if (own.alpha) own.alpha = turned(pool, own.alpha, 2, j->img->w, j->img->h);
-        ok = !j->img->rgb8 == !own.rgb8 && (own.rgb8 || !j->img->rgb == !own.rgb) && !j->img->alpha == !own.alpha;
-    }
-    Shrink b = {.job = j,
-                .img = &own,
-                .top = turn ? j->left : j->top,
-                .step = turn ? j->sx : j->sy,
-                .wide = own.alpha || own.stencil ? 4 : 3};
-    ok = ok && look_up_columns(&b.c, j->wx0, j->bw, j->rect_bounds.x0, j->rect_bounds.x1, left, step, own.w);
+    // Where a sample has many rows of pixels, those of a task show the same.
+    const bool large = fabs(turn ? j->sx : j->sy) < .25;
+    Shrink b = {.job = j, .img = &own, .rows = large ? 4 * SHRINK_ROWS : SHRINK_ROWS, .wide = own.alpha || own.stencil ? 4 : 3};
+    bool ok = look_up_columns(&b.c, j->wx0, j->bw, j->rect_bounds.x0, j->rect_bounds.x1, left, step,
+                              turn ? own.h : own.w, j->smooth);
+    if (ok && turn) ok = stand_up(pool, &b, &own);
     if (ok && b.c.count > 0) {
         // The pixels at the end may look beyond the last column.
         b.room = (size_t)(b.c.count + b.c.taps) * (size_t)b.wide + 4;
@@ -6477,17 +3556,14 @@ static bool render_shrunk(Pool *pool, const RenderJob *j)
             slots = 1;
         }
         b.sums = mem_zero(b.room * slots, sizeof *b.sums);
-        b.plain = b.wide == 3 && b.c.all && !j->extra_alpha && !j->veil && j->ink.alpha == 1 && j->ink.mode == NORMAL &&
-                  !j->layer;
-        ok = b.sums && parallel(pool, (j->bh + SHRINK_ROWS - 1) / SHRINK_ROWS, shrink_rows, &b);
+        b.plain = b.wide == 3 && !j->extra_alpha && !j->veil && j->ink.alpha == 1 && j->ink.mode == NORMAL && !j->layer;
+        ok = b.sums && parallel(pool, (j->bh + b.rows - 1) / b.rows, shrink_rows, &b);
         mem_free(b.sums);
     }
     drop_columns(&b.c);
-    if (turn) {
-        mem_free(own.rgb8);
-        if (!j->img->rgb8) mem_free(own.rgb);
-        mem_free(own.alpha);
-    }
+    if (own.rgb8 != j->img->rgb8) mem_free(own.rgb8);
+    if (own.rgb != j->img->rgb) mem_free(own.rgb);
+    if (own.alpha != j->img->alpha) mem_free(own.alpha);
     return ok;
 }
 
@@ -6636,7 +3712,6 @@ struct Veil {
     RenderJob job;  // with the scale of the mask
     DecodedImage view;
     BitJob bits;         // of a mask with samples of one bit
-    BilinCol *cols;      // of the mask of a smooth picture
     Stretch *stretches;  // else which columns a pixel takes
     float *parts;        // and one over their number
     int first, w;
@@ -6685,24 +3760,6 @@ static void veil_samples(const Veil *l, AxisSpan v, int slot, float *out)
     }
 }
 
-// The same between the middles of the samples, where the picture is smooth too.
-static void veil_smooth(const Veil *l, int y, int slot, float *out)
-{
-    const RenderJob *j = &l->job;
-    const DecodedMask *m = j->mask;
-    float *sum = l->sums + (size_t)slot * ((size_t)l->w + 2);
-    double v = fmax(0, fmin(m->h - 1, (j->id * (y + .5) + j->inf) * m->h - .5));
-    const size_t top = (size_t)v, next = top + 1 < (size_t)m->h ? top + 1 : top, first = (size_t)l->first;
-    const float part = (float)(v - (double)top);
-    for (int i = 0; i < l->w; ++i) {
-        float up = (float)mask_sample(m, first + (size_t)i, top), down = (float)mask_sample(m, first + (size_t)i, next);
-        sum[i] = (up + (down - up) * part) * (1 / 65535.f);
-    }
-    memset(out, 0, (size_t)j->bw * sizeof *out);
-    for (int x = j->k_in0; x < j->k_in1; ++x)
-        out[x] = sum[l->cols[x].i0] * l->cols[x].w0 + sum[l->cols[x].i1] * l->cols[x].w1;
-}
-
 // How much of the picture is seen in each pixel of a row, apart from its own
 // edges and opacity: as parts, or in levels, or neither if all of it is.
 static const float *row_alpha(const RenderJob *j, int row, int slot, const Byte **levels)
@@ -6714,21 +3771,13 @@ static const float *row_alpha(const RenderJob *j, int row, int slot, const Byte 
     *levels = l ? NULL : level;
     if (!l) return clip;
     float *out = l->rows + 2 * (size_t)slot * bw, *cut = out + bw;
-    if (l->cols) veil_smooth(l, j->wy0 + row, slot, out);
-    else {
-        const bool turn = j->is_transpose;
-        AxisSpan v = axis_span(j->wy0 + row, j->rect_bounds.y0, j->rect_bounds.y1, turn ? l->job.left : l->job.top,
-                               turn ? l->job.sx : l->job.sy, turn ? l->view.w : l->view.h),
-                 *last = l->last + slot;
-        // A part of one sample is like the whole of it.
-        if (v.high > v.low && v.high <= floor(v.low) + 1) v.high = 1 + (v.low = floor(v.low));
-        if (!(v.scale > 0)) memset(out, 0, bw * sizeof *out);
-        else if (!(last->scale > 0) || v.low != last->low || v.high != last->high) {
-            if (l->view.bits) veil_bits(&l->bits, v, slot, out);
-            else veil_samples(l, v, slot, out);
-        }
-        *last = v;
+    AxisSpan v = row_span(&l->job, j->wy0 + row, l->view.w, l->view.h), *last = l->last + slot;
+    if (!(v.scale > 0)) memset(out, 0, bw * sizeof *out);
+    else if (!(last->scale > 0) || v.low != last->low || v.high != last->high) {
+        if (l->view.bits) veil_bits(&l->bits, v, slot, out);
+        else veil_samples(l, v, slot, out);
     }
+    *last = v;
     if (clip)
         for (size_t x = 0; x < bw; ++x) cut[x] = out[x] * clip[x];
     else if (level)
@@ -6736,11 +3785,29 @@ static const float *row_alpha(const RenderJob *j, int row, int slot, const Byte 
     return clip || level ? cut : out;
 }
 
+static int rows_alike(const RenderJob *j, int y, int most)
+{
+    int n = 1;
+    if (j->extra_alpha || j->clip_alpha) return n;
+    for (const Veil *l = NULL;; l = j->veil) {
+        const RenderJob *k = l ? &l->job : j;
+        const int w = l ? l->view.w : j->img->w, h = l ? l->view.h : j->img->h;
+        const AxisSpan v = row_span(k, y, w, h);
+        for (n = 1; n < most; ++n) {
+            const AxisSpan u = row_span(k, y + n, w, h);
+            if (u.low != v.low || u.high != v.high || u.scale != v.scale) break;
+        }
+        most = n;
+        if (l || !j->veil) return n;
+    }
+}
+
 // A mask as a stencil.
 static DecodedImage view_mask(const DecodedMask *mask)
 {
     DecodedImage v = {
-        .w = mask->w, .h = mask->h, .stencil = true, .alpha = mask->alpha, .bits = mask->bits, .stride = mask->stride};
+        .w = mask->w, .h = mask->h, .stencil = true, .interpolate = mask->interpolate,
+        .alpha = mask->alpha, .bits = mask->bits, .stride = mask->stride};
     for (int i = 0; i < 2; ++i) v.two[i][3] = mask->two[i];
     return v;
 }
@@ -6748,7 +3815,6 @@ static DecodedImage view_mask(const DecodedMask *mask)
 static void veil_close(Veil *l)
 {
     if (l->view.bits) bits_close(&l->bits);
-    mem_free(l->cols);
     mem_free(l->stretches);
     mem_free(l->parts);
     mem_free(l->sums);
@@ -6756,39 +3822,15 @@ static void veil_close(Veil *l)
     mem_free(l->last);
 }
 
-static bool smooth_columns(Veil *l, int slots)
-{
-    const RenderJob *j = &l->job;
-    const int w = l->view.w;
-    int first = w, last = 0;
-    l->cols = mem_new((size_t)j->bw, sizeof *l->cols);
-    if (!l->cols) return false;
-    for (int x = j->k_in0; x < j->k_in1; ++x) {
-        double u = fmax(0, fmin(w - 1, (j->ia * (j->wx0 + x + .5) + j->ie) * w - .5));
-        int i = (int)u;
-        l->cols[x] = (BilinCol){.i0 = i, .i1 = i + 1 < w ? i + 1 : i, .w0 = (float)(i + 1 - u), .w1 = (float)(u - i)};
-        if (i < first) first = i;
-        if (l->cols[x].i1 >= last) last = l->cols[x].i1 + 1;
-    }
-    for (int x = j->k_in0; x < j->k_in1; ++x) {
-        l->cols[x].i0 -= first;
-        l->cols[x].i1 -= first;
-    }
-    l->first = first;
-    l->w = last > first ? last - first : 0;
-    l->sums = mem_new((size_t)slots * ((size_t)l->w + 2), sizeof *l->sums);
-    return l->sums != NULL;
-}
-
 // The scale of the job is that of the mask.
-static bool veil_open(Veil *l, const RenderJob *j, bool smooth, int slots)
+static bool veil_open(Veil *l, const RenderJob *j, int slots)
 {
     *l = (Veil){.job = *j, .view = view_mask(j->mask)};
     l->job.ink = (Ink){.alpha = 1};
+    l->job.smooth = l->view.interpolate;
     l->rows = mem_new(2 * (size_t)slots * (size_t)j->bw, sizeof *l->rows);
     l->last = mem_zero((size_t)slots, sizeof *l->last);
     if (!l->rows || !l->last) return false;
-    if (smooth) return smooth_columns(l, slots);
     if (l->view.bits) return bits_open(&l->bits, &l->job, &l->view, slots);
     const bool turn = j->is_transpose;
     const int extent = turn ? l->view.h : l->view.w;
@@ -6800,6 +3842,7 @@ static bool veil_open(Veil *l, const RenderJob *j, bool smooth, int slots)
     for (int again = 0; again < 2; ++again) {
         for (int x = 0; x < j->bw; ++x) {
             AxisSpan u = axis_span(j->wx0 + x, j->rect_bounds.x0, j->rect_bounds.x1, origin, step, extent);
+            if (l->job.smooth) u = smooth_span(u, extent);
             if (again) {
                 bool seen = u.high > u.low;
                 l->stretches[x] = seen ? stretch(u.low - first, u.high - first) : (Stretch){1, 1, 0, 0};
@@ -7329,7 +4372,6 @@ static bool render_affine_row(void *arg, int row, int slot)
 // integral of the samples over a pixel is that of their running totals, added up
 // from the left, along its border by height. Pixels side by side share a border,
 // and from one column of samples to the next the totals are a straight line.
-typedef double Total __attribute__((vector_size(32), aligned(8)));  // r, g, b by opacity, and opacity
 typedef struct {
     double u, v, du, dv, per;
 } Side;                                        // of a pixel, seen downwards
@@ -7577,6 +4619,142 @@ static bool set_slant(SlantJob *b, RenderJob *j)
     return b->x1 > b->x0 && b->y1 > b->y0;
 }
 
+// A copy of a picture with fewer samples, each the mean of those it stands for. Those that a
+// border cuts count for both sides.
+typedef struct {
+    const DecodedImage *img;
+    DecodedImage *to;
+    double across, down;  // samples for one
+} Reduce;
+
+static inline Four sample_four(const DecodedImage *img, int x, int y)
+{
+    double c[4];
+    fetch_texel(img, (Color){1, 1, 1}, x, y, c, c + 1, c + 2, c + 3);
+    return (Four){(float)(c[0] * c[3]), (float)(c[1] * c[3]), (float)(c[2] * c[3]), (float)c[3]};
+}
+
+// The sum of the whole samples from x to end in a row
+static inline Four samples_sum(const DecodedImage *img, int x, int end, int y)
+{
+    Four sum = {0};
+    if (img->bits) {
+        const Byte *row = img->bits + (size_t)y * img->stride;
+        int ones = 0, n = end - x;
+        for (; x < end; x += 56)
+            ones += __builtin_popcountll(samples_at(row, x) & ~UINT64_C(0) << (end - x < 56 ? 64 - (end - x) : 8));
+        const Four count = {(float)(n - ones), (float)ones};
+        for (int k = 0; k < 2; ++k) {
+            const float a = img->two[k][3] / 65535.f, share = count[k] * a / 65535;
+            if (img->stencil) sum += count[k] * (Four){a, a, a, a};
+            else sum += (Four){share * img->two[k][0], share * img->two[k][1], share * img->two[k][2], count[k] * a};
+        }
+    } else if (img->rgb8 && !img->alpha) {
+        uint32_t c[3] = {0};
+        const Byte *p = img->rgb8 + 3 * ((size_t)y * (size_t)img->w + (size_t)x);
+        for (int i = x; i < end; ++i, p += 3) {
+            c[0] += p[0];
+            c[1] += p[1];
+            c[2] += p[2];
+        }
+        sum = (Four){(float)c[0] / 255, (float)c[1] / 255, (float)c[2] / 255, (float)(end - x)};
+    } else
+        for (; x < end; ++x) sum += sample_four(img, x, y);
+    return sum;
+}
+
+static bool reduce_job(void *arg, int row, int slot)
+{
+    (void)slot;
+    const Reduce *r = arg;
+    const DecodedImage *img = r->img;
+    DecodedImage *to = r->to;
+    const int w = to->w;
+    Four *sum = mem_zero((size_t)w, sizeof *sum);
+    if (!sum) return false;
+    const double top = row * r->down, bottom = row + 1 < to->h ? top + r->down : img->h;
+    for (int y = (int)top; y < bottom; ++y) {
+        const float share = (float)(fmin(y + 1, bottom) - fmax(y, top));
+        Four rest = {0};
+        for (int i = 0, x = 0; i < w; ++i) {
+            const double end = i + 1 < w ? (i + 1) * r->across : img->w;
+            const int whole = (int)end;
+            Four own = rest + samples_sum(img, x, whole, y);
+            rest = (Four){0};
+            x = whole;
+            if (end > whole) {
+                const Four cut = sample_four(img, x++, y);
+                own += cut * (float)(end - whole);
+                rest = cut * (float)(whole + 1 - end);
+            }
+            sum[i] += own * share;
+        }
+    }
+    const float each = (float)(1 / (r->across * r->down));
+    const size_t at = (size_t)row * (size_t)w;
+    for (int i = 0; i < w; ++i) {
+        const Four v = sum[i] * each;
+        if (to->rgb8) {
+            for (int c = 0; c < 3; ++c) to->rgb8[3 * (at + (size_t)i) + (size_t)c] = (Byte)(fminf(v[c], 1) * 255 + .5f);
+            continue;
+        }
+        to->alpha[at + (size_t)i] = (uint16_t)(fminf(v[3], 1) * 65535 + .5f);
+        for (int c = 0; to->rgb && c < 3; ++c)
+            to->rgb[3 * (at + (size_t)i) + (size_t)c] = v[3] > 0 ? (uint16_t)(fminf(v[c] / v[3], 1) * 65535 + .5f) : 0;
+    }
+    mem_free(sum);
+    return true;
+}
+
+static bool all_opaque(const DecodedImage *img, const DecodedMask *mask)
+{
+    return !img->alpha && !img->stencil && !(mask && mask->w) &&
+           (!img->bits || (img->two[0][3] == 65535 && img->two[1][3] == 65535));
+}
+
+static bool reduced(Pool *pool, const DecodedImage *img, int w, int h, DecodedImage *to)
+{
+    const size_t count = (size_t)w * (size_t)h;
+    *to = (DecodedImage){.w = w, .h = h, .stencil = img->stencil};
+    if (all_opaque(img, NULL)) to->rgb8 = mem_new(count, 3);
+    else to->alpha = mem_new(count, sizeof *to->alpha);
+    if (to->alpha && !img->stencil) to->rgb = mem_new(3 * count, sizeof *to->rgb);
+    Reduce r = {img, to, (double)img->w / w, (double)img->h / h};
+    if ((to->rgb8 || (to->alpha && (img->stencil || to->rgb))) && parallel(pool, h, reduce_job, &r)) return true;
+    decoded_image_free(to);
+    return false;
+}
+
+// Turned pictures take their time sample by sample. Where there are many on a pixel, a copy does in
+// which at least four of them are left each way, once so many samples have been read that it is worth it.
+// across and down: samples on a pixel.
+static const DecodedImage *copied(Pool *pool, const DecodedImage *img, SmallCopies *copies, double across, double down)
+{
+    enum { LEFT = 4, WORTH = 1 << 18, MOST = 64 << 20 };
+    if (!copies) return img;
+    int kx = 1, ky = 1;
+    while (across >= 2 * LEFT * kx) kx *= 2;
+    while (down >= 2 * LEFT * ky) ky *= 2;
+    if (kx * ky < 4) return img;
+    const int w = (img->w + kx - 1) / kx, h = (img->h + ky - 1) / ky;
+    SmallCopy *first = atomic_load(&copies->first), *c = first;
+    while (c && (c->img.w != w || c->img.h != h)) c = c->next;
+    if (c) return &c->img;
+    const size_t samples = (size_t)img->w * (size_t)img->h;
+    if (atomic_fetch_add(&copies->read, samples) + samples < WORTH) return img;
+    const size_t bytes = (size_t)w * (size_t)h * (all_opaque(img, NULL) ? 3 : img->stencil ? 2 : 8);
+    bool ok = atomic_fetch_add(&copied_bytes, bytes) + bytes <= MOST && (c = mem_new(1, sizeof *c));
+    if (!ok || !reduced(pool, img, w, h, &c->img)) {
+        atomic_fetch_sub(&copied_bytes, bytes);
+        mem_free(c);
+        return img;
+    }
+    c->bytes = bytes;
+    c->next = first;
+    while (!atomic_compare_exchange_weak(&copies->first, &c->next, c)) {}
+    return &c->img;
+}
+
 static bool render_affine(Pool *pool, RenderJob *j)
 {
     SlantJob b;
@@ -7590,16 +4768,57 @@ static bool render_affine(Pool *pool, RenderJob *j)
     return ok;
 }
 
-// Kernel D: Bilinear interpolation for enlarged images with /Interpolate true
-static void render_bilinear_pixel(const RenderJob *j, int y, double py0, double py1, int k, double clip_cov)
+// Kernel D: slanted pictures that are smoothed. A pixel has the mean of a window of samples around the middle of
+// what is covered of it. That is as large as the pixel, or as a sample where these are larger and smoothed.
+static inline AxisSpan window(double middle, double size, int extent, bool smooth)
+{
+    size = fmin(extent, smooth ? fmax(1, size) : size);
+    const double low = fmax(0, fmin(extent - size, middle * extent - size / 2));
+    return (AxisSpan){low, fmin(extent, low + size), 1 / size};
+}
+
+// How much of a window sample i takes.
+static inline double share(AxisSpan s, int i)
+{
+    const double low = i > s.low ? i : s.low, high = i + 1 < s.high ? i + 1 : s.high;
+    return (high - low) * s.scale;
+}
+
+static double mean_opacity(const DecodedMask *m, AxisSpan u, AxisSpan v)
+{
+    double sum = 0;
+    for (int y = (int)v.low; y < v.high; ++y) {
+        double row = 0;
+        for (int x = (int)u.low; x < u.high; ++x) row += share(u, x) * mask_sample(m, (size_t)x, (size_t)y);
+        sum += share(v, y) * row;
+    }
+    return sum * (1 / 65535.);
+}
+
+// The colour is multiplied by the opacity.
+static Color mean_color(const DecodedImage *img, Color ink, AxisSpan u, AxisSpan v, double *opacity)
+{
+    Color sum = {0};
+    double all = 0;
+    for (int y = (int)v.low; y < v.high; ++y) {
+        const double down = share(v, y);
+        for (int x = (int)u.low; x < u.high; ++x) {
+            double r, g, b, a;
+            fetch_texel(img, ink, x, y, &r, &g, &b, &a);
+            a *= share(u, x) * down;
+            sum.r += a * r;
+            sum.g += a * g;
+            sum.b += a * b;
+            all += a;
+        }
+    }
+    *opacity = all;
+    return sum;
+}
+
+static void render_smooth_pixel(const RenderJob *j, int y, double py0, double py1, int k, double clip_cov)
 {
     Box b = j->rect_bounds;
-    const DecodedImage *img = j->img;
-    const DecodedMask *mask = j->mask;
-    int W = img->w, H = img->h;
-    int MW = mask ? mask->w : 0, MH = mask ? mask->h : 0;
-    Color ink = j->ink.color;
-    double det = j->abs_det;
     int x = j->wx0 + k;
     double px0 = fmax(x, b.x0), px1 = fmin(x + 1, b.x1);
     if (px1 <= px0) return;
@@ -7629,7 +4848,7 @@ static void render_bilinear_pixel(const RenderJob *j, int y, double py0, double 
         poly_clip(&q, &t1, 1, 1, 0.0);
         poly_clip(&t1, &q, 1, -1, 1.0);
         if (q.n < 3) return;
-        cov = poly_area(&q) * det;
+        cov = poly_area(&q) * j->abs_det;
         if (cov <= 0) return;
         sc = tc = 0;
         for (int vi = 0; vi < q.n; ++vi) {
@@ -7640,54 +4859,21 @@ static void render_bilinear_pixel(const RenderJob *j, int y, double py0, double 
         tc /= q.n;
     }
 
-    double u = sc * W - 0.5, v = tc * H - 0.5;
-    if (u < 0) u = 0;
-    if (u > W - 1) u = W - 1;
-    if (v < 0) v = 0;
-    if (v > H - 1) v = H - 1;
-    int i0 = (int)floor(u), j0 = (int)floor(v);
-    int i1 = i0 + 1 < W ? i0 + 1 : i0;
-    int j1 = j0 + 1 < H ? j0 + 1 : j0;
-    double fu = u - i0, fv = v - j0;
-    double w00 = (1 - fu) * (1 - fv), w10 = fu * (1 - fv);
-    double w01 = (1 - fu) * fv, w11 = fu * fv;
-    double r00, g00, b00, a00, r10, g10, b10, a10, r01, g01, b01, a01, r11, g11, b11, a11;
-    fetch_texel(img, ink, i0, j0, &r00, &g00, &b00, &a00);
-    fetch_texel(img, ink, i1, j0, &r10, &g10, &b10, &a10);
-    fetch_texel(img, ink, i0, j1, &r01, &g01, &b01, &a01);
-    fetch_texel(img, ink, i1, j1, &r11, &g11, &b11, &a11);
-    double a = w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11;
-    Color rgb = {w00 * a00 * r00 + w10 * a10 * r10 + w01 * a01 * r01 + w11 * a11 * r11,
-                 w00 * a00 * g00 + w10 * a10 * g10 + w01 * a01 * g01 + w11 * a11 * g11,
-                 w00 * a00 * b00 + w10 * a10 * b10 + w01 * a01 * b01 + w11 * a11 * b11};
-    if (mask) {
-        double mu = sc * MW - 0.5, mv = tc * MH - 0.5;
-        if (mu < 0) mu = 0;
-        if (mu > MW - 1) mu = MW - 1;
-        if (mv < 0) mv = 0;
-        if (mv > MH - 1) mv = MH - 1;
-        int mi0 = (int)floor(mu), mj0 = (int)floor(mv);
-        int mi1 = mi0 + 1 < MW ? mi0 + 1 : mi0;
-        int mj1 = mj0 + 1 < MH ? mj0 + 1 : mj0;
-        double mfu = mu - mi0, mfv = mv - mj0;
-        double ma = ((1 - mfu) * (1 - mfv) * mask_sample(mask, (size_t)mi0, (size_t)mj0) +
-                     mfu * (1 - mfv) * mask_sample(mask, (size_t)mi1, (size_t)mj0) +
-                     (1 - mfu) * mfv * mask_sample(mask, (size_t)mi0, (size_t)mj1) +
-                     mfu * mfv * mask_sample(mask, (size_t)mi1, (size_t)mj1)) *
-                    (1.0 / 65535.0);
-        rgb.r *= ma;
-        rgb.g *= ma;
-        rgb.b *= ma;
-        a *= ma;
-    }
+    const DecodedImage *img = j->img;
+    const DecodedMask *mask = j->mask;
+    double a;
+    Color rgb = mean_color(img, j->ink.color, window(sc, j->wide * img->w, img->w, img->interpolate),
+                           window(tc, j->high * img->h, img->h, img->interpolate), &a);
+    if (mask)
+        cov *= mean_opacity(mask, window(sc, j->wide * mask->w, mask->w, mask->interpolate),
+                            window(tc, j->high * mask->h, mask->h, mask->interpolate));
     rgb.r *= cov;
     rgb.g *= cov;
     rgb.b *= cov;
-    a *= cov;
-    set_down(j, x, y, rgb, a, clip_cov);
+    set_down(j, x, y, rgb, a * cov, clip_cov);
 }
 
-static bool render_bilinear_row(void *arg, int row_idx, int slot)
+static bool render_smooth_row(void *arg, int row_idx, int slot)
 {
     (void)slot;
     RenderJob *j = arg;
@@ -7700,627 +4886,7 @@ static bool render_bilinear_row(void *arg, int row_idx, int slot)
     for (int k = 0; k < j->bw; ++k) {
         double clip_cov = row_clip_cov(ealpha, calpha, k);
         if (clip_cov <= 0) continue;
-        render_bilinear_pixel(j, y, py0, py1, k, clip_cov);
-    }
-    return true;
-}
-
-// One or two rows of a picture of one bit by their weights, as below. Two samples,
-// one above the other, can only be of four kinds.
-static void load_packed_rows(const DecodedImage *img, int from, int n, int row, int count, const float *wy, Four *rb)
-{
-    Four kind[4];
-    for (int v = 0; v < 4; ++v) {
-        const uint16_t *a = img->two[v & 1], *b = img->two[v >> 1];
-        const float wa = wy[0] * (float)a[3] / 65535.f, wb = count > 1 ? wy[1] * (float)b[3] / 65535.f : 0;
-        kind[v] = (Four){a[0] * wa + b[0] * wb, a[1] * wa + b[1] * wb, a[2] * wa + b[2] * wb, 257 * (wa + wb)} *
-                  (1 / 257.f);
-    }
-    const Byte *upper = img->bits + (size_t)row * img->stride, *lower = count > 1 ? upper + img->stride : upper;
-    for (int i = 0; i < n;) {
-        uint64_t u = samples_at(upper, from + i), v = samples_at(lower, from + i);
-        for (int end = n - i < 56 ? n : i + 56; i < end; ++i, u <<= 1, v <<= 1) rb[i] = kind[u >> 63 | v >> 63 << 1];
-    }
-}
-
-// Vertically combine 1..4 source rows into premultiplied Four ({r*a*255, g*a*255, b*a*255, a}).
-static void load_vertical_row(const DecodedImage *img, int cmin, int cmax, int j0, int j1, const float *wy, Four *rb)
-{
-    int W = img->w, n = cmax - cmin;
-    int cnt = j1 - j0;
-    if (img->bits) {
-        load_packed_rows(img, cmin, n, j0, cnt, wy, rb);
-    } else if (cnt == 1) {
-        float w0 = wy[0];
-        size_t base = (size_t)j0 * (size_t)W + (size_t)cmin;
-        if (!img->alpha) {
-            if (img->rgb8) {
-                const Byte *p = img->rgb8 + base * 3;
-                for (int i = 0; i < n; ++i, p += 3)
-                    rb[i] = (Four){(float)p[0] * w0, (float)p[1] * w0, (float)p[2] * w0, w0};
-            } else {
-                const uint16_t *p = img->rgb + base * 3;
-                float k0 = w0 * (255.0f / 65535.0f);
-                for (int i = 0; i < n; ++i, p += 3)
-                    rb[i] = (Four){(float)p[0] * k0, (float)p[1] * k0, (float)p[2] * k0, w0};
-            }
-        } else if (img->rgb8) {
-            const Byte *p = img->rgb8 + base * 3;
-            const uint16_t *a = img->alpha + base;
-            float ka = w0 * (1.0f / 65535.0f);
-            for (int i = 0; i < n; ++i, p += 3) {
-                float af = (float)a[i] * ka;
-                rb[i] = (Four){(float)p[0] * af, (float)p[1] * af, (float)p[2] * af, af};
-            }
-        } else {
-            const uint16_t *p = img->rgb + base * 3;
-            const uint16_t *a = img->alpha + base;
-            float ka = w0 * (1.0f / 65535.0f);
-            float kc = 255.0f / 65535.0f;
-            for (int i = 0; i < n; ++i, p += 3) {
-                float af = (float)a[i] * ka, k = af * kc;
-                rb[i] = (Four){(float)p[0] * k, (float)p[1] * k, (float)p[2] * k, af};
-            }
-        }
-    } else if (cnt == 2) {
-        float w0 = wy[0], w1 = wy[1], ws = w0 + w1;
-        size_t base0 = (size_t)j0 * (size_t)W + (size_t)cmin;
-        size_t base1 = (size_t)(j0 + 1) * (size_t)W + (size_t)cmin;
-        if (!img->alpha) {
-            if (img->rgb8) {
-                const Byte *p0 = img->rgb8 + base0 * 3, *p1 = img->rgb8 + base1 * 3;
-                for (int i = 0; i < n; ++i, p0 += 3, p1 += 3)
-                    rb[i] = (Four){p0[0] * w0 + p1[0] * w1, p0[1] * w0 + p1[1] * w1, p0[2] * w0 + p1[2] * w1, ws};
-            } else {
-                const uint16_t *p0 = img->rgb + base0 * 3, *p1 = img->rgb + base1 * 3;
-                float k0 = w0 * (255.0f / 65535.0f), k1 = w1 * (255.0f / 65535.0f);
-                for (int i = 0; i < n; ++i, p0 += 3, p1 += 3)
-                    rb[i] = (Four){p0[0] * k0 + p1[0] * k1, p0[1] * k0 + p1[1] * k1, p0[2] * k0 + p1[2] * k1, ws};
-            }
-        } else if (img->rgb8) {
-            const Byte *p0 = img->rgb8 + base0 * 3, *p1 = img->rgb8 + base1 * 3;
-            const uint16_t *a0 = img->alpha + base0, *a1 = img->alpha + base1;
-            float ka0 = w0 * (1.0f / 65535.0f), ka1 = w1 * (1.0f / 65535.0f);
-            for (int i = 0; i < n; ++i, p0 += 3, p1 += 3) {
-                float f0 = (float)a0[i] * ka0, f1 = (float)a1[i] * ka1;
-                rb[i] = (Four){p0[0] * f0 + p1[0] * f1, p0[1] * f0 + p1[1] * f1, p0[2] * f0 + p1[2] * f1, f0 + f1};
-            }
-        } else {
-            const uint16_t *p0 = img->rgb + base0 * 3, *p1 = img->rgb + base1 * 3;
-            const uint16_t *a0 = img->alpha + base0, *a1 = img->alpha + base1;
-            float ka0 = w0 * (1.0f / 65535.0f), ka1 = w1 * (1.0f / 65535.0f);
-            float kc = 255.0f / 65535.0f;
-            for (int i = 0; i < n; ++i, p0 += 3, p1 += 3) {
-                float f0 = (float)a0[i] * ka0, f1 = (float)a1[i] * ka1;
-                float k0 = f0 * kc, k1 = f1 * kc;
-                rb[i] = (Four){p0[0] * k0 + p1[0] * k1, p0[1] * k0 + p1[1] * k1, p0[2] * k0 + p1[2] * k1, f0 + f1};
-            }
-        }
-    } else {
-        for (int i = 0; i < n; ++i) rb[i] = (Four){0, 0, 0, 0};
-        for (int r = j0; r < j1; ++r) {
-            float wr = wy[r - j0];
-            if (wr <= 0.0f) continue;
-            size_t base = (size_t)r * (size_t)W + (size_t)cmin;
-            if (!img->alpha) {
-                if (img->rgb8) {
-                    const Byte *p = img->rgb8 + base * 3;
-                    for (int i = 0; i < n; ++i, p += 3)
-                        rb[i] += (Four){(float)p[0] * wr, (float)p[1] * wr, (float)p[2] * wr, wr};
-                } else {
-                    const uint16_t *p = img->rgb + base * 3;
-                    float kr = wr * (255.0f / 65535.0f);
-                    for (int i = 0; i < n; ++i, p += 3)
-                        rb[i] += (Four){(float)p[0] * kr, (float)p[1] * kr, (float)p[2] * kr, wr};
-                }
-            } else if (img->rgb8) {
-                const Byte *p = img->rgb8 + base * 3;
-                const uint16_t *a = img->alpha + base;
-                float ka = wr * (1.0f / 65535.0f);
-                for (int i = 0; i < n; ++i, p += 3) {
-                    float af = (float)a[i] * ka;
-                    rb[i] += (Four){(float)p[0] * af, (float)p[1] * af, (float)p[2] * af, af};
-                }
-            } else {
-                const uint16_t *p = img->rgb + base * 3;
-                const uint16_t *a = img->alpha + base;
-                float ka = wr * (1.0f / 65535.0f), kc = 255.0f / 65535.0f;
-                for (int i = 0; i < n; ++i, p += 3) {
-                    float af = (float)a[i] * ka, k = af * kc;
-                    rb[i] += (Four){(float)p[0] * k, (float)p[1] * k, (float)p[2] * k, af};
-                }
-            }
-        }
-    }
-    rb[n] = (Four){0, 0, 0, 0};
-}
-
-enum { IMG_BAND = 16, STACK_RB = 2048 };
-
-static bool render_axial_enlarge_band(void *arg, int band, int slot)
-{
-    const RenderJob *j = arg;
-    const DecodedImage *img = j->img;
-    int W = img->w, H = img->h;
-    int cmin = j->ax_cmin, cmax = j->ax_cmax;
-    if (cmax <= cmin) return true;
-    int r0_idx = band * IMG_BAND;
-    int r1_idx = r0_idx + IMG_BAND < j->bh ? r0_idx + IMG_BAND : j->bh;
-    union {
-        Four f[STACK_RB];
-        uint16_t u[STACK_RB * 3];
-    } stack_rb;
-    bool use_stack = (cmax - cmin + 1 <= STACK_RB);
-    Four *rb = use_stack ? stack_rb.f : (Four *)j->slot_rb[slot];
-    uint16_t *vrow_buf = use_stack ? stack_rb.u : (uint16_t *)j->slot_rb[slot];
-    if (!rb) return false;
-    const FastCol *fc = j->fast_cols;
-    Box b = j->rect_bounds;
-    float opacity = (float)j->ink.alpha;
-    bool is_mul = j->ink.mode == MULTIPLY;
-    bool opaque_src = !img->alpha && opacity >= 1.0f - 1e-6f;
-    int last_r0 = -1, cached_rb_r0 = -1;
-    float cached_rb_wy = -1.0f;
-    const Byte *prev_out = NULL;
-    int k_full0 = 0, k_full1 = j->bw;
-    while (k_full0 < k_full1 && fc[k_full0].ucov < 1.0f - 1e-6f) ++k_full0;
-    while (k_full1 > k_full0 && fc[k_full1 - 1].ucov < 1.0f - 1e-6f) --k_full1;
-
-    for (int row_idx = r0_idx; row_idx < r1_idx; ++row_idx) {
-        int y = j->wy0 + row_idx;
-        if (y + 1 <= b.y0 || y >= b.y1) continue;
-        const Byte *calpha;
-        const float *ealpha = row_alpha(j, row_idx, slot, &calpha);
-        if (calpha && !row_any_byte(calpha, j->bw)) continue;
-        if (j->veil && !row_any(ealpha, j->bw)) continue;
-        bool whole = opaque_src && !j->layer && !ealpha && (!calpha || row_all_255(calpha, j->bw));
-        bool plain_out = whole && !is_mul, mul_opaque = whole && is_mul;
-        AxisSpan v = axis_span(y, b.y0, b.y1, j->top, j->sy, H);
-        if (v.scale <= 0.0) continue;
-        int j0 = (int)floor(v.low), j1 = (int)ceil(v.high);
-        if (j0 < 0) j0 = 0;
-        if (j1 > H) j1 = H;
-        if (j1 <= j0) continue;
-        Byte *dst_row = pixel_at(j->im, j->wx0, y);
-        float wy[4];
-        int cnt = j1 - j0;
-        if (cnt > 4) cnt = 4;
-        float vcov = 0.0f;
-        for (int r = 0; r < cnt; ++r) {
-            wy[r] = (float)(v.scale * (fmin(j0 + r + 1, v.high) - fmax(j0 + r, v.low)));
-            vcov += wy[r];
-        }
-        bool full_v = (cnt == 1 && vcov >= 1.0f - 1e-6f);
-        if (plain_out && full_v && last_r0 == j0 && prev_out && (img->rgb8 || cached_rb_r0 == j0)) {
-            if (k_full0 < k_full1)
-                memcpy(dst_row + (size_t)k_full0 * 3, prev_out + (size_t)k_full0 * 3, (size_t)(k_full1 - k_full0) * 3);
-            if (k_full0 > 0 || k_full1 < j->bw) {
-                const Byte *src8 = img->rgb8 ? img->rgb8 + ((size_t)j0 * (size_t)W + (size_t)cmin) * 3 : NULL;
-                for (int pass = 0; pass < 2; ++pass) {
-                    int ka = pass == 0 ? 0 : k_full1;
-                    int kb = pass == 0 ? k_full0 : j->bw;
-                    for (int k = ka; k < kb; ++k) {
-                        const FastCol *c = &fc[k];
-                        if (c->ucov <= 0.0f) continue;
-                        Byte *dst = dst_row + (size_t)k * 3;
-                        float inv = 1.0f - c->ucov;
-                        if (src8) {
-                            const Byte *p = src8 + (size_t)c->i0 * 3;
-                            float r_v = p[0] * c->w0 + (c->w1 > 0.0f ? p[3] * c->w1 : 0.0f);
-                            float g_v = p[1] * c->w0 + (c->w1 > 0.0f ? p[4] * c->w1 : 0.0f);
-                            float b_v = p[2] * c->w0 + (c->w1 > 0.0f ? p[5] * c->w1 : 0.0f);
-                            dst[0] = channel255_f(r_v + inv * dst[0]);
-                            dst[1] = channel255_f(g_v + inv * dst[1]);
-                            dst[2] = channel255_f(b_v + inv * dst[2]);
-                        } else {
-                            Four px = c->w1 > 0.0f ? rb[c->i0] * c->w0 + rb[c->i0 + 1] * c->w1 : rb[c->i0] * c->w0;
-                            dst[0] = channel255_f(px[0] + inv * dst[0]);
-                            dst[1] = channel255_f(px[1] + inv * dst[1]);
-                            dst[2] = channel255_f(px[2] + inv * dst[2]);
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-        if (plain_out && full_v && img->rgb8) {
-            const Byte *src = img->rgb8 + ((size_t)j0 * (size_t)W + (size_t)cmin) * 3;
-            Byte *dst = dst_row;
-            for (int k = 0; k < j->bw; ++k, dst += 3) {
-                const FastCol *c = &fc[k];
-                if (c->ucov <= 0.0f) continue;
-                const Byte *p = src + (size_t)c->i0 * 3;
-                if (c->ucov >= 1.0f - 1e-6f) {
-                    if (!c->iw1) {
-                        dst[0] = p[0];
-                        dst[1] = p[1];
-                        dst[2] = p[2];
-                    } else {
-                        uint32_t a = c->iw0, b1 = c->iw1;
-                        dst[0] = (Byte)((p[0] * a + p[3] * b1 + 16384u) >> 15);
-                        dst[1] = (Byte)((p[1] * a + p[4] * b1 + 16384u) >> 15);
-                        dst[2] = (Byte)((p[2] * a + p[5] * b1 + 16384u) >> 15);
-                    }
-                } else {
-                    float r_v = p[0] * c->w0 + (c->w1 > 0.0f ? p[3] * c->w1 : 0.0f);
-                    float g_v = p[1] * c->w0 + (c->w1 > 0.0f ? p[4] * c->w1 : 0.0f);
-                    float b_v = p[2] * c->w0 + (c->w1 > 0.0f ? p[5] * c->w1 : 0.0f);
-                    float inv = 1.0f - c->ucov;
-                    dst[0] = channel255_f(r_v + inv * dst[0]);
-                    dst[1] = channel255_f(g_v + inv * dst[1]);
-                    dst[2] = channel255_f(b_v + inv * dst[2]);
-                }
-            }
-            last_r0 = j0;
-            prev_out = dst_row;
-            continue;
-        }
-        if (plain_out && cnt == 2 && vcov >= 1.0f - 1e-6f && img->rgb8) {
-            uint32_t iy0 = (uint32_t)(wy[0] * 256.0f + 0.5f);
-            if (iy0 > 256u) iy0 = 256u;
-            uint32_t iy1 = 256u - iy0;
-            const Byte *p0 = img->rgb8 + ((size_t)j0 * (size_t)W + (size_t)cmin) * 3;
-            const Byte *p1 = p0 + (size_t)W * 3;
-            uint16_t *vrow = vrow_buf;
-            cached_rb_r0 = -1;
-            int n3 = (cmax - cmin) * 3;
-            for (int i = 0; i < n3; ++i) vrow[i] = (uint16_t)(p0[i] * iy0 + p1[i] * iy1);
-            Byte *dst = dst_row;
-            for (int k = 0; k < j->bw; ++k, dst += 3) {
-                const FastCol *c = &fc[k];
-                if (c->ucov <= 0.0f) continue;
-                const uint16_t *vr = vrow + (size_t)c->i0 * 3;
-                if (c->ucov >= 1.0f - 1e-6f) {
-                    if (!c->iw1) {
-                        dst[0] = (Byte)((vr[0] + 128u) >> 8);
-                        dst[1] = (Byte)((vr[1] + 128u) >> 8);
-                        dst[2] = (Byte)((vr[2] + 128u) >> 8);
-                    } else {
-                        uint32_t a = c->iw0, b1 = c->iw1;
-                        dst[0] = (Byte)(((uint32_t)vr[0] * a + (uint32_t)vr[3] * b1 + (1u << 22)) >> 23);
-                        dst[1] = (Byte)(((uint32_t)vr[1] * a + (uint32_t)vr[4] * b1 + (1u << 22)) >> 23);
-                        dst[2] = (Byte)(((uint32_t)vr[2] * a + (uint32_t)vr[5] * b1 + (1u << 22)) >> 23);
-                    }
-                } else {
-                    float r_v = (vr[0] * c->w0 + (c->w1 > 0.0f ? vr[3] * c->w1 : 0.0f)) * (1.0f / 256.0f);
-                    float g_v = (vr[1] * c->w0 + (c->w1 > 0.0f ? vr[4] * c->w1 : 0.0f)) * (1.0f / 256.0f);
-                    float b_v = (vr[2] * c->w0 + (c->w1 > 0.0f ? vr[5] * c->w1 : 0.0f)) * (1.0f / 256.0f);
-                    float inv = 1.0f - c->ucov;
-                    dst[0] = channel255_f(r_v + inv * dst[0]);
-                    dst[1] = channel255_f(g_v + inv * dst[1]);
-                    dst[2] = channel255_f(b_v + inv * dst[2]);
-                }
-            }
-            continue;
-        }
-        if (mul_opaque && full_v && img->rgb8) {
-            const Byte *src = img->rgb8 + ((size_t)j0 * (size_t)W + (size_t)cmin) * 3;
-            Byte *dst = dst_row;
-            for (int k = 0; k < j->bw; ++k, dst += 3) {
-                const FastCol *c = &fc[k];
-                if (c->ucov <= 0.0f) continue;
-                const Byte *p = src + (size_t)c->i0 * 3;
-                if (c->ucov >= 1.0f - 1e-6f) {
-                    if (!c->iw1) {
-                        dst[0] = mul255(dst[0], p[0]);
-                        dst[1] = mul255(dst[1], p[1]);
-                        dst[2] = mul255(dst[2], p[2]);
-                    } else {
-                        uint32_t a = c->iw0, b1 = c->iw1;
-                        dst[0] = mul255(dst[0], (Byte)((p[0] * a + p[3] * b1 + 16384u) >> 15));
-                        dst[1] = mul255(dst[1], (Byte)((p[1] * a + p[4] * b1 + 16384u) >> 15));
-                        dst[2] = mul255(dst[2], (Byte)((p[2] * a + p[5] * b1 + 16384u) >> 15));
-                    }
-                } else {
-                    float a = c->ucov, inv = 1.0f - a;
-                    float r_v = p[0] * c->w0 + (c->w1 > 0.0f ? p[3] * c->w1 : 0.0f);
-                    float g_v = p[1] * c->w0 + (c->w1 > 0.0f ? p[4] * c->w1 : 0.0f);
-                    float b_v = p[2] * c->w0 + (c->w1 > 0.0f ? p[5] * c->w1 : 0.0f);
-                    dst[0] = channel255_f(dst[0] * (inv + fminf(a, r_v * (1.0f / 255.0f))));
-                    dst[1] = channel255_f(dst[1] * (inv + fminf(a, g_v * (1.0f / 255.0f))));
-                    dst[2] = channel255_f(dst[2] * (inv + fminf(a, b_v * (1.0f / 255.0f))));
-                }
-            }
-            continue;
-        }
-        if (!(cnt == 1 && cached_rb_r0 == j0 && cached_rb_wy == wy[0])) {
-            load_vertical_row(img, cmin, cmax, j0, j0 + cnt, wy, rb);
-            if (cnt == 1) {
-                cached_rb_r0 = j0;
-                cached_rb_wy = wy[0];
-            } else {
-                cached_rb_r0 = -1;
-            }
-        }
-        Byte *dst = dst_row;
-        Fine *layer = j->layer ? j->layer + (size_t)y * (size_t)j->im->w + (size_t)j->wx0 : NULL;
-        if (plain_out && vcov >= 1.0f - 1e-6f) {
-            for (int k = 0; k < j->bw; ++k, dst += 3) {
-                const FastCol *c = &fc[k];
-                if (c->ucov <= 0.0f) continue;
-                Four px = c->w1 > 0.0f ? rb[c->i0] * c->w0 + rb[c->i0 + 1] * c->w1 : rb[c->i0] * c->w0;
-                if (c->ucov >= 1.0f - 1e-6f) {
-                    dst[0] = channel255_f(px[0]);
-                    dst[1] = channel255_f(px[1]);
-                    dst[2] = channel255_f(px[2]);
-                } else {
-                    float inv = 1.0f - c->ucov;
-                    dst[0] = channel255_f(px[0] + inv * dst[0]);
-                    dst[1] = channel255_f(px[1] + inv * dst[1]);
-                    dst[2] = channel255_f(px[2] + inv * dst[2]);
-                }
-            }
-            if (full_v) {
-                last_r0 = j0;
-                prev_out = dst_row;
-            }
-        } else if (!is_mul) {
-            for (int k = 0; k < j->bw; ++k) {
-                const FastCol *c = &fc[k];
-                if (c->ucov <= 0.0f) continue;
-                float scale = opacity;
-                if (calpha) {
-                    Byte ca = calpha[k];
-                    if (!ca) continue;
-                    if (ca != 255) scale *= ca * (1.0f / 255.0f);
-                } else if (ealpha) {
-                    float ea = ealpha[k];
-                    if (ea <= 0.0f) continue;
-                    scale *= ea;
-                }
-                Four px = c->w1 > 0.0f ? rb[c->i0] * c->w0 + rb[c->i0 + 1] * c->w1 : rb[c->i0] * c->w0;
-                if (scale != 1.0f) px *= scale;
-                if (layer) {
-                    layer[k] = fine(px);
-                    continue;
-                }
-                float a = px[3];
-                Byte *d = dst + 3 * k;
-                if (a >= 1.0f - 1e-6f) {
-                    d[0] = channel255_f(px[0]);
-                    d[1] = channel255_f(px[1]);
-                    d[2] = channel255_f(px[2]);
-                } else if (a > 0.0f) {
-                    float inv = 1.0f - a;
-                    d[0] = channel255_f(px[0] + inv * d[0]);
-                    d[1] = channel255_f(px[1] + inv * d[1]);
-                    d[2] = channel255_f(px[2] + inv * d[2]);
-                }
-            }
-        } else {
-            for (int k = 0; k < j->bw; ++k, dst += 3) {
-                const FastCol *c = &fc[k];
-                if (c->ucov <= 0.0f) continue;
-                float scale = opacity;
-                if (calpha) {
-                    Byte ca = calpha[k];
-                    if (!ca) continue;
-                    if (ca != 255) scale *= ca * (1.0f / 255.0f);
-                } else if (ealpha) {
-                    float ea = ealpha[k];
-                    if (ea <= 0.0f) continue;
-                    scale *= ea;
-                }
-                Four px = c->w1 > 0.0f ? rb[c->i0] * c->w0 + rb[c->i0 + 1] * c->w1 : rb[c->i0] * c->w0;
-                if (scale != 1.0f) px *= scale;
-                float a = px[3];
-                if (a > 1.0f) a = 1.0f;
-                if (a > 0.0f) {
-                    float inv = 1.0f - a;
-                    dst[0] = channel255_f(dst[0] * (inv + fminf(a, px[0] * (1.0f / 255.0f))));
-                    dst[1] = channel255_f(dst[1] * (inv + fminf(a, px[1] * (1.0f / 255.0f))));
-                    dst[2] = channel255_f(dst[2] * (inv + fminf(a, px[2] * (1.0f / 255.0f))));
-                }
-            }
-        }
-    }
-    return true;
-}
-
-static bool render_bilinear_axial_band(void *arg, int band, int slot)
-{
-    RenderJob *j = arg;
-    const DecodedImage *img = j->img;
-    int W = img->w, H = img->h;
-    int cmin = j->ax_cmin, cmax = j->ax_cmax;
-    int r0_idx = band * IMG_BAND;
-    int r1_idx = r0_idx + IMG_BAND < j->bh ? r0_idx + IMG_BAND : j->bh;
-    union {
-        Four f[STACK_RB];
-        uint16_t u[STACK_RB * 3];
-    } stack_rb;
-    bool use_stack = (cmax - cmin + 1 <= STACK_RB);
-    Four *rb = use_stack ? stack_rb.f : (Four *)j->slot_rb[slot];
-    uint16_t *vrow_buf = use_stack ? stack_rb.u : (uint16_t *)j->slot_rb[slot];
-    if (cmax > cmin && !rb) return false;
-    const BilinCol *bc = j->bilin_cols;
-    Box b = j->rect_bounds;
-    float opacity = (float)j->ink.alpha;
-    bool is_mul = j->ink.mode == MULTIPLY;
-    bool opaque_src = !img->alpha && opacity >= 1.0f - 1e-6f && !j->layer &&
-                      (!img->bits || (img->two[0][3] & img->two[1][3]) == 65535);
-    int k0 = j->k_in0, k1 = j->k_in1;
-
-    for (int row_idx = r0_idx; row_idx < r1_idx; ++row_idx) {
-        int y = j->wy0 + row_idx;
-        double py0 = fmax(y, b.y0), py1 = fmin(y + 1, b.y1);
-        if (py1 <= py0) continue;
-        const Byte *calpha = j->clip_alpha ? j->clip_alpha + (size_t)row_idx * (size_t)j->bw : NULL;
-        if (calpha && !row_any_byte(calpha, j->bw)) continue;
-        double t0 = j->id * py0 + j->inf, t1 = j->id * py1 + j->inf;
-        bool v_inside = (py0 == y && py1 == y + 1 && fmin(t0, t1) >= 0.0 && fmax(t0, t1) <= 1.0);
-        if (!v_inside || k0 >= k1 || cmax <= cmin) {
-            render_bilinear_row(j, row_idx, slot);
-            continue;
-        }
-        const float *ealpha = j->extra_alpha ? j->extra_alpha + (size_t)row_idx * (size_t)j->bw : NULL;
-        for (int k = 0; k < k0; ++k) {
-            double cc = row_clip_cov(ealpha, calpha, k);
-            if (cc > 0) render_bilinear_pixel(j, y, py0, py1, k, cc);
-        }
-        for (int k = k1; k < j->bw; ++k) {
-            double cc = row_clip_cov(ealpha, calpha, k);
-            if (cc > 0) render_bilinear_pixel(j, y, py0, py1, k, cc);
-        }
-        if (j->veil) ealpha = row_alpha(j, row_idx, slot, &calpha);
-        double tc = j->id * (y + 0.5) + j->inf;
-        double v = tc * H - 0.5;
-        if (v < 0.0) v = 0.0;
-        if (v > H - 1) v = H - 1;
-        int j0 = (int)floor(v);
-        int j1 = j0 + 1 < H ? j0 + 1 : j0;
-        float fv = (float)(v - j0);
-        Byte *dst = pixel_at(j->im, j->wx0 + k0, y);
-        Fine *layer = j->layer ? j->layer + (size_t)y * (size_t)j->im->w + (size_t)j->wx0 : NULL;
-        bool row_plain = opaque_src && !ealpha && (!calpha || row_all_255(calpha + k0, k1 - k0));
-        if (row_plain && img->rgb8) {
-            const Byte *p0 = img->rgb8 + ((size_t)j0 * (size_t)W + (size_t)cmin) * 3;
-            if (j0 == j1) {
-                if (!is_mul) {
-                    for (int k = k0; k < k1; ++k, dst += 3) {
-                        const BilinCol *c = &bc[k];
-                        const Byte *q0 = p0 + (size_t)c->i0 * 3;
-                        const Byte *q1 = p0 + (size_t)c->i1 * 3;
-                        uint32_t a = c->iw0, b1 = c->iw1;
-                        dst[0] = (Byte)((q0[0] * a + q1[0] * b1 + 16384u) >> 15);
-                        dst[1] = (Byte)((q0[1] * a + q1[1] * b1 + 16384u) >> 15);
-                        dst[2] = (Byte)((q0[2] * a + q1[2] * b1 + 16384u) >> 15);
-                    }
-                } else {
-                    for (int k = k0; k < k1; ++k, dst += 3) {
-                        const BilinCol *c = &bc[k];
-                        const Byte *q0 = p0 + (size_t)c->i0 * 3;
-                        const Byte *q1 = p0 + (size_t)c->i1 * 3;
-                        uint32_t a = c->iw0, b1 = c->iw1;
-                        dst[0] = mul255(dst[0], (Byte)((q0[0] * a + q1[0] * b1 + 16384u) >> 15));
-                        dst[1] = mul255(dst[1], (Byte)((q0[1] * a + q1[1] * b1 + 16384u) >> 15));
-                        dst[2] = mul255(dst[2], (Byte)((q0[2] * a + q1[2] * b1 + 16384u) >> 15));
-                    }
-                }
-            } else {
-                uint32_t iy1 = (uint32_t)(fv * 256.0f + 0.5f);
-                if (iy1 > 256u) iy1 = 256u;
-                uint32_t iy0 = 256u - iy1;
-                const Byte *p1 = img->rgb8 + ((size_t)j1 * (size_t)W + (size_t)cmin) * 3;
-                uint16_t *vrow = vrow_buf;
-                int n3 = (cmax - cmin) * 3;
-                for (int i = 0; i < n3; ++i) vrow[i] = (uint16_t)(p0[i] * iy0 + p1[i] * iy1);
-                if (!is_mul) {
-                    for (int k = k0; k < k1; ++k, dst += 3) {
-                        const BilinCol *c = &bc[k];
-                        const uint16_t *q0 = vrow + (size_t)c->i0 * 3;
-                        const uint16_t *q1 = vrow + (size_t)c->i1 * 3;
-                        uint32_t a = c->iw0, b1 = c->iw1;
-                        dst[0] = (Byte)(((uint32_t)q0[0] * a + (uint32_t)q1[0] * b1 + (1u << 22)) >> 23);
-                        dst[1] = (Byte)(((uint32_t)q0[1] * a + (uint32_t)q1[1] * b1 + (1u << 22)) >> 23);
-                        dst[2] = (Byte)(((uint32_t)q0[2] * a + (uint32_t)q1[2] * b1 + (1u << 22)) >> 23);
-                    }
-                } else {
-                    for (int k = k0; k < k1; ++k, dst += 3) {
-                        const BilinCol *c = &bc[k];
-                        const uint16_t *q0 = vrow + (size_t)c->i0 * 3;
-                        const uint16_t *q1 = vrow + (size_t)c->i1 * 3;
-                        uint32_t a = c->iw0, b1 = c->iw1;
-                        dst[0] =
-                            mul255(dst[0], (Byte)(((uint32_t)q0[0] * a + (uint32_t)q1[0] * b1 + (1u << 22)) >> 23));
-                        dst[1] =
-                            mul255(dst[1], (Byte)(((uint32_t)q0[1] * a + (uint32_t)q1[1] * b1 + (1u << 22)) >> 23));
-                        dst[2] =
-                            mul255(dst[2], (Byte)(((uint32_t)q0[2] * a + (uint32_t)q1[2] * b1 + (1u << 22)) >> 23));
-                    }
-                }
-            }
-            continue;
-        }
-        if (j0 == j1) {
-            float w1[1] = {1.0f};
-            load_vertical_row(img, cmin, cmax, j0, j0 + 1, w1, rb);
-        } else {
-            float w2[2] = {1.0f - fv, fv};
-            load_vertical_row(img, cmin, cmax, j0, j0 + 2, w2, rb);
-        }
-        if (row_plain && !is_mul) {
-            for (int k = k0; k < k1; ++k, dst += 3) {
-                const BilinCol *c = &bc[k];
-                Four px = rb[c->i0] * c->w0 + rb[c->i1] * c->w1;
-                dst[0] = channel255_f(px[0]);
-                dst[1] = channel255_f(px[1]);
-                dst[2] = channel255_f(px[2]);
-            }
-        } else if (!is_mul && opaque_src && calpha) {
-            for (int k = k0; k < k1; ++k, dst += 3) {
-                Byte ca = calpha[k];
-                if (!ca) continue;
-                const BilinCol *c = &bc[k];
-                Four px = rb[c->i0] * c->w0 + rb[c->i1] * c->w1;
-                if (ca == 255) {
-                    dst[0] = channel255_f(px[0]);
-                    dst[1] = channel255_f(px[1]);
-                    dst[2] = channel255_f(px[2]);
-                } else {
-                    float a = ca * (1.0f / 255.0f), inv = 1.0f - a;
-                    dst[0] = channel255_f(px[0] * a + inv * dst[0]);
-                    dst[1] = channel255_f(px[1] * a + inv * dst[1]);
-                    dst[2] = channel255_f(px[2] * a + inv * dst[2]);
-                }
-            }
-        } else if (!is_mul) {
-            for (int k = k0; k < k1; ++k) {
-                float scale = opacity;
-                if (calpha) {
-                    Byte ca = calpha[k];
-                    if (!ca) continue;
-                    if (ca != 255) scale *= ca * (1.0f / 255.0f);
-                } else if (ealpha) {
-                    float ea = ealpha[k];
-                    if (ea <= 0.0f) continue;
-                    scale *= ea;
-                }
-                const BilinCol *c = &bc[k];
-                Four px = rb[c->i0] * c->w0 + rb[c->i1] * c->w1;
-                if (scale != 1.0f) px *= scale;
-                if (layer) {
-                    layer[k] = fine(px);
-                    continue;
-                }
-                float a = px[3];
-                Byte *d = dst + 3 * (k - k0);
-                if (a >= 1.0f - 1e-6f) {
-                    d[0] = channel255_f(px[0]);
-                    d[1] = channel255_f(px[1]);
-                    d[2] = channel255_f(px[2]);
-                } else if (a > 0.0f) {
-                    float inv = 1.0f - a;
-                    d[0] = channel255_f(px[0] + inv * d[0]);
-                    d[1] = channel255_f(px[1] + inv * d[1]);
-                    d[2] = channel255_f(px[2] + inv * d[2]);
-                }
-            }
-        } else {
-            for (int k = k0; k < k1; ++k, dst += 3) {
-                float scale = opacity;
-                if (calpha) {
-                    Byte ca = calpha[k];
-                    if (!ca) continue;
-                    if (ca != 255) scale *= ca * (1.0f / 255.0f);
-                } else if (ealpha) {
-                    float ea = ealpha[k];
-                    if (ea <= 0.0f) continue;
-                    scale *= ea;
-                }
-                const BilinCol *c = &bc[k];
-                Four px = rb[c->i0] * c->w0 + rb[c->i1] * c->w1;
-                if (scale != 1.0f) px *= scale;
-                float a = px[3];
-                if (a > 1.0f) a = 1.0f;
-                if (a > 0.0f) {
-                    float inv = 1.0f - a;
-                    dst[0] = channel255_f(dst[0] * (inv + fminf(a, px[0] * (1.0f / 255.0f))));
-                    dst[1] = channel255_f(dst[1] * (inv + fminf(a, px[1] * (1.0f / 255.0f))));
-                    dst[2] = channel255_f(dst[2] * (inv + fminf(a, px[2] * (1.0f / 255.0f))));
-                }
-            }
-        }
+        render_smooth_pixel(j, y, py0, py1, k, clip_cov);
     }
     return true;
 }
@@ -8415,6 +4981,89 @@ bool image_cover(Pool *pool, const Placed *op, int x0, int y0, int w, int h, Byt
     bool ok = tmp.data && cut_by_clips(pool, op, x0, y0, &tmp, cover, NULL, &first);
     if (ok && first) memset(cover, 255, (size_t)w * (size_t)h);
     mem_free(tmp.data);
+    return ok;
+}
+
+// Whether a picture that is wide by high pixels is smoothed one way at least. If it is upright, its single bits
+// are unpacked for that.
+static bool smoothed(const DecodedImage *img, double wide, double high)
+{
+    return img->interpolate && (fabs(wide) > ENLARGED * img->w || fabs(high) > ENLARGED * img->h) &&
+           (!img->bits || (double)img->w * img->h <= 1 << 25);
+}
+
+// The same for a slanted picture or its mask, if a pixel does not take too many samples then.
+static bool slant_smoothed(const RenderJob *j)
+{
+    const DecodedImage view = j->mask ? view_mask(j->mask) : (DecodedImage){0};
+    const double taken = (j->wide * j->img->w + 2) * (j->high * j->img->h + 2) + (j->wide * view.w + 2) * (j->high * view.h + 2);
+    return (smoothed(j->img, 1 / j->wide, 1 / j->high) || smoothed(&view, 1 / j->wide, 1 / j->high)) &&
+           taken * j->bw * j->bh < 1 << 28;
+}
+
+// Unpacks what is seen of an upright picture with single bits, and a little around it. That takes the place of the whole.
+static bool unpacked(Pool *pool, RenderJob *j, const DecodedImage *img, DecodedImage *own)
+{
+    enum { AROUND = 2 };
+    DecodedImage part = *img;
+    for (int k = 0; k < 2; ++k) {
+        const bool down = j->is_transpose != k;  // where the rows of the picture go, or its columns
+        const double step = k ? j->sy : j->sx, a = ((down ? j->wy0 : j->wx0) - (k ? j->top : j->left)) * step;
+        const double b = a + (down ? j->bh : j->bw) * step;
+        int *extent = k ? &part.h : &part.w;
+        const int first = (int)fmax(0, floor(fmin(a, b)) - AROUND) & (k ? ~0 : ~7);
+        const int last = (int)fmin(*extent, ceil(fmax(a, b)) + AROUND);
+        if (last <= first) return false;
+        *extent = last - first;
+        part.bits += k ? (size_t)first * img->stride : (size_t)first / 8;
+        *(k ? &j->top : &j->left) += first / step;
+    }
+    return reduced(pool, &part, part.w, part.h, own);
+}
+
+// A picture whose sides are upright, with its mask, which has a scale of its own.
+static bool render_upright(Pool *pool, RenderJob *j, Matrix m)
+{
+    const bool turn = j->is_transpose;
+    const double wide = turn ? m.b : m.a, high = turn ? m.c : m.d;
+    if (fabs(wide) < 1e-8 || fabs(high) < 1e-8) return false;
+    const double left = turn ? m.f : m.e, top = turn ? m.e + m.c : m.f + m.d;
+    DecodedImage own = {0}, hole = {0};
+    DecodedMask mask = {0};
+    Veil veil = {0};
+    bool ok = true;
+    if (j->mask) {
+        mask = *j->mask;
+        j->mask = &mask;
+        j->left = left;
+        j->top = top;
+        j->sx = mask.w / wide;
+        j->sy = -mask.h / high;
+        const DecodedImage view = view_mask(&mask);
+        mask.interpolate = smoothed(&view, wide, high);
+        if (mask.interpolate && mask.bits) {
+            ok = unpacked(pool, j, &view, &hole);
+            mask = (DecodedMask){.w = hole.w, .h = hole.h, .interpolate = true, .alpha = hole.alpha};
+        }
+        const int slots = pool_threads(pool);
+        ok = ok && veil_open(&veil, j, slots < 1 ? 1 : slots);
+        j->veil = &veil;
+    }
+    j->left = left;
+    j->top = top;
+    j->sx = j->img->w / wide;
+    j->sy = -j->img->h / high;
+    j->smooth = smoothed(j->img, wide, high);
+    // Single bits cannot be mixed. And of bytes, rows of pixels that show the same are only made once.
+    const bool large = fabs(turn ? j->sx : j->sy) <= .25 && fabs(j->sx * j->sy) <= .25;
+    if (ok && (j->smooth || large) && j->img->bits) {
+        ok = unpacked(pool, j, j->img, &own);
+        j->img = &own;
+    }
+    if (ok) ok = j->img->bits ? render_bits(pool, j) : render_shrunk(pool, j);
+    veil_close(&veil);
+    decoded_image_free(&own);
+    decoded_image_free(&hole);
     return ok;
 }
 
@@ -8532,207 +5181,31 @@ static bool render_decoded_ex(File *file, Frame *im, Fine *layer, const Placed *
         job.id = d2t.d;
         job.ie = d2t.e;
         job.inf = d2t.f;
-    }
-
-    // Enlarged image with /Interpolate true uses smooth bilinear interpolation
-    // (reduced images always use exact box/polygon area integration).
-    bool use_bilinear = false;
-    if (img->interpolate && !img->stencil && have_inv) {
-        double scale_x = hypot(d2t.a, d2t.b) * img->w;
-        double scale_y = hypot(d2t.c, d2t.d) * img->h;
-        if (scale_x < 0.75 && scale_y < 0.75 &&
-            (!job.mask || (hypot(d2t.a, d2t.b) * job.mask->w < 1.0 && hypot(d2t.c, d2t.d) * job.mask->h < 1.0)))
-            use_bilinear = true;
+        job.wide = hypot(d2t.a, d2t.c);
+        job.high = hypot(d2t.b, d2t.d);
     }
 
     bool ok = false;
-    Veil veil = {0};
-    if (use_bilinear) {
-        if (job.is_axial && !job.is_transpose && !img->stencil && (img->rgb8 || img->rgb || img->bits) &&
-            (layer || ink.mode == NORMAL || ink.mode == MULTIPLY)) {
-            BilinCol stack_bc[128];
-            BilinCol *heap_bc = NULL;
-            BilinCol *bc = bw <= 128 ? stack_bc : (heap_bc = mem_new((size_t)bw, sizeof *heap_bc));
-            if (bc) {
-                int k_in0 = bw, k_in1 = 0, cmin = img->w, cmax = 0;
-                for (int k = 0; k < bw; ++k) {
-                    int x = wx0 + k;
-                    if (x < rect_bounds.x0 || x + 1 > rect_bounds.x1) continue;
-                    double s0 = job.ia * x + job.ie, s1 = job.ia * (x + 1) + job.ie;
-                    if (fmin(s0, s1) < 0.0 || fmax(s0, s1) > 1.0) continue;
-                    if (k < k_in0) k_in0 = k;
-                    if (k + 1 > k_in1) k_in1 = k + 1;
-                    double u = (job.ia * (x + 0.5) + job.ie) * img->w - 0.5;
-                    if (u < 0.0) u = 0.0;
-                    if (u > img->w - 1) u = img->w - 1;
-                    int i0 = (int)floor(u), i1 = i0 + 1 < img->w ? i0 + 1 : i0;
-                    float fu = (float)(u - i0);
-                    uint16_t iw0 = (uint16_t)((1.0f - fu) * 32768.0f + 0.5f);
-                    if (iw0 > 32768u) iw0 = 32768u;
-                    bc[k] = (BilinCol){
-                        .i0 = i0, .i1 = i1, .w0 = 1.0f - fu, .w1 = fu, .iw0 = iw0, .iw1 = (uint16_t)(32768u - iw0)};
-                    if (i0 < cmin) cmin = i0;
-                    if (i1 + 1 > cmax) cmax = i1 + 1;
-                }
-                if (k_in0 < k_in1 && cmin < cmax) {
-                    for (int k = k_in0; k < k_in1; ++k) {
-                        bc[k].i0 -= cmin;
-                        bc[k].i1 -= cmin;
-                    }
-                    job.bilin_cols = bc;
-                    job.ax_cmin = cmin;
-                    job.ax_cmax = cmax;
-                    job.k_in0 = k_in0;
-                    job.k_in1 = k_in1;
-                    int slots = pool ? pool_threads(pool) : 1;
-                    if (slots < 1) slots = 1;
-                    if (slots > 32) slots = 32;
-                    bool rb_ok = true;
-                    if (cmax - cmin + 1 > STACK_RB) {
-                        for (int s = 0; s < slots; ++s) {
-                            job.slot_rb[s] = mem_new((size_t)(cmax - cmin + 1), sizeof(Four));
-                            if (!job.slot_rb[s]) rb_ok = false;
-                        }
-                    }
-                    if (rb_ok && job.mask) {
-                        rb_ok = veil_open(&veil, &job, true, slots);
-                        job.veil = &veil;
-                    }
-                    if (rb_ok) ok = parallel(pool, (bh + IMG_BAND - 1) / IMG_BAND, render_bilinear_axial_band, &job);
-                    for (int s = 0; s < 32; ++s) mem_free(job.slot_rb[s]);
-                } else {
-                    ok = parallel(pool, bh, render_bilinear_row, &job);
-                }
-                mem_free(heap_bc);
-            } else {
-                ok = parallel(pool, bh, render_bilinear_row, &job);
-            }
-        } else {
-            ok = parallel(pool, bh, render_bilinear_row, &job);
-        }
-    } else if (job.is_axial) {
-        double ua = job.is_transpose ? m.b : m.a;
-        double vd = job.is_transpose ? m.c : m.d;
-        if (fabs(ua) < 1e-8 || fabs(vd) < 1e-8) {
-            mem_free(extra_alpha);
-            mem_free(clip_alpha);
-            return false;
-        }
-        job.left = job.is_transpose ? m.f : m.e;
-        job.top = job.is_transpose ? (m.e + m.c) : (m.f + m.d);
+    if (job.is_axial) ok = render_upright(pool, &job, m);
+    else if (have_inv && slant_smoothed(&job)) ok = parallel(pool, bh, render_smooth_row, &job);
+    else if (have_inv) {
+        // How much of the picture a pixel takes each way, at least
+        const double area = fabs(determinant(d2t));
+        const double across = area / (fabs(d2t.b) + fabs(d2t.d)), down = area / (fabs(d2t.a) + fabs(d2t.c));
+        DecodedMask veiled;
+        job.img = copied(pool, img, img->copies, across * img->w, down * img->h);
         if (job.mask) {
-            int slots = pool_threads(pool);
-            job.sx = job.mask->w / ua;
-            job.sy = -job.mask->h / vd;
-            if (!veil_open(&veil, &job, false, slots < 1 ? 1 : slots)) {
-                veil_close(&veil);
-                mem_free(extra_alpha);
-                mem_free(clip_alpha);
-                return false;
-            }
-            job.veil = &veil;
-        }
-        job.sx = img->w / ua;
-        job.sy = -img->h / vd;
-
-        if (img->bits) {
-            ok = render_bits(pool, &job);
-        } else {
-            bool fast_enlarge = !job.is_transpose && !img->stencil && (img->rgb8 || img->rgb) &&
-                                (layer || ink.mode == NORMAL || ink.mode == MULTIPLY) && fabs(job.sx) <= 1.000001 &&
-                                fabs(job.sy) <= 2.0;
-            if (fast_enlarge) {
-                FastCol stack_fc[128];
-                FastCol *heap_fc = NULL;
-                FastCol *fc = bw <= 128 ? stack_fc : (heap_fc = mem_new((size_t)bw, sizeof *heap_fc));
-                bool fc_ok = fc != NULL;
-                int cmin = img->w, cmax = 0;
-                for (int k = 0; fc_ok && k < bw; ++k) {
-                    int x = wx0 + k;
-                    AxisSpan u = axis_span(x, rect_bounds.x0, rect_bounds.x1, job.left, job.sx, img->w);
-                    if (u.scale <= 0.0) {
-                        fc[k] = (FastCol){0};
-                        continue;
-                    }
-                    int i0 = (int)floor(u.low), i1 = (int)ceil(u.high);
-                    if (i0 < 0) i0 = 0;
-                    if (i1 > img->w) i1 = img->w;
-                    if (i1 <= i0) {
-                        fc[k] = (FastCol){0};
-                        continue;
-                    }
-                    if (i1 - i0 > 2) {
-                        fc_ok = false;
-                        break;
-                    }
-                    if (i1 == i0 + 1) {
-                        float w0 = (float)((u.high - u.low) * u.scale);
-                        fc[k] = (FastCol){.i0 = i0, .w0 = w0, .w1 = 0.0f, .ucov = w0, .iw0 = 32768, .iw1 = 0};
-                    } else {
-                        float w0 = (float)((i0 + 1 - u.low) * u.scale);
-                        float w1 = (float)((u.high - (i0 + 1)) * u.scale);
-                        float ucov = w0 + w1;
-                        uint16_t iw0 = (uint16_t)(w0 * 32768.0f + 0.5f);
-                        if (iw0 > 32768) iw0 = 32768;
-                        fc[k] = (FastCol){
-                            .i0 = i0, .w0 = w0, .w1 = w1, .ucov = ucov, .iw0 = iw0, .iw1 = (uint16_t)(32768 - iw0)};
-                    }
-                    if (i0 < cmin) cmin = i0;
-                    if (i1 > cmax) cmax = i1;
-                }
-                if (fc_ok) {
-                    if (cmin < cmax) {
-                        for (int k = 0; k < bw; ++k)
-                            if (fc[k].ucov > 0.0f) fc[k].i0 -= cmin;
-                        job.fast_cols = fc;
-                        job.ax_cmin = cmin;
-                        job.ax_cmax = cmax;
-                        int slots = pool ? pool_threads(pool) : 1;
-                        if (slots < 1) slots = 1;
-                        if (slots > 32) slots = 32;
-                        bool rb_ok = true;
-                        if (cmax - cmin + 1 > STACK_RB) {
-                            for (int s = 0; s < slots; ++s) {
-                                job.slot_rb[s] = mem_new((size_t)(cmax - cmin + 1), sizeof(Four));
-                                if (!job.slot_rb[s]) rb_ok = false;
-                            }
-                        }
-                        if (rb_ok) ok = parallel(pool, (bh + IMG_BAND - 1) / IMG_BAND, render_axial_enlarge_band, &job);
-                        for (int s = 0; s < 32; ++s) mem_free(job.slot_rb[s]);
-                    } else {
-                        ok = true;
-                    }
-                    mem_free(heap_fc);
-                    if (ok) {
-                        veil_close(&veil);
-                        mem_free(extra_alpha);
-                        mem_free(clip_alpha);
-                        return true;
-                    }
-                } else {
-                    mem_free(heap_fc);
-                }
-            }
-            ok = render_shrunk(pool, &job);
-        }
-    } else {
-        if (!have_inv) {
-            mem_free(extra_alpha);
-            mem_free(clip_alpha);
-            return false;
+            const DecodedImage view = view_mask(mask);
+            const DecodedImage *few = copied(pool, &view, mask->copies, across * mask->w, down * mask->h);
+            veiled = few == &view ? *mask : (DecodedMask){.w = few->w, .h = few->h, .alpha = few->alpha};
+            job.mask = &veiled;
         }
         // Work bound for pathological huge rotated reductions
-        double scale_x = hypot(d2t.a, d2t.b) * fmax(img->w, job.mask ? job.mask->w : 0);
-        double scale_y = hypot(d2t.c, d2t.d) * fmax(img->h, job.mask ? job.mask->h : 0);
-        if ((scale_x + 2.0) * (scale_y + 2.0) * (double)bw * (double)bh > 4e9) {
-            mem_free(extra_alpha);
-            mem_free(clip_alpha);
-            return false;
-        }
-        ok = render_affine(pool, &job);
+        double scale_x = hypot(d2t.a, d2t.b) * fmax(job.img->w, job.mask ? job.mask->w : 0);
+        double scale_y = hypot(d2t.c, d2t.d) * fmax(job.img->h, job.mask ? job.mask->h : 0);
+        ok = (scale_x + 2.0) * (scale_y + 2.0) * (double)bw * (double)bh <= 4e9 && render_affine(pool, &job);
     }
 
-    veil_close(&veil);
     mem_free(extra_alpha);
     mem_free(clip_alpha);
     return ok;
@@ -8741,29 +5214,324 @@ static bool render_decoded_ex(File *file, Frame *im, Fine *layer, const Placed *
 static bool render_decoded(File *file, Frame *im, const Placed *op, const DecodedImage *img, const DecodedMask *mask)
 { return render_decoded_ex(file, im, NULL, op, img, mask, true); }
 
-static bool all_opaque(const DecodedImage *img, const DecodedMask *mask)
+// One axis of a picture that is read into fewer samples than it has.
+typedef struct {
+    int count;            // how many
+    double scale, shift;  // the whole picture lies in them from shift to shift + scale
+    double from, till;    // the part of the picture that they show: 0 to 1 is all of it
+    double start, end;    // where that is on the page, if the picture is upright
+} Axis;
+
+// The most samples to keep of a picture.
+enum { MOST_SAMPLES = 32 << 20 };
+
+// The picture goes on the page from a to b, of which the part from low to high is seen. The samples are the
+// pixels. Nothing is more exact.
+static bool axis_of_pixels(Axis *x, double a, double b, double low, double high)
 {
-    return !img->alpha && !img->stencil && !(mask && mask->w) &&
-           (!img->bits || (img->two[0][3] == 65535 && img->two[1][3] == 65535));
+    const double first = floor(fmax(low, fmin(a, b))), last = ceil(fmin(high, fmax(a, b)));
+    x->start = a < b ? first : last;
+    x->end = a < b ? last : first;
+    x->count = (int)(last - first);
+    x->scale = fabs(b - a);
+    x->shift = a < b ? a - first : last - a;
+    x->from = -x->shift / x->scale;
+    x->till = (x->count - x->shift) / x->scale;
+    return x->count > 0;
+}
+
+// The whole picture would have so many samples. Beside those that are seen there are two more for what is
+// smoothed.
+static bool axis_of_cells(Axis *x, double cells, double from, double till, double a, double b)
+{
+    const double first = fmax(0, floor(from * cells) - 2), last = fmin(ceil(cells), ceil(till * cells) + 2);
+    x->count = (int)(last - first);
+    x->scale = cells;
+    x->shift = -first;
+    x->from = first / cells;
+    x->till = last / cells;
+    x->start = a + (b - a) * x->from;
+    x->end = a + (b - a) * x->till;
+    return x->count > 0;
+}
+
+// What is seen of a picture, or a little more than that. The whole picture goes from 0 to 1.
+static Box seen_part(Matrix m, Box seen)
+{
+    Matrix back;
+    return invert(m, &back) ? intersect(mapped_box(back, seen), (Box){0, 0, 1, 1}) : (Box){0};
+}
+
+// Chooses the samples to keep of an upright picture that has w by h.
+static bool upright_axes(Matrix m, Box part, Box s, double w, double h, Axis *x, Axis *y)
+{
+    const bool turned = !m.a;
+    const double left = turned ? m.f : m.e, right = left + (turned ? m.b : m.a);
+    const double bottom = turned ? m.e : m.f, top = bottom + (turned ? m.c : m.d);
+    if (turned) s = (Box){s.y0, s.x0, s.y1, s.x1};
+    return (fabs(right - left) <= w ? axis_of_pixels(x, left, right, s.x0, s.x1)
+                                    : axis_of_cells(x, w, part.x0, part.x1, left, right)) &&
+           (fabs(top - bottom) <= h ? axis_of_pixels(y, top, bottom, s.y0, s.y1)
+                                    : axis_of_cells(y, h, 1 - part.y1, 1 - part.y0, top, bottom));
+}
+
+// The place of the samples that are kept.
+static Matrix place_of(Matrix m, const Axis *x, const Axis *y)
+{
+    if (!axial(m)) return concat(m, (Matrix){x->till - x->from, 0, 0, y->till - y->from, x->from, 1 - y->till});
+    if (m.a) return (Matrix){x->end - x->start, 0, 0, y->start - y->end, x->start, y->end};
+    return (Matrix){0, x->end - x->start, y->start - y->end, 0, y->end, x->start};
+}
+
+// Whether a slanted picture has too many samples to keep them, or to look at all that may lie in a pixel.
+static bool too_many(Matrix m, Box part, Box box, double w, double h)
+{
+    const double across = w / hypot(m.a, m.b), down = h / hypot(m.c, m.d);
+    return w * (part.x1 - part.x0) * h * (part.y1 - part.y0) > MOST_SAMPLES ||
+           (across + 2) * (down + 2) * (box.x1 - box.x0) * (box.y1 - box.y0) > 0x1p28;
+}
+
+// How many of the samples in a pixel make a cell, if a pixel has at least so many cells.
+static double cell_size(double samples, double cells) { return fmax(1, exp2(floor(log2(samples / cells)))); }
+
+// Chooses the cells for a slanted picture that has w by h samples, and how it goes on the pixels of a box. They
+// have 1, 2, 4 or more samples across and down, so that none is cut. Where a sample has its own cell, those of
+// the other axis can be finer.
+static bool slanted_axes(Matrix m, Box part, Box box, double w, double h, Axis *x, Axis *y, Slant *k)
+{
+    enum { CELLS = 16, FINE = 64, MOST = 1 << 29 };
+    const double across = w / hypot(m.a, m.b), down = h / hypot(m.c, m.d);
+    const double seen = w * (part.x1 - part.x0) * h * (part.y1 - part.y0);
+    double i = cell_size(across, CELLS), j = cell_size(down, CELLS);
+    if (j == 1) i = cell_size(across, FINE);
+    else if (i == 1) j = cell_size(down, FINE);
+    while (seen > i * j * MOST) *(across / i > down / j ? &i : &j) *= 2;
+    if (!axis_of_cells(x, w / i, part.x0, part.x1, 0, 1) || !axis_of_cells(y, h / j, 1 - part.y1, 1 - part.y0, 0, 1))
+        return false;
+    m = concat(place_of(m, x, y), (Matrix){1. / x->count, 0, 0, -1. / y->count, 0, 1});
+    m.e -= box.x0;
+    m.f -= box.y0;
+    k->m = m;
+    k->w = (int)(box.x1 - box.x0);
+    k->h = (int)(box.y1 - box.y0);
+    k->across = x->count;
+    // So many lines for a pixel, or fewer if there are very many pixels.
+    const double lines = fmin(128, fmax(32, 0x1p24 / ((double)k->w * k->h)));
+    k->lines = (int)fmax(1, ceil(lines * fabs(determinant(m)) / hypot(m.a, m.b)));
+    return true;
+}
+
+// How much of a pixel the unit square takes that m puts on the page. back: the inverse of m.
+static double covered(Matrix m, Matrix back, int x, int y)
+{
+    const Point at = map(back, x + .5, y + .5);
+    const double u = (fabs(back.a) + fabs(back.c)) / 2, v = (fabs(back.b) + fabs(back.d)) / 2;
+    if (at.x >= u && at.x <= 1 - u && at.y >= v && at.y <= 1 - v) return 1;
+    Poly p = {.n = 4}, q;
+    for (int i = 0; i < 4; ++i) {
+        const Point corner = map(m, i == 1 || i == 2, i > 1);
+        p.v[i] = (V2){corner.x - x, corner.y - y};
+    }
+    poly_clip(&p, &q, 0, 1, 0);
+    poly_clip(&q, &p, 0, -1, 1);
+    poly_clip(&p, &q, 1, 1, 0);
+    poly_clip(&q, &p, 1, -1, 1);
+    return poly_area(&p);
+}
+
+// The pixels of a slanted picture. Each has the mean of what lies in it.
+static bool finish_slant(const Image *s, Matrix m, Byte *rgb, uint16_t *cover)
+{
+    const Slant *k = s->slant;
+    Matrix back;
+    if (k->failed || !invert(m, &back)) return false;
+    for (int y = 0; y < k->h; ++y)
+        for (int x = 0; x < k->w; ++x, rgb += 3, ++cover) {
+            const Whole v = k->sum[(size_t)y * (size_t)k->w + (size_t)x];
+            if (v[3] <= 0) continue;
+            const double area = covered(m, back, x, y);
+            for (int c = 0; c < 3; ++c) {
+                const int i = s->comps == 3 ? c : 0;
+                double mean = (double)v[i] / v[3];
+                if (s->custom_decode) mean = s->dec_lo[i] + s->dec_span[i] * mean;
+                else if (s->invert[i]) mean = 1 - mean;
+                rgb[c] = channel255(255 * mean);
+            }
+            *cover = (uint16_t)(65535 * (s->has_ckey ? fmin(area, v[3] * 0x1p-30) : area) + .5);
+        }
+    return true;
+}
+
+static void close_slant(Slant *k)
+{
+    for (Cells *r = k->spare, *next; r; r = next) {
+        next = r->next;
+        free_cells(r);
+    }
+    mem_free(k->sum);
+    pthread_mutex_destroy(&k->lock);
+}
+
+// The part of a vast picture that is seen: its pixels, or its samples if they are larger. A mask or a stencil
+// has an opacity in each. place: where that part is.
+static bool load_part(File *file, Obj d, bool veil, Matrix m, Box seen, DecodedImage *img, Matrix *place)
+{
+    Image s;
+    Axis x, y;
+    Slant slant = {0};
+    pthread_mutex_init(&slant.lock, NULL);
+    *img = (DecodedImage){0};
+    bool ok = open_rows(file, d, veil, &s);
+    Box part = seen_part(m, seen), box = intersect(seen, mapped_box(m, (Box){0, 0, 1, 1}));
+    box = (Box){floor(box.x0), floor(box.y0), ceil(box.x1), ceil(box.y1)};
+    const bool slanted = ok && !axial(m) && too_many(m, part, box, s.width, s.height);
+    if (!ok) {
+    } else if (axial(m)) ok = upright_axes(m, part, seen, s.width, s.height, &x, &y);
+    else if (slanted) ok = slanted_axes(m, part, box, s.width, s.height, &x, &y, &slant);
+    else ok = axis_of_cells(&x, s.width, part.x0, part.x1, 0, 1) && axis_of_cells(&y, s.height, 1 - part.y1, 1 - part.y0, 0, 1);
+    if (ok) {
+        Frame im = {.w = x.count, .h = y.count};
+        img->w = slanted ? slant.w : x.count;
+        img->h = slanted ? slant.h : y.count;
+        const size_t count = (size_t)img->w * (size_t)img->h;
+        img->rgb8 = im.data = mem_zero(count, 3);
+        img->alpha = mem_zero(count, sizeof *img->alpha);
+        img->interpolate = !slanted && word(get(file, d, "Interpolate"), "true");
+        *place = place_of(m, &x, &y);
+        ok = img->rgb8 && img->alpha;
+        if (slanted) {
+            *place = (Matrix){slant.w, 0, 0, -slant.h, box.x0, box.y1};
+            im.data = NULL;
+            s.slant = &slant;
+            ok = ok && (slant.sum = mem_zero(count, sizeof *slant.sum));
+        } else s.cover = img->alpha;
+        ok = ok && read_rows(file, &s, &im, (Matrix){x.scale, 0, 0, -y.scale, x.shift, y.shift + y.scale},
+                             (Box){0, 0, x.count, y.count});
+        if (slanted) {
+            m.e -= box.x0;
+            m.f -= box.y0;
+            ok = ok && finish_slant(&s, m, img->rgb8, img->alpha);
+        }
+        if (ok && veil) {
+            for (size_t i = 0; i < count; ++i) img->alpha[i] = (uint16_t)((img->alpha[i] * img->rgb8[3 * i] + 127u) / 255);
+            img->stencil = true;
+            mem_free(img->rgb8);
+            img->rgb8 = NULL;
+        }
+    }
+    close_slant(&slant);
+    close_rows(&s);
+    if (!ok) decoded_image_free(img);
+    return ok;
+}
+
+// Paints a picture without its mask, or the mask, into a layer of its own.
+static bool draw_alone(File *file, Obj d, bool veil, Matrix m, int w, int h, Fine *layer)
+{
+    const Draw draw = {.kind = IMAGE, .resource = d, .ink = {.alpha = 1}};
+    Placed op = {&draw, m, IDENTITY, {0, 0, w, h}};
+    Frame im = {.w = w, .h = h};
+    DecodedImage img = {0};
+    DecodedMask mask = {0};
+    bool ok = beyond_codec(file, d) ? load_part(file, d, veil, m, op.bounds, &img, &op.ctm)
+              : veil        ? load_mask(file, d, &mask)
+                            : load_colors(file, d, &img) && all_opaque(&img, NULL);
+    if (ok && mask.w) img = view_mask(&mask);
+    if (ok && veil && !img.w) // it hides nothing
+        for (size_t i = 0; i < (size_t)w * (size_t)h; ++i) layer[i] = (Fine){0, 0, 0, 65535};
+    else ok = ok && render_decoded_ex(file, &im, layer, &op, &img, NULL, true);
+    if (mask.w) decoded_mask_free(&mask);
+    else decoded_image_free(&img);
+    return ok;
+}
+
+static Obj mask_of(File *file, Obj d)
+{
+    const Obj soft = get(file, d, "SMask"), hard = get(file, d, "Mask");
+    return absent(soft) && hard.kind == DICT ? hard : soft;
+}
+
+// Whether a picture or its mask has too many samples to keep them.
+static bool vast(File *file, Obj d) { return beyond_codec(file, d) || beyond_codec(file, mask_of(file, d)); }
+
+// What the page can show of a vast picture. Through another clip it is the same.
+typedef struct {
+    uint64_t key;
+    int w, h;         // of the page
+    Matrix m, place;  // of the picture, and of the samples that are kept
+    DecodedImage img;
+} View;
+
+// A vast picture is first read into fewer samples. view: those that are kept, or where to keep them, or NULL.
+static bool reduced_picture(File *file, Frame *im, const Placed *op, View *view)
+{
+    const Obj d = op->draw->resource, soft = mask_of(file, d);
+    const bool stencil = word(get(file, d, "ImageMask"), "true"), masked = !absent(soft);
+    Box seen;
+    if (!vast(file, d) || picture_clip(op, &seen) < 0) return false;
+    const Box page = {0, 0, im->w, im->h};
+    seen = intersect(seen, page);
+    if (!nonempty(seen_part(op->ctm, seen))) return true;
+    Placed part = *op;
+    if (view && view->img.w) {
+        part.ctm = view->place;
+        return render_decoded(file, im, &part, &view->img, NULL);
+    }
+    if (view) seen = page;
+    DecodedImage img = {0};
+    bool ok = true;
+    if (!masked) ok = load_part(file, d, stencil, op->ctm, seen, &img, &part.ctm);
+    else {
+        // Each pixel shows the mean of the colours in it through the mean of the mask.
+        if (stencil || field(resolve(file, soft), "Matte").kind) return false;
+        const Box box = intersect(seen, mapped_box(op->ctm, (Box){0, 0, 1, 1}));
+        const int left = (int)floor(box.x0), top = (int)floor(box.y0), w = (int)ceil(box.x1) - left, h = (int)ceil(box.y1) - top;
+        const size_t count = (size_t)w * (size_t)h;
+        const Matrix m = {op->ctm.a, op->ctm.b, op->ctm.c, op->ctm.d, op->ctm.e - left, op->ctm.f - top};
+        Fine *color = mem_zero(count, sizeof *color), *veil = mem_zero(count, sizeof *veil);
+        img = (DecodedImage){.w = w, .h = h, .rgb = mem_new(count, 3 * sizeof *img.rgb)};
+        img.alpha = mem_new(count, sizeof *img.alpha);
+        ok = color && veil && img.rgb && img.alpha && draw_alone(file, d, false, m, w, h, color) &&
+             draw_alone(file, soft, true, m, w, h, veil);
+        for (size_t i = 0; ok && i < count; ++i) {
+            const uint32_t a = color[i][3];
+            for (int c = 0; c < 3; ++c) img.rgb[3 * i + (size_t)c] = color[i][c] < a ? (uint16_t)(color[i][c] * 65535u / a) : 65535;
+            img.alpha[i] = veil[i][3] < a ? veil[i][3] : (uint16_t)a;
+        }
+        mem_free(color);
+        mem_free(veil);
+        part.ctm = (Matrix){w, 0, 0, -h, left, top + h};
+    }
+    ok = ok && render_decoded(file, im, &part, &img, NULL);
+    if (ok && view) {
+        view->place = part.ctm;
+        view->img = img;
+    } else decoded_image_free(&img);
+    return ok;
+}
+
+// Whether an upright picture or mask may have to be smoothed.
+static bool maybe_smoothed(File *file, Obj d, Matrix m)
+{
+    size_t w, h;
+    return !natural(get(file, d, "Width"), 32768, &w) || !natural(get(file, d, "Height"), 32768, &h) ||
+           (word(get(file, d, "Interpolate"), "true") &&
+            (fabs(m.a) + fabs(m.b) > ENLARGED * w || fabs(m.c) + fabs(m.d) > ENLARGED * h));
 }
 
 // Colours and mask of a picture that fills all pixels, or nothing.
 static bool veiled_cutout(File *file, const Placed *op, Cutout *s)
 {
-    const Obj d = resolve(file, op->draw->resource);
+    const Obj d = resolve(file, op->draw->resource), soft = get(file, d, "SMask");
     const Matrix m = op->ctm;
     Buffer samples = {0};
-    size_t across, down;
     int w, h;
-    if (!field(d, "SMask").kind || field(d, "Mask").kind || field(d, "SMaskInData").kind ||
-        !natural(get(file, d, "Width"), 32768, &across) || !natural(get(file, d, "Height"), 32768, &down))
+    if (!soft.kind || field(d, "Mask").kind || field(d, "SMaskInData").kind || maybe_smoothed(file, d, m) ||
+        maybe_smoothed(file, soft, m) || !load_veil(file, d, &samples, &w, &h))
         return false;
-    // What is to be smoothed is done with its mask.
-    const bool larger = across < .75 * (fabs(m.a) + fabs(m.b)) && down < .75 * (fabs(m.c) + fabs(m.d));
-    if ((larger && word(get(file, d, "Interpolate"), "true")) || !load_veil(file, d, &samples, &w, &h)) return false;
     Frame im = {.w = s->w, .h = s->h, .data = mem_zero((size_t)s->w * (size_t)s->h, 3)};
     DecodedImage own = {0};
-    bool handled = false, ok = im.data && try_stream_rgb8(file, &im, op, true, &handled);
+    bool handled = false, ok = im.data && stream_picture(file, &im, op, true, &handled);
     if (!handled)
         ok = im.data && load_colors(file, d, &own) && all_opaque(&own, NULL) && !own.empty &&
              render_decoded(file, &im, op, &own, NULL);
@@ -8795,7 +5563,7 @@ bool image_cutout(File *file, const Placed *op, const DecodedImage *img, const D
         bool handled = false;
         if (whole && !field(d, "Mask").kind) {
             im.data = mem_zero(area, 3);
-            ok = im.data && try_stream_rgb8(file, &im, op, false, &handled);
+            ok = im.data && stream_picture(file, &im, op, false, &handled);
         }
         if (!handled) ok = load_decoded_image_direct(file, d, &own, &hole);
         else if (ok) s->rgb = im.data;
@@ -8836,7 +5604,6 @@ typedef struct {
 // Colours by their opacity over a row of the page.
 static void lay_veiled(Byte *restrict q, const Byte *restrict c, const Byte *restrict veil, size_t n)
 {
-    enum { PART = 32 };
     for (size_t i = 0; i < n; i += PART) {
         const size_t m = n - i < PART ? n - i : PART;
         uint16_t a[3 * PART];
@@ -8864,32 +5631,28 @@ static bool lay_row(void *arg, int index, int slot)
     (void)slot;
     const Laid *l = arg;
     const Cutout *s = l->s;
-    const size_t at = (size_t)index * (size_t)s->w, n = (size_t)(l->to - l->from);
+    const size_t at = (size_t)index * (size_t)s->w;
     const Byte *cover = l->cover ? l->cover + at : NULL, *c = s->rgb ? s->rgb + 3 * at : NULL,
                *veil = s->veil ? s->veil + at : NULL;
     const Fine *v = s->mixed ? s->mixed + at : NULL;
     Byte *q = l->im->data + 3 * ((size_t)(l->y + index) * (size_t)l->im->w + (size_t)(l->x + l->from));
-    const bool plainly = l->alpha == 1 && l->mode == NORMAL;
-    if (c && plainly && !cover) {
+    if (c && l->alpha == 1 && l->mode == NORMAL && !cover) {
+        const size_t n = (size_t)(l->to - l->from);
         if (veil) lay_veiled(q, c + 3 * l->from, veil + l->from, n);
         else memcpy(q, c + 3 * l->from, 3 * n);
         return true;
     }
-    for (int x = l->from; x < l->to; ++x, q += 3) {
-        float share = l->alpha;
-        if (cover) {
-            if (!cover[x]) continue;
-            share *= (float)cover[x] * (1 / 255.f);
+    for (int x = l->from; x < l->to;) {
+        Four own[PART];
+        int n = 0;
+        for (; n < PART && x < l->to; ++n, ++x) {
+            float share = l->alpha;
+            if (cover) share *= (float)cover[x] * (1 / 255.f);
+            if (veil) share *= (float)veil[x] * (1 / 255.f);
+            own[n] = v ? coarse(v[x], share) : (Four){(float)c[3 * x], (float)c[3 * x + 1], (float)c[3 * x + 2], 1} * share;
         }
-        if (veil) {
-            if (!veil[x]) continue;
-            share *= (float)veil[x] * (1 / 255.f);
-        }
-        if (v) {
-            Four own = coarse(v[x], share);
-            if (own[3] > 0) lay_on(q, own, l->mode);
-        } else if (plainly && share == 1) memcpy(q, c + 3 * x, 3);
-        else lay_on(q, (Four){(float)c[3 * x], (float)c[3 * x + 1], (float)c[3 * x + 2], 1} * share, l->mode);
+        lay_part(q, 0, own, n, 1, l->mode);
+        q += 3 * n;
     }
     return true;
 }
@@ -8906,7 +5669,8 @@ void image_lay(Pool *pool, Frame *im, const Cutout *s, int x, int y, const Byte 
 // Document-local zero-copy LRU cache of recently unpacked pictures (up to 64
 // entries / 8 MiB total). Avoids re-decoding and copying repeated icons or
 // pattern tiles; its keys point into the mapped PDF which outlives the pool.
-enum { PIC_CACHE_SLOTS = 64, PIC_CACHE_MAX_BYTES = 8u << 20 };
+// Large ones have a store of their own, for those that are drawn more than once.
+enum { PIC_CACHE_SLOTS = 64, PIC_CACHE_MAX_BYTES = 8u << 20, LARGE_BYTES = 128 << 20, DRAWN = 32 };
 
 typedef struct {
     uint64_t key;
@@ -8923,6 +5687,13 @@ typedef struct {
     size_t total_bytes;
     uint64_t clock;
     int used;
+    // How often the last ones were drawn that are not here
+    struct {
+        uint64_t key;
+        int times;
+    } drawn[DRAWN];
+    unsigned next;
+    View view;  // of the last vast one that was drawn again
 } PictureCache;
 
 static inline uint64_t picture_key(Obj d)
@@ -8955,6 +5726,8 @@ static void clear_picture_cache(PictureCache *pc)
             pc->entries[i] = (PictureEntry){0};
         }
     }
+    decoded_image_free(&pc->view.img);
+    pc->view = (View){0};
     pc->total_bytes = 0;
     pc->used = 0;
 }
@@ -8983,6 +5756,7 @@ static const PictureEntry *find_picture(const File *file, Keepsake *keep, uint64
     for (int i = 0; i < n; ++i) {
         if (keys[i] == key) {
             pc->entries[i].stamp = ++pc->clock;
+            allow_copies(&pc->entries[i].img, &pc->entries[i].mask);
             return &pc->entries[i];
         }
     }
@@ -8997,29 +5771,84 @@ const DecodedImage *image_kept(File *file, Obj d, const DecodedMask **mask)
     return hit ? &hit->img : NULL;
 }
 
-static void keep_picture(const File *file, Keepsake *keep, uint64_t key, DecodedImage *img, DecodedMask *mask)
+#ifndef EMIPDF_NO_CACHE
+static PictureCache *open_store(const File *file, Keepsake *keep)
+{
+    PictureCache *pc = keep->data;
+    if (!pc) {
+        pc = mem_zero(1, sizeof *pc);
+        if (!pc) return NULL;
+        pc->file = file;
+        *keep = (Keepsake){pc, drop_picture_cache};
+    } else if (pc->file != file) {
+        clear_picture_cache(pc);
+        memset(pc->drawn, 0, sizeof pc->drawn);
+        pc->file = file;
+    }
+    return pc;
+}
+#endif
+
+// How often a picture has been drawn that is not kept, or NULL without a store.
+static int *times_drawn(const File *file, Keepsake *keep, uint64_t key)
 {
 #ifdef EMIPDF_NO_CACHE
     (void)file;
     (void)keep;
+    (void)key;
+    return NULL;
+#else
+    PictureCache *pc = keep && key ? open_store(file, keep) : NULL;
+    if (!pc) return NULL;
+    int i = 0;
+    while (i < DRAWN && pc->drawn[i].key != key) ++i;
+    if (i == DRAWN) {
+        i = (int)(pc->next++ % DRAWN);
+        pc->drawn[i].key = key;
+        pc->drawn[i].times = 0;
+    }
+    return &pc->drawn[i].times;
+#endif
+}
+
+static View *open_view(const File *file, Keepsake *keep, uint64_t key, const Frame *im, Matrix m)
+{
+#ifdef EMIPDF_NO_CACHE
+    (void)file;
+    (void)keep;
+    (void)key;
+    (void)im;
+    (void)m;
+    return NULL;
+#else
+    enum { MOST = 16 << 20 };  // pixels of the page
+    PictureCache *pc = (size_t)im->w * (size_t)im->h <= MOST ? open_store(file, keep) : NULL;
+    View *v = pc ? &pc->view : NULL;
+    if (v && (v->key != key || v->w != im->w || v->h != im->h || memcmp(&v->m, &m, sizeof m))) {
+        decoded_image_free(&v->img);
+        *v = (View){.key = key, .w = im->w, .h = im->h, .m = m};
+    }
+    return v;
+#endif
+}
+
+static void keep_picture(const File *file, Keepsake *keep, size_t most, uint64_t key, DecodedImage *img,
+                         DecodedMask *mask)
+{
+#ifdef EMIPDF_NO_CACHE
+    (void)file;
+    (void)keep;
+    (void)most;
     (void)key;
     (void)img;
     (void)mask;
 #else
     if (!keep || !key) return;
     size_t bytes = decoded_mem_bytes(img, mask);
-    if (bytes > PIC_CACHE_MAX_BYTES) return;
-    PictureCache *pc = keep->data;
-    if (!pc) {
-        pc = mem_zero(1, sizeof *pc);
-        if (!pc) return;
-        pc->file = file;
-        *keep = (Keepsake){pc, drop_picture_cache};
-    } else if (pc->file != file) {
-        clear_picture_cache(pc);
-        pc->file = file;
-    }
-    while (pc->total_bytes + bytes > PIC_CACHE_MAX_BYTES) {
+    if (bytes > most) return;
+    PictureCache *pc = open_store(file, keep);
+    if (!pc) return;
+    while (pc->total_bytes + bytes > most) {
         int victim = -1;
         for (int i = 0; i < pc->used; ++i) {
             if (pc->keys[i] && (victim < 0 || pc->entries[i].stamp < pc->entries[victim].stamp)) victim = i;
@@ -9067,17 +5896,26 @@ static void keep_picture(const File *file, Keepsake *keep, uint64_t key, Decoded
 static bool wavelets(File *file, Obj picture)
 {
     size_t w, h;
-    Obj filter = get(file, picture, "Filter"), last = filter;
-    for (int i = 0; filter.kind == ARRAY && i < 9; ++i) {
-        Obj next = resolve(file, item(filter, i));
-        if (!next.kind) break;
-        last = next;
-    }
-    return name(last, "JPXDecode") && natural(get(file, picture, "Width"), 65536, &w) &&
+    return picture_codec(file, picture) == BY_JPX && natural(get(file, picture, "Width"), 65536, &w) &&
            natural(get(file, picture, "Height"), 65536, &h) && w * h > 1u << 18;
 }
 
-bool image_layer(File *file, Frame *im, const Placed *placed)
+// A JPEG picture that can only be a trap: no library shall see it.
+static bool hopeless(File *file, Obj d)
+{
+    size_t w, h;
+    Payload s;
+    if (!natural(get(file, d, "Width"), 65536, &w) || !natural(get(file, d, "Height"), 65536, &h) ||
+        !stream_open(file, d, &s))
+        return false;
+    const bool so = stream_codec(&s) == BY_DCT && stream_front(file, &s) &&
+                    codec_jpeg_unreasonable(s.data, (int)w, (int)h, 3);
+    stream_close(&s);
+    return so;
+}
+
+// Another page is NULL as soon as it has the picture, too.
+static bool lay_picture(File *file, Frame *im, Frame **other, const Placed *placed)
 {
     Placed whole = *placed, *op = &whole;
     Box seen;
@@ -9087,7 +5925,7 @@ bool image_layer(File *file, Frame *im, const Placed *placed)
     op->ctm = picture_place(op->ctm, page, op->draw);
     // Inline images: decode via decode_inline_image and render with full Tier 2 pipeline
     if (op->draw->samples) {
-        if (op->draw->ink.pattern && op->draw->samples->stencil) return picture_layer(file, im, op);
+        if (op->draw->ink.pattern && op->draw->samples->stencil) return picture_layer(file, im, NULL, op);
         DecodedImage img = {0};
         bool ok = decode_inline_image(file, op->draw->samples, &img) && render_decoded(file, im, op, &img, NULL);
         decoded_image_free(&img);
@@ -9095,46 +5933,58 @@ bool image_layer(File *file, Frame *im, const Placed *placed)
     }
 
     Obj d = op->draw->resource;
-    // Check document-local zero-copy picture cache BEFORE try_stream_rgb8 so
+    // Check document-local zero-copy picture cache BEFORE stream_picture so
     // repeated small icons skip all PDF dictionary parsing on cache hit.
     Keepsake *keep = pool_keepsake(file_pool(file), KEEP_PICTURE);
     uint64_t pkey = picture_key(d);
     const PictureEntry *hit = find_picture(file, keep, pkey);
+    Keepsake *large = pool_keepsake(file_pool(file), KEEP_LARGE);
+    if (!hit) hit = find_picture(file, large, pkey);
     if (hit) {
-        if (op->draw->ink.pattern && hit->img.stencil) return picture_layer(file, im, op);
+        if (op->draw->ink.pattern && hit->img.stencil) return picture_layer(file, im, NULL, op);
         if (render_decoded(file, im, op, &hit->img, &hit->mask)) return true;
     }
+    int *times = hit ? NULL : times_drawn(file, large, pkey);
+    const bool again = times && ++*times > 1;
 
     // Stencil ImageMask filled with a Pattern delegates directly without wasting decode work.
-    if (op->draw->ink.pattern && word(get(file, d, "ImageMask"), "true")) return picture_layer(file, im, op);
+    if (op->draw->ink.pattern && word(get(file, d, "ImageMask"), "true")) return picture_layer(file, im, NULL, op);
 
     // Fast streaming Tier 1 path for large axial reduced RGB8 images (photographs, scans and the like)
-    bool handled = false;
-    bool stream_ok = try_stream_rgb8(file, im, op, false, &handled);
+    View *view = again && vast(file, d) ? open_view(file, large, pkey, im, op->ctm) : NULL;
+    const bool stay = view || (again && picture_codec(file, d) != BY_DCT);
+    bool handled = false, stream_ok = !stay && stream_picture(file, im, op, false, &handled);
     if (handled) return stream_ok;
 
-    if (wavelets(file, d) && picture_layer(file, im, op)) return true;
+    if (reduced_picture(file, im, op, view)) return true;
+    // What comes again in JPEG 2000 is decoded as a whole, once, and kept.
+    if (!again && wavelets(file, d) && picture_layer(file, im, *other, op)) {
+        *other = NULL;
+        return true;
+    }
 
     // General Tier 2 path (all color spaces, depths, filters, masks, clips, rotations, blends)
     DecodedImage img = {0};
     DecodedMask mask = {0};
     bool ok = load_decoded_image_direct(file, d, &img, &mask) && render_decoded(file, im, op, &img, &mask);
-    if (ok) keep_picture(file, keep, pkey, &img, &mask);
+    if (ok && again) {
+        keep_picture(file, large, LARGE_BYTES, pkey, &img, &mask);
+        if (img.w) *times = INT_MIN;  // too large, do not try again
+    } else if (ok) keep_picture(file, keep, PIC_CACHE_MAX_BYTES, pkey, &img, &mask);
     decoded_image_free(&img);
     decoded_mask_free(&mask);
     if (ok) return true;
-    // Never pass definitely impossible/hostile JPEG streams to fallback.
-    Obj fl = get(file, d, "Filter");
-    if (name(fl, "DCTDecode") || name(fl, "DCT") ||
-        (fl.kind == ARRAY && (name(item(fl, 0), "DCTDecode") || name(item(fl, 0), "DCT")) && !item(fl, 1).kind)) {
-        size_t jw = 0, jh = 0;
-        Bytes jraw = {0};
-        if (natural(get(file, d, "Width"), 65536, &jw) && natural(get(file, d, "Height"), 65536, &jh) &&
-            stream_payload(file, d, &jraw) && codec_jpeg_unreasonable(jraw, (int)jw, (int)jh, 3))
-            return false;
-    }
+    stream_ok = stay && stream_picture(file, im, op, false, &handled);
+    if (handled) return stream_ok;
+    if (hopeless(file, d)) return false;
     // Larger pictures, other colour spaces and codecs are up to fallback.c.
-    return picture_layer(file, im, op);
+    return picture_layer(file, im, NULL, op);
+}
+
+bool image_layer(File *file, Frame *im, const Placed *op)
+{
+    Frame *none = NULL;
+    return lay_picture(file, im, &none, op);
 }
 
 enum { WAVE_MAX_OPS = 512, WAVE_MAX_PICS = 64, WAVE_MAX_PIXELS = 1u << 20 };
@@ -9293,7 +6143,7 @@ int image_run(File *file, Frame *im, const Placed *ops, int count)
             wave[k].pic_idx = npics++;
             continue;
         }
-        // Leave large minified uncached photos for try_stream_rgb8, and JPX for wavelets().
+        // Leave large minified uncached photos for stream_picture, and JPX for wavelets().
         if (wavelets(file, res)) {
             nwave = k;
             break;
@@ -9327,7 +6177,7 @@ int image_run(File *file, Frame *im, const Placed *ops, int count)
     if (ready_active < 2) {
         for (int j = 0; j < npics; ++j) {
             if (pics[j].owned) {
-                keep_picture(file, keep, pics[j].key, &pics[j].owned_img, &pics[j].owned_mask);
+                keep_picture(file, keep, PIC_CACHE_MAX_BYTES, pics[j].key, &pics[j].owned_img, &pics[j].owned_mask);
                 decoded_image_free(&pics[j].owned_img);
                 decoded_mask_free(&pics[j].owned_mask);
             }
@@ -9341,7 +6191,7 @@ int image_run(File *file, Frame *im, const Placed *ops, int count)
 
     for (int j = 0; j < npics; ++j) {
         if (pics[j].owned) {
-            keep_picture(file, keep, pics[j].key, &pics[j].owned_img, &pics[j].owned_mask);
+            keep_picture(file, keep, PIC_CACHE_MAX_BYTES, pics[j].key, &pics[j].owned_img, &pics[j].owned_mask);
             decoded_image_free(&pics[j].owned_img);
             decoded_mask_free(&pics[j].owned_mask);
         }
@@ -9505,11 +6355,11 @@ bool image_repeat(File *file, Frame *im, const Program *p, Matrix world, Box cli
     Repeat r = {.im = im, .img = img, .alpha = (float)alpha, .x0 = (int)clip.x0, .y0 = (int)clip.y0};
     r.w = (int)ceil(clip.x1) - r.x0;
     r.h = (int)ceil(clip.y1) - r.y0;
-    // Only pictures that are enlarged are smoothed.
-    bool smooth = ok && img->interpolate && img->w < .75 * w && img->h < .75 * h;
     ok = ok &&
-         look_up(&r.x, r.x0, r.w, clip.x0, clip.x1, at.x0, fmin(w, period[0]), period[0], img->w, m.a < 0, smooth) &&
-         look_up(&r.y, r.y0, r.h, clip.y0, clip.y1, at.y0, fmin(h, period[1]), period[1], img->h, m.d > 0, smooth) &&
+         look_up(&r.x, r.x0, r.w, clip.x0, clip.x1, at.x0, fmin(w, period[0]), period[0], img->w, m.a < 0,
+                 img->interpolate && img->w < w) &&
+         look_up(&r.y, r.y0, r.h, clip.y0, clip.y1, at.y0, fmin(h, period[1]), period[1], img->h, m.d > 0,
+                 img->interpolate && img->h < h) &&
          parallel((size_t)r.w * r.h < 1 << 14 ? NULL : file_pool(file), (r.h + REPEAT_ROWS - 1) / REPEAT_ROWS,
                   repeat_down, &r);
     for (int i = 0; i < 32; ++i) mem_free(r.room[i]);
@@ -9517,7 +6367,7 @@ bool image_repeat(File *file, Frame *im, const Program *p, Matrix world, Box cli
     mem_free(r.x.tap);
     mem_free(r.y.first);
     mem_free(r.y.tap);
-    if (!hit && own.w) keep_picture(file, keep, key, &own, &mask);
+    if (!hit && own.w) keep_picture(file, keep, PIC_CACHE_MAX_BYTES, key, &own, &mask);
     decoded_image_free(&own);
     decoded_mask_free(&mask);
     return ok;
@@ -9622,7 +6472,7 @@ bool image_draw_plane(Frame *im, const Placed *op, const ImagePlane *plane)
     return render_decoded_ex(NULL, im, NULL, op, &plane->pixels, &plane->mask, false);
 }
 
-bool image_cached(File *file, Frame *im, const Placed *op, PlaneCache **cache)
+static bool image_cached(File *file, Frame *im, const Placed *op, PlaneCache **cache)
 {
     Obj key = op->draw->resource;
     if (op->draw->samples || !key.id || !key.raw.data) return image_layer(file, im, op);
@@ -9645,7 +6495,7 @@ bool image_cached(File *file, Frame *im, const Placed *op, PlaneCache **cache)
     if (!load_decoded_image(file, key, &pix, &msk)) {
         decoded_image_free(&pix);
         decoded_mask_free(&msk);
-        return picture_layer(file, im, op);
+        return picture_layer(file, im, NULL, op);
     }
     bool ok = render_decoded(file, im, op, &pix, &msk);
     size_t bytes = decoded_mem_bytes(&pix, &msk);
@@ -9680,4 +6530,12 @@ bool image_cached(File *file, Frame *im, const Placed *op, PlaneCache **cache)
         decoded_mask_free(&msk);
     }
     return ok;
+}
+
+bool image_papers(File *file, Frame *im, Frame *other, const Placed *op, PlaneCache **cache)
+{
+    // JPEG 2000 takes long to read.
+    if (!op->draw->samples && wavelets(file, op->draw->resource))
+        return lay_picture(file, im, &other, op) && (!other || image_layer(file, other, op));
+    return image_cached(file, im, op, cache) && image_cached(file, other, op, cache);
 }

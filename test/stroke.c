@@ -75,6 +75,7 @@ int main(void)
     Builder line = {0}, out = {0};
     Dash *dash = mem_zero(1, sizeof *dash + 2 * sizeof(double));
     CHECK(dash);
+    dash->lengths = (double *)(dash + 1);
     Pen pen = {.cap = 1, .width = 2, .miter = 10, .dash = dash};
     dash->n = 2;
     dash->period = dash->lengths[1] = 4;

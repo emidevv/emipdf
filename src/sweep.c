@@ -1459,6 +1459,10 @@ static bool fan_fill(Pool *pool, Frame *im, const Placed *op, Box clip)
     return ok;
 }
 
+// The outline of a line has several times as many edges as the line. For a longer one than
+// this they can be too many for the painter of rows.
+enum { LONG_LINE = MOST_EDGES / 4 };
+
 bool sweep_preferred(const Placed *op)
 {
     const Draw *d = op->draw;
@@ -1467,6 +1471,7 @@ bool sweep_preferred(const Placed *op)
     if ((d->kind != FILL && d->kind != STROKE) || d->path.n < 512 || (d->kind == STROKE && d->pen.dash)) return false;
     Box b;
     if (!rectangular_clip(op, &b) || !nonempty(b)) return false;
+    if (d->path.n > LONG_LINE) return true;
     // Sum of the vertical extents equals the integral of the active
     // edge count over y. At a few hundred concurrent edges, repeatedly
     // sorting at every crossing is dearer than a bounded radix sweep.
@@ -1515,22 +1520,21 @@ static bool by_rows(const Placed *op, Box clip, bool *flat)
     return (depth <= .5 && level <= 3 * w * h && across <= CROWD) || (ends + across * depth / 3) * across <= 1 << 17;
 }
 
-bool sweep_fill(Pool *pool, Frame *im, const Placed *op)
+// Paints what lies in the clip, by rows if the outline is short enough for that.
+static bool sweep_part(Pool *pool, Frame *im, const Placed *op, Box clip, bool rows, bool flat)
 {
     const Draw *d = op->draw;
-    Box clip;
-    if (d->ink.mode != NORMAL || d->ink.mask || d->ink.pattern || (d->kind != FILL && d->kind != STROKE) ||
-        !rectangular_clip(op, &clip) || d->path.n > MAX_EDGES)
-        return false;
-    clip = intersect(clip, (Box){0, 0, im->w, im->h});
-    if (!nonempty(clip)) return true;
-    if (fan_fill(pool, im, op, clip)) return true;
-    bool flat;
-    if (by_rows(op, clip, &flat) && d->path.n <= MOST_EDGES) return paint_over(pool, im, op, 1, false, NULL);
     Builder path = {0};
     bool ok = d->kind == FILL ? flatten_fill(&path, d->path, op->ctm, 0.0625)
                               : stroke_in(&path, d->path, op->ctm, d->pen, 0.015625, clip);
-    ok = ok && path.n > 0 && path.n <= MAX_EDGES && close_edges(view_path(&path), path.v);
+    if (ok && (!path.n || (rows && path.n <= MOST_EDGES))) {
+        Placed part = *op;
+        part.bounds = clip;
+        if (path.n) ok = paint_over(pool, im, &part, 1, false, NULL);
+        clear_path(&path);
+        return ok;
+    }
+    ok = ok && path.n <= MAX_EDGES && close_edges(view_path(&path), path.v);
     Scratch *scratch = ok ? mem_zero((size_t)pool_threads(pool), sizeof *scratch) : NULL;
     if (!scratch) {
         clear_path(&path);
@@ -1552,4 +1556,27 @@ bool sweep_fill(Pool *pool, Frame *im, const Placed *op)
     mem_free(scratch);
     clear_path(&path);
     return ok;
+}
+
+bool sweep_fill(Pool *pool, Frame *im, const Placed *op)
+{
+    const Draw *d = op->draw;
+    Box clip;
+    if (d->ink.mode != NORMAL || d->ink.mask || d->ink.pattern || (d->kind != FILL && d->kind != STROKE) ||
+        !rectangular_clip(op, &clip) || d->path.n > MAX_EDGES)
+        return false;
+    clip = intersect(clip, (Box){0, 0, im->w, im->h});
+    if (!nonempty(clip)) return true;
+    if (fan_fill(pool, im, op, clip)) return true;
+    bool flat;
+    const bool rows = by_rows(op, clip, &flat) && d->path.n <= MOST_EDGES;
+    // A long line is outlined for some of the rows at a time. With many corners also a shorter one can have too many edges.
+    const int parts = d->kind == STROKE ? d->path.n / LONG_LINE + 1 : 1;
+    if (rows && parts == 1 && paint_over(pool, im, op, 1, false, NULL)) return true;
+    const double top = floor(clip.y0), step = ceil((clip.y1 - top) / parts);
+    for (int i = 0; i < parts; ++i) {
+        const Box part = {clip.x0, fmax(clip.y0, top + i * step), clip.x1, fmin(clip.y1, top + (i + 1) * step)};
+        if (nonempty(part) && !sweep_part(pool, im, op, part, rows, flat)) return false;
+    }
+    return true;
 }

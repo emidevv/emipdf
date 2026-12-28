@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Streaming area reduction with an analytically known asymmetric input."""
 
+import random
 import sys
 import tempfile
 import zlib
@@ -50,6 +51,64 @@ def fixture(rotate, reflected, reverse, huge=False, interpolate="true"):
     return pdf, (len(expected[0]), len(expected), b"".join(b"".join(row) for row in expected))
 
 
+# JPEG 2000, 16 x 16: the colour (200, 40, 120) everywhere, and a fourth channel for the opacity, 64.
+CLEAR = bytes.fromhex(
+    "0000000c6a5020200d0a870a00000014667479706a703220000000006a7032200000004f6a70326800000016696864720000"
+    "0010000000100004070700000000000f636f6c72010000000000100000002263646566000400000000000100010000000200"
+    "0200000003000300010000000000a76a703263ff4fff51003200000000001000000010000000000000000000000010000000"
+    "1000000000000000000004070101070101070101070101ff52000c00000001000004040001ff5c00044040ff90000a000000"
+    "0000530001ff93cfb46414005caff4c7b0370000000061212fdac4400000c2425fff7fcfb448115054aff49d232400000000"
+    "018484bfff7fc1f207115054aff4c87fcfb41c115054aff4c87fffd9"
+)
+
+
+def opacity(inside, space):
+    """The channel counts if /SMaskInData is 1. If it is 2 the colours have been multiplied with it."""
+    fields = f"/Type /XObject /Subtype /Image /Width 16 /Height 16 /Filter /JPXDecode {space} {inside}"
+    page = "0 1 0 rg 0 0 8 8 re f 8 0 0 8 0 0 cm /I Do"
+    pdf = document(page, [stream(CLEAR, fields, False)], "/XObject << /I 4 0 R >>", (8, 8))
+    colour, share = (200, 40, 120), 64 / 255
+    if inside.endswith("2"):
+        colour = [min(255, c / share) for c in colour]
+    if not inside.endswith(("1", "2")):
+        share = 1
+    return pdf, [c * share + g * (1 - share) for c, g in zip(colour, (0, 255, 0))]
+
+
+def unusual():
+    """Pictures with entries that few have, and no filter or one for all kinds of data. Each paints the page in one colour."""
+    fields = "/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8"
+    grey, rgb = f"{fields} /ColorSpace /DeviceGray", f"{fields} /ColorSpace /DeviceRGB"
+    page, colour, names = "8 0 0 8 0 0 cm /I Do", bytes((200, 40, 120)), "/XObject << /I 4 0 R >>"
+    cover, half = stream(b"\xff" * 4, grey), stream(b"\x80" * 4, grey)
+    inline = "8 0 0 8 0 0 cm BI /W 2 /H 2 /BPC 8 /CS /Own /F /AHx ID 01010101> EI"
+    yield inline, [], "/ColorSpace << /Own [/Indexed /DeviceRGB 1 <000000C82878>] >>", colour
+    for packed in False, True:
+        other = "/Alternates [<< /Image 6 0 R /DefaultForPrinting false >>]"
+        yield page, [stream(colour * 4, f"{rgb} {other}", packed), half, cover], names, colour
+        masks = "/SMask 5 0 R /Mask 6 0 R"
+        clear, closed = (stream(v * 2, f"{fields[:-1]}1 /ImageMask true", packed) for v in (b"\0", b"\xff"))
+        yield page, [stream(colour * 4, f"{rgb} {masks}", packed), half, clear], names, bytes((227, 147, 187))
+        for more in "", other:  # a stencil as a soft mask is a stencil
+            picture = stream(colour * 4, f"{rgb} /SMask 5 0 R {more}", packed)
+            yield page, [picture, clear, cover], names, colour
+            yield page, [picture, closed, cover], names, b"\xff" * 3
+
+
+def between(seed, last, gap, space):
+    """A picture in the text, a mark, and the picture again. The last byte of its data can look like white space."""
+    r = random.Random(seed)
+    pixels = b"".join(bytes([r.randrange(256)]) * 3 for _ in range(4))[:11]
+    pixels += bytes([(last - 1 - sum(pixels)) % 256])  # RFC 1950: the data end in one more than the sum
+    data = zlib.compress(b"\0" + pixels[:6] + b"\0" + pixels[6:])
+    assert data[-1] == last
+    fields = f"/W 2 /H 2 /BPC 8 /CS /{space} /F /Fl /DP << /Predictor 15 /Colors 3 /Columns 2 >>"
+    picture = f"BI {fields} ID ".encode() + data + gap + b"EI Q "
+    page = b"q 4 0 0 4 0 0 cm " + picture + b"0 1 0 rg 0 4 8 4 re f q 4 0 0 4 4 0 cm " + picture
+    rows = [(pixels[i : i + 3] * 2 + pixels[i + 3 : i + 6] * 2) * 2 for i in (0, 0, 6, 6)]
+    return document(page, [], "/ColorSpace << /Own /DeviceRGB >>", (8, 8)), b"\0\xff\0" * 32 + b"".join(rows)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         for i in range(16):
@@ -67,6 +126,28 @@ if __name__ == "__main__":
         data = document("0 1 0 rg 0 0 8 8 re f 8 0 0 8 0 0 cm /I Do", [bad], "/XObject << /I 4 0 R >>", size=(8, 8))
         assert render(work, sys.argv[1], data, 8) == (8, 8, bytes([0, 255, 0]) * 64)
         print("Invalid JBIG2 file organization preserved the backdrop")
+        for inside in "", "/SMaskInData 0", "/SMaskInData 1", "/SMaskInData 2":
+            for space in "", "/ColorSpace /DeviceRGB":
+                data, want = opacity(inside, space)
+                w, h, got = render(work, sys.argv[1], data, 8)
+                assert all(abs(v - want[i % 3]) <= 1 for i, v in enumerate(got)), (inside, space, got[:3], want)
+        print("Opacity inside of JPEG 2000 pictures passed")
+        for page, objects, names, want in unusual():
+            w, h, got = render(work, sys.argv[1], document(page, objects, names, (8, 8)), 8)
+            assert all(abs(v - want[i % 3]) <= 1 for i, v in enumerate(got)), (page, names, got[:3], want)
+        print("Pictures with a palette of the page, with others beside them and with two masks passed")
+        for space in "G", "Own":  # one sample is black, one white, and between their middles it is mixed
+            page = f"8 0 0 8 0 0 cm BI /W 2 /H 1 /BPC 8 /CS /{space} /I true /F /AHx ID 00FF> EI"
+            w, h, got = render(work, sys.argv[1], document(page, [], "/ColorSpace << /Own /DeviceGray >>", (8, 8)), 8)
+            want = [255 * min(1, max(0, (x + 0.5) / 4 - 0.5)) for x in range(8)]
+            assert all(abs(v - want[i // 3 % 8]) <= 1 for i, v in enumerate(got)), (space, got[:24:3].hex(" "), want)
+        print("Smoothed inline pictures passed")
+        for seed in range(240):
+            what = seed, b"\r\n"[seed % 2], (b"\n", b"\r\n", b" ")[seed % 3], ("Own", "RGB")[seed // 6 % 2]
+            data, want = between(*what)
+            got = render(work, sys.argv[1], data, 8)
+            assert got and got[2] == want, (what, got)
+        print("240 pages with inline pictures up to EI passed")
         if "--huge" in sys.argv:
             for hint in ("true", "false", None):
                 data, answer = fixture(270, True, False, True, interpolate=hint)

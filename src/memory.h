@@ -18,6 +18,17 @@ Budget *mem_budget(void);  // the shared one
 // refused: without memory for them the function given here ends the program.
 void *mem_library(void *ptr, size_t bytes);
 void mem_at_end(void (*last_words)(void));
+// Gives up the page that is being drawn: from now on there is no memory for it, and all who draw
+// it end as if it were used up. Those who can go on for long without more ask whether it is over.
+void mem_end_page(void);  // also from a signal handler
+bool mem_page_over(void);
+void mem_next_page(void);
+// This becomes 1 then, and also when the library begins with what is kept for small blocks.
+void mem_tell(int *flag);
+// The main thread says where its stack begins. Whoever calls itself for what lies in each other in a file asks before
+// the next call whether most of it is in use: with the sanitizers each call takes several times as much.
+void mem_stack_begins(void);
+bool mem_stack_over(void);
 
 // All native allocations share one byte budget across workers. Return NULL on
 // exhaustion. Buffers can grow. Arena addresses stay stable until reset.
@@ -42,7 +53,8 @@ typedef struct {
     size_t held;
 } Arena;  // bytes in its blocks
 void *take(Arena *a, size_t count, size_t size);
-bool adopt(Arena *a, void *ptr);             // a block from mem_new, freed with the arena
+bool attach(Arena *a, void *ptr, void (*drop)(void *));  // to be dropped with the arena
+static inline bool adopt(Arena *a, void *ptr) { return attach(a, ptr, mem_free); }  // a block from mem_new
 bool owns(const Arena *a, const void *ptr);  // is this in one of its blocks?
 void reset(Arena *a);
 

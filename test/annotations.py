@@ -35,7 +35,7 @@ def padded_references(work, binary):
         ("/Subtype 4 0 R", comment + "/Popup"),
         ("/Subtype 4 0 R", padding + "/Link"),
     ):
-        for count in (1, 70):
+        for count in (1, 300):
             annots = "/Annots [" + ("<< " + note + " >> ") * count + "]"
             data = document("0 0 20 20 re f", [value, "0"], options=annots)
             if value.endswith("34"):
@@ -44,6 +44,19 @@ def padded_references(work, binary):
             page = render(work, binary, data, 24)
             assert bool(page) == (count == 1), (note, count)
     print("Five padded reference types charged on every lookup")
+
+
+def sizes(work, binary):
+    """Lines in the picture of an annotation are as wide as those of a page with the same units."""
+    code = ".002 w .1 .1 m .5 .4 l S 0 .02 .55 .5 re S .01 w [.03] 0 d .1 .5 m .5 .1 l S"
+    boxed = "0 0 .6 .6"
+    for matrix, place in ("", "100 0 0 100 10 10"), ("/Matrix [0 7 -7 0 3 5]", "0 100 -100 0 70 10"):
+        form = stream(code, f"/Type /XObject /Subtype /Form /BBox [{boxed}] {matrix}")
+        note = "<< /Type /Annot /Subtype /Stamp /Rect [10 10 70 70] /AP << /N 5 0 R >> >>"
+        page = render(work, binary, document("", [note, form], options="/Annots [4 0 R]"), 96)
+        plain = render(work, binary, document(f"q {place} cm {boxed} re W n {code} Q"), 96)
+        assert page and max(abs(a - b) for a, b in zip(page[2], plain[2])) <= 1, matrix
+    print("Lines in pictures of another size passed")
 
 
 def generated(work, binary):
@@ -113,6 +126,11 @@ def generated(work, binary):
             same(note + dots, "0 0 1 RG 2 w [6 3] 0 d " + path + " S")
             same(note + " /BE << /S /C >> /RD [3 3 3 3] /BS << /S /I /W 2 >>", "0 0 1 RG 2 w " + path + " S")
             same(note + " /Border [0 0 0]", "")
+    # What is wider than its figure fills it.
+    same("/Subtype /Square /Rect [24 28 72 56] /C [0 0 1] /BS << /W 99 >>", "0 0 1 rg 24 28 48 28 re f")
+    page = draw("/Subtype /Circle /Rect [24 28 72 56] /C [0 0 1] /Border [0 0 99]")
+    check(page, 48, 38, (0, 0, 255))
+    check(page, 25, 25, (255, 255, 255))
     # Without rotation the box hangs down from its corner on a turned page as well.
     box = render(work, binary, document("24.5 56.5 27 47 re S", rotate=90), 96)
     note = "/Subtype /Square /Rect [24 28 72 56] /C [0] /F "
@@ -129,9 +147,33 @@ def generated(work, binary):
     print("Icons, markup, lines with ends, shapes and nine types without a look passed")
 
 
+def crowd(work, binary):
+    # One stamp for each pixel, and one stamp again and again, with others over it.
+    side = 270
+    colors = ("1 0 0", "0 1 0", "0 0 1")
+    forms = [stream(c + " rg 0 0 7 7 re f", "/Subtype /Form /BBox [0 0 7 7]") for c in colors]
+    stamp = "<< /Type /Annot /Subtype /Stamp /F 4 /Rect [%s] /AP << /N %d 0 R >> >>"
+    picks = [(x * x + 3 * y) // 7 % 3 for y in range(side) for x in range(side)]
+    notes = [stamp % (f"{i % side} {i // side} {i % side + 1} {i // side + 1}", 4 + k) for i, k in enumerate(picks)]
+    refs = "[" + " ".join(f"{7 + i} 0 R" for i in range(len(notes))) + "]"
+    page = render(work, binary, document("", forms + notes, size=(side, side), options="/Annots " + refs), side)
+    wanted = b"".join(bytes(255 * (k == picks[(side - 1 - y) * side + x]) for k in range(3))
+                      for y in range(side) for x in range(side))
+    assert page and page[2] == wanted
+
+    notes = [stamp % ("20 20 70 60", 4), stamp % ("30 30 50 50", 5)]
+    refs = "[7 0 R " + "7 0 R " * 300000 + "8 0 R]"
+    page = render(work, binary, document("", forms + notes, options="/Annots " + refs), 96)
+    plain = document("1 0 0 rg 20 20 50 40 re f 0 1 0 rg 30 30 20 20 re f")
+    assert page and page == render(work, binary, plain, 96)
+    print("A stamp for each of 72,900 pixels and one 300,000 times passed")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         generated(work, sys.argv[1])
+        crowd(work, sys.argv[1])
+        sizes(work, sys.argv[1])
         padded_references(work, sys.argv[1])
         appearance = "/AP << /N 4 0 R >>"
         hidden = "/Subtype /Text /F 6 " + appearance

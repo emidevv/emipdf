@@ -7,11 +7,13 @@ whose shading functions mesh.c replaces. Their lines say so.
 """
 
 from pathlib import Path
+from resource import RUSAGE_CHILDREN, getrusage
 import json
 import subprocess
 import sys
 import tempfile
 from pdfwriter import document, render, stream
+from wavelets import flat
 
 SIDE = 32
 
@@ -113,6 +115,25 @@ if __name__ == "__main__":
                 done += 1
         path = Path(work) / "case.pdf"
         assert from_library(sys.argv[1], path)
+        # A picture in JPEG 2000 on such a page that has many more samples than are seen
+        size = "/Subtype /Image /Width 4200 /Height 4200 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /JPXDecode"
+        picture = stream(flat(4200, (), 16, parts=3, halvings=5), f"/Type /XObject {size}", False)
+        shading = f"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 {SIDE} 0] /Function {nested(12, '1 0 0', '0 1 0')} >>"
+        resources = f"/Shading << /S {shading} >> /XObject << /I 4 0 R >>"
+        out = render(Path(work), sys.argv[1], document("/S sh q 16 0 0 16 8 8 cm /I Do Q", [picture], resources, (SIDE, SIDE)), SIDE)
+        at = 3 * (SIDE * SIDE // 2 + SIDE // 2)
+        assert tuple(out[2][at : at + 3]) == (128, 128, 128), out[2][at : at + 3]
+        assert from_library(sys.argv[1], path)
+        # A note without a picture that is much longer than its box: letters beyond it cost nothing
+        note = "/Type /Annot /Subtype /FreeText /Rect [10 10 90 90] /DA (/Helv 12 Tf 0 0 1 rg) /Contents"
+        seen = []
+        for words in (200, 200000):
+            pdf = document("", [f"<< {note} ({'word ' * words}) >>"], options="/Annots [4 0 R]")
+            seen.append(render(Path(work), sys.argv[1], pdf, SIDE))
+        assert seen[0] == seen[1] and len(set(seen[0][2])) > 3
+        before = getrusage(RUSAGE_CHILDREN).ru_utime
+        assert from_library(sys.argv[1], path)
+        assert getrusage(RUSAGE_CHILDREN).ru_utime - before < 5
         path.write_bytes(document("0 0 5 5 re f"))
         assert not from_library(sys.argv[1], path)
     print(done, "shadings that nobody but MuPDF or an interpreter can evaluate have their colours")

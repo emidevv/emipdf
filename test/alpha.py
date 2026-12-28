@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory() as work:
         size=(2, 1),
     )
     output = render(Path(work), sys.argv[1], pdf, 2)
-    assert output and output[2] == bytes([255, 0, 128, 128, 128, 255]), output
+    assert output and all(abs(p - q) <= 1 for p, q in zip(output[2], (255, 0, 127.5, 127.5, 127.5, 255))), output
 
     # For black Multiply and white Screen the RGB result on an opaque
     # backdrop must match the ordinary source-over operation. Compare
@@ -61,4 +61,23 @@ with tempfile.TemporaryDirectory() as work:
     direct = render(work, sys.argv[1], document(paper + "0 g 55 27 4 4 re f"), 96)
     assert masked and masked == direct
     print("Three blended marks and a translated clipped soft mask passed")
+
+    # A mask is as light as its whole pixels are: under a black one nothing is left
+    # of a mark whose edges lie inside of pixels, whatever the light around the mask.
+    form = "/Type /XObject /Subtype /Form /BBox [0 0 96 80]"
+    group = form + " /Group << /S /Transparency /I true /CS /DeviceGray >>"
+    state = "/ExtGState << /B << /BM /Multiply >> /M << /SMask << /S /Luminosity /BC [{}] /G 4 0 R >> >> >>"
+    marks = "0 g 20.3 20.4 31.3 17.7 re f 70.2 60.1 m 90.6 62.3 80.1 20.9 64.7 33.2 c f"
+    ways = ["/M gs " + marks, "/B gs /M gs " + marks, "/M gs /F Do", "/M gs /G Do", "/B gs /M gs /G Do", "/H Do"]
+    for light, around, left in ((0, 0, ""), (0, 1, ""), (1, 0, marks), (1, 1, marks)):
+        mask, own = stream(f"{light} g 0 0 96 80 re f", group), state.format(around)
+        inner = stream("/M gs " + marks, f"{group} /Resources << {own} >>")
+        objects = [mask, stream(marks, form), stream(marks, group), inner]
+        direct = render(work, sys.argv[1], document(left), 96)
+        for code in ways:
+            pdf = document(code, objects, "/XObject << /F 5 0 R /G 6 0 R /H 7 0 R >> " + own)
+            masked = render(work, sys.argv[1], pdf, 96)
+            assert masked and direct
+            assert max(abs(p - q) for p, q in zip(masked[2], direct[2])) <= 1, (light, around, code)
+    print("Marks with edges inside of pixels under a black and a white soft mask passed")
 print("16 bare-page modes, half-pixel edges and partial blue backdrop passed")

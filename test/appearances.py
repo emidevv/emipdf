@@ -39,17 +39,30 @@ def layers(work, binary):
     ]
     mark = "0 0 1 rg 10 10 20 20 re f"
 
-    def draw(expr):
+    def membership(fields, parts=()):
         data = document(
             "/OC /Layer BDC " + mark + " EMC",
-            [catalog, *groups, "<< /Type /OCMD /VE " + expr + " >>", "[/Not 9 0 R]"],
+            [catalog, *groups, "<< /Type /OCMD " + fields + " >>", "[/Not 9 0 R]", *parts],
             "/Properties << /Layer 8 0 R >>",
         )
         return render(work, binary, data.replace(b"/Root 1 0 R", b"/Root 4 0 R"), 96)
 
+    def draw(expr, parts=()):
+        return membership("/VE " + expr, parts)
+
     white = render(work, binary, document(""), 96)
     blue = render(work, binary, document(mark), 96)
     assert white and blue and white != blue
+    # A single group has the same policy with and without brackets.
+    for policy in ("", "AnyOn", "AllOn", "AnyOff", "AllOff"):
+        key = "/P /" + policy if policy else ""
+        for group, on in (("5 0 R", True), ("6 0 R", False), ("7 0 R", False)):
+            expected = blue if on != policy.endswith("Off") else white
+            for entry in (group, "[" + group + "]"):
+                assert membership(key + " /OCGs " + entry) == expected, (policy, entry)
+        expected = white if policy.startswith("All") else blue
+        assert membership(key + " /OCGs [5 0 R 6 0 R]") == expected, policy
+    assert membership("/OCGs 5 0 R /P /AllOff /VE [/Not 6 0 R]") == blue
     for rule in (
         "[/And 5 0 R [/Not 6 0 R] [/Not 7 0 R]]",
         "[/Not [/And 5 0 R 6 0 R]]",
@@ -61,12 +74,35 @@ def layers(work, binary):
         "[]",
         "6 0 R",
         "99 0 R",
+        "[/And 6 0 R 9 0 R]",
+        "[/Not " * 1000 + "5 0 R" + "]" * 1000,
     ):
-        assert draw(rule) == blue, rule
-    for rule in ("[/Or 6 0 R [/Not 5 0 R] 7 0 R]", "[/Not [/Or 5 0 R 6 0 R]]", "[/And 5 0 R 6 0 R]", "[/Not 5 0 R]"):
-        assert draw(rule) == white, rule
-    for endless in ("[/And 6 0 R 9 0 R]", "[/Or" + " 6 0 R" * 200000 + "]"):
-        assert draw(endless) is None
+        assert draw(rule) == blue, rule[:80]
+    for rule in (
+        "[/Or 6 0 R [/Not 5 0 R] 7 0 R]",
+        "[/Not [/Or 5 0 R 6 0 R]]",
+        "[/And 5 0 R 6 0 R]",
+        "[/Not 5 0 R]",
+        "[/Not " * 1001 + "5 0 R" + "]" * 1001,
+        "[/Or" + " 6 0 R" * 200000 + "]",
+    ):
+        assert draw(rule) == white, rule[:80]
+    # Each rule quotes the next one twice.
+    chain = [f"[/{('Or', 'And')[i % 2]} {i + 11} 0 R {i + 11} 0 R]" for i in range(5000)]
+    for last, picture in ((5, blue), (6, white)):
+        assert draw("10 0 R", [*chain, f"[/And {last} 0 R]"]) == picture
+
+    # Sections in each other, whatever is in them. What is hidden is hidden to the end of the one that hides it.
+    def nested(code):
+        data = document(code, [catalog, *groups], "/Properties << /On 5 0 R /Off 6 0 R >>")
+        return render(work, binary, data.replace(b"/Root 1 0 R", b"/Root 4 0 R"), 96)
+
+    deep = 100000
+    red = "1 0 0 rg 0 0 50 50 re f "
+    many = "/Span << /ActualText (a) >> BDC /P BMC /OC /On BDC " * deep
+    assert nested(many + mark) == blue
+    assert nested(many + "/OC /Off BDC /OC /On BDC /P BMC " + red + "EMC EMC " + red + "EMC " + mark) == blue
+    assert nested("/OC /Off BDC " + many + red + "EMC " * (3 * deep) + red + "EMC " + mark + " EMC EMC") == blue
 
 
 def procedure(work, binary):

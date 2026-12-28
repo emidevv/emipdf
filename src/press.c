@@ -445,10 +445,8 @@ static inline void press_dev_u8_one(uint32_t px, Byte *rgb)
     rgb[2] = (Byte)(out >> 16);
 }
 
-static void press_dev_row_u8_simd(const Byte *ink, Byte *rgb, int count, const Byte decode_lut[4][256])
+static void press_dev_part(const Byte *ink, Byte *rgb, int count, const Byte decode_lut[4][256], uint32_t xor_mask)
 {
-    uint32_t xor_mask = 0;
-    if (decode_lut && count >= 32 && press_lut_to_xor(decode_lut, &xor_mask)) decode_lut = NULL;
     const __m128i zero = _mm_setzero_si128();
     const __m128i bias = _mm_set1_epi16(131);
     int x = 0;
@@ -507,10 +505,8 @@ static void press_dev_row_u8_simd(const Byte *ink, Byte *rgb, int count, const B
 #elif defined(__aarch64__) && !defined(EMIPDF_SCALAR)
 static inline uint16x4_t press_dev_neon(int i) { return vreinterpret_u16_u64(vld1_u64(&press_device[i])); }
 
-static void press_dev_row_u8_simd(const Byte *ink, Byte *rgb, int count, const Byte decode_lut[4][256])
+static void press_dev_part(const Byte *ink, Byte *rgb, int count, const Byte decode_lut[4][256], uint32_t xor_mask)
 {
-    uint32_t xor_mask = 0;
-    if (decode_lut && count >= 32 && press_lut_to_xor(decode_lut, &xor_mask)) decode_lut = NULL;
     const uint32x4_t v32768 = vdupq_n_u32(32768);
     for (int x = 0; x < count; ++x, ink += 4, rgb += 3) {
         uint32_t px = press_load_ink(ink, decode_lut, xor_mask);
@@ -530,6 +526,22 @@ static void press_dev_row_u8_simd(const Byte *ink, Byte *rgb, int count, const B
         rgb[0] = (Byte)vgetq_lane_u32(s, 0);
         rgb[1] = (Byte)vgetq_lane_u32(s, 1);
         rgb[2] = (Byte)vgetq_lane_u32(s, 2);
+    }
+}
+#endif
+
+#if (defined(__AVX2__) || defined(__aarch64__)) && !defined(EMIPDF_SCALAR)
+static void press_dev_row_u8_simd(const Byte *ink, Byte *rgb, int count, const Byte decode_lut[4][256])
+{
+    enum { PART = 64 };
+    uint32_t xor_mask = 0;
+    if (decode_lut && count >= 32 && press_lut_to_xor(decode_lut, &xor_mask)) decode_lut = NULL;
+    for (int n; count > 0; count -= n, ink += 4 * n, rgb += 3 * n) {
+        n = count < PART ? count : PART;
+        // Many pictures have areas of one color.
+        const bool flat = !memcmp(ink, ink + 4, 4 * ((size_t)n - 1));
+        press_dev_part(ink, rgb, flat ? 1 : n, decode_lut, xor_mask);
+        for (int i = 3; flat && i < 3 * n; ++i) rgb[i] = rgb[i - 3];
     }
 }
 #endif
@@ -674,13 +686,19 @@ static bool profile_read(File *file, Obj profile, Buffer *icc)
 {
     Payload s;
     bool more = true;
-    if (!stream_open(file, profile, &s) || !stream_flate(&s)) return decode_stream(file, profile, icc, LONGEST);
-    Pieces *p = pieces_open(s.data);
+    if (!stream_open(file, profile, &s)) return false;
+    if (!stream_flate(&s)) {
+        stream_close(&s);
+        return decode_front(file, profile, icc, LONGEST);
+    }
+    const Passage passage = {s.data, true};
+    Pieces *p = pieces_open(&passage, 1);
     bool ok = p;
     size_t used = 0, need;
     while (ok && more && (need = profile_need(bytes(icc))) > icc->len)
         ok = pieces_next(p, icc, &used, need - icc->len + 4096, &more);
     pieces_close(p);
+    stream_close(&s);
     return ok;
 }
 
@@ -740,7 +758,7 @@ static Press *press_load(File *file, Obj profile)
     Press draft = {0}, *p = NULL;
     if (!profile_read(file, profile, &icc) || !printer(&draft, bytes(&icc))) {
         discard(&icc);
-        bool ok = decode_stream(file, profile, &icc, LONGEST) && icc.len >= HEAD && !memcmp(icc.data + 16, "CMYK", 4);
+        bool ok = decode_front(file, profile, &icc, LONGEST) && icc.len >= HEAD && !memcmp(icc.data + 16, "CMYK", 4);
         draft = (Press){.data = ok ? bytes(&icc) : (Bytes){0}};
     }
     for (int i = 0; i < count && !p; ++i)

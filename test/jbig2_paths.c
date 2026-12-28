@@ -11,6 +11,12 @@
 // However small a segment is, others may decode it, and sometimes all of them have
 // done so before the page begins.
 #define WORTH_AHEAD 1
+// The rows of a fax come in pieces of any size.
+static unsigned fax_piece;
+#define FAX_PIECE fax_piece
+static int piece_rows, most_made;
+#define PIECE_ROWS(words) ((words) ? piece_rows : 0)
+#define MOST_MADE most_made
 static bool backwards;
 static bool page_last(int count, Job job, void *ctx)
 {
@@ -1074,6 +1080,38 @@ static bool write_halftone(Out *o, Out *s, Pic p)
 }
 
 // A region of any kind, on the page or kept for a refinement.
+// Draws something and writes it as the contents of a generic region, whose header is in s. The length of an open one
+// is left out.
+static uint32_t write_generic(Out *s, Pic p)
+{
+    Pic d = drawing(p.w, p.h);
+    memcpy(p.v, d.v, (size_t)p.w * (size_t)p.h);
+    bool mmr_coded = chance(25), tp = chance(50), more = chance(20), open = chance(25);
+    int t = more ? 0 : below(4);
+    Template a = moved(usual(t, more), chance(50) ? 0 : 50);
+    if (mmr_coded) tp = more = false;
+    o8(s, (unsigned)(mmr_coded | t << 1 | tp << 3 | more << 4));
+    if (mmr_coded) code_mmr(s, p, true);
+    else {
+        at_out(s, a);
+        Coder e = coder();
+        code_generic(&e, grab(65536), p, a, tp, NULL);
+        oadd(s, flush(&e));
+    }
+    tell("generic(%s t%d%s%s%s) ", mmr_coded ? "mmr" : "arith", t, tp ? " tp" : "", more ? " extended" : "",
+         open ? " open" : "");
+    if (!open) return 0;
+    if (mmr_coded) o16(s, 0);
+    o32(s, (uint32_t)p.h);
+    // The header may promise more rows than there are.
+    int more_rows = p.h + below(3) * 50;
+    s->p[4] = 0;
+    s->p[5] = 0;
+    s->p[6] = (Byte)(more_rows >> 8);
+    s->p[7] = (Byte)more_rows;
+    return UINT32_MAX;
+}
+
 static void write_region(Out *o, Pic page)
 {
     int w = 1 + below(chance(80) ? page.w : 2 * page.w), h = 1 + below(chance(80) ? page.h : 2 * page.h);
@@ -1113,33 +1151,7 @@ static void write_region(Out *o, Pic page)
         tell("refinement(t%d%s of %s) ", t, tp ? " tp" : "", n ? "region" : "page");
     } else {
         type = 36;
-        Pic d = drawing(w, h);
-        memcpy(p.v, d.v, (size_t)w * (size_t)h);
-        bool mmr_coded = chance(25), tp = chance(50), more = chance(20), open = chance(25);
-        int t = more ? 0 : below(4);
-        Template a = moved(usual(t, more), chance(50) ? 0 : 50);
-        if (mmr_coded) tp = more = false;
-        o8(&s, (unsigned)(mmr_coded | t << 1 | tp << 3 | more << 4));
-        if (mmr_coded) code_mmr(&s, p, true);
-        else {
-            at_out(&s, a);
-            Coder e = coder();
-            code_generic(&e, grab(65536), p, a, tp, NULL);
-            oadd(&s, flush(&e));
-        }
-        if (open) {
-            if (mmr_coded) o16(&s, 0);
-            o32(&s, (uint32_t)h);
-            length = UINT32_MAX;
-            // The header may promise more rows than there are.
-            int more_rows = h + below(3) * 50;
-            s.p[4] = 0;
-            s.p[5] = 0;
-            s.p[6] = (Byte)(more_rows >> 8);
-            s.p[7] = (Byte)more_rows;
-        }
-        tell("generic(%s t%d%s%s%s) ", mmr_coded ? "mmr" : "arith", t, tp ? " tp" : "", more ? " extended" : "",
-             open ? " open" : "");
+        length = write_generic(&s, p);
     }
     bool keep = !length && chance(type == 36 ? 30 : 10);
     if (type == 40 && list.n) keep = keep && chance(30);
@@ -1512,6 +1524,7 @@ static bool fax_right(Pic page, int copies, Byte *result)
     code_fax(&o, page, chance(50), aligned);
     Bytes data = exact(o);
     size_t stride = ((size_t)page.w + 7) / 8;
+    fax_piece = chance(50) ? 4 << 20 : (unsigned)below(300);
     ok = t6_bitmap(data, page.w, page.h, aligned, black, result);
     for (int i = page.w * page.h; ok && i--;)
         ok = (result[(size_t)(i / page.w) * stride + (size_t)(i % page.w) / 8] >> (7 - i % page.w % 8) & 1) ==
@@ -1521,6 +1534,124 @@ static bool fax_right(Pic page, int copies, Byte *result)
         t6_bitmap((Bytes){data.data, data.len - (size_t)(chance(20) ? below((int)data.len) : 0)}, page.w, page.h,
                   aligned, black, result);
     }
+    free((void *)data.data);
+    return ok;
+}
+
+// Pages of any size, which are read in pieces.
+static bool take_piece(void *to, Bytes rows, Buffer *memory)
+{
+    Out *o = to;
+    (void)memory;
+    if (rows.len > o->room - o->n) return false;
+    memcpy(o->p + o->n, rows.data, rows.len);
+    o->n += rows.len;
+    return true;
+}
+
+// Whether the pieces are the page that others read at once and, if there is one, the right page.
+static bool pieces_right(Bytes data, int w, int h, const Pic *page)
+{
+    size_t stride = ((size_t)w + 7) / 8, size = stride * (size_t)h, before = mem_used();
+    Out o = {malloc(size), 0, 0, size};
+    Byte *whole = malloc(size);
+    if (!o.p || !whole) abort();
+    piece_rows = 1 + below(chance(50) ? 20 : 300);
+    bool ok = jbig2_shared(data, (Bytes){0}, w, h, whole, NULL, NULL) && jbig2_give(data, w, h, take_piece, &o) &&
+              o.n == size && !memcmp(o.p, whole, size) && mem_used() == before;
+    for (int y = 0; page && ok && y < h; ++y)
+        for (int x = 0; x < w; ++x) ok &= (o.p[(size_t)y * stride + (size_t)x / 8] >> (7 - x % 8) & 1) != at(*page, x, y);
+    free(o.p);
+    free(whole);
+    return ok;
+}
+
+// Damage can make a region so tall that a page which is read at once does without it.
+static bool too_tall(Bytes data, int w, int h)
+{
+    jmp_buf here;
+    Flow f;
+    volatile bool found = false;
+    if (!open_flow(&f, data, w, h)) abort();
+    f.d->error = &here;
+    if (!setjmp(here))
+        while (next_region(&f)) found = found || f.end - f.top > 1 << 16;
+    close_decoder(f.d);
+    return found;
+}
+
+static void page_out(Out *o, Pic page)
+{
+    Out s = out();
+    o32(&s, (uint32_t)page.w);
+    o32(&s, chance(50) ? UINT32_MAX : (uint32_t)page.h);
+    o32(&s, 0);
+    o32(&s, 0);
+    o8(&s, 64);
+    o16(&s, 0);
+    header(o, 48, NULL, 0, s, 0);
+    ++next_id;
+}
+
+// Generic regions as wide as the page, one below the other, whole and then damaged.
+static bool flow_right(int copies)
+{
+    Pic page = pic(1 + below(chance(90) ? 260 : 1200), 1 + below(400));
+    Out o = out();
+    page_out(&o, page);
+    for (int y = below(page.h < 20 ? page.h : 20); y < page.h; y += chance(30) ? below(200) : 0) {
+        Pic p = pic(page.w, 1 + below(200));
+        int op = below(3) * 2;
+        Out s = out();
+        region_out(&s, p, 0, y, op);
+        uint32_t length = write_generic(&s, p);
+        header(&o, length || chance(50) ? 38 : 39, NULL, 0, s, length);
+        ++next_id;
+        put(page, p, 0, y, op);
+        y += p.h;
+    }
+    Bytes data = exact(o);
+    most_made = INT32_MAX;
+    bool ok = jbig2_flows(data, page.w, page.h) && pieces_right(data, page.w, page.h, &page);
+    for (int i = 0; ok && i < copies; ++i) {
+        Byte *b = (Byte *)data.data + below((int)data.len), was = *b;
+        Bytes some = {data.data, data.len - (size_t)(chance(20) ? below((int)data.len) : 0)};
+        *b ^= (Byte)(1 + below(255));
+        ok = !jbig2_flows(some, page.w, page.h) || too_tall(some, page.w, page.h) ||
+             pieces_right(some, page.w, page.h, NULL);
+        *b = was;
+    }
+    free((void *)data.data);
+    return ok;
+}
+
+// A long page with a drawing at the top, and then rows that are all alike or a pattern. The encoder leaves out the ones
+// at the end of the data.
+static bool tail_right(void)
+{
+    Pic top = drawing(100 + below(100), 1 + below(40)), page = pic(top.w, 1 << 15);
+    const int pattern = below(4), size = 1 + below(3);
+    for (int i = 0; i < page.w * page.h; ++i) {
+        const int x = i % page.w, y = i / page.w, z = pattern == 2 ? x + y : x + 3 * y;
+        if (y < top.h || !pattern) page.v[i] = top.v[(y < top.h ? y : top.h - 1) * top.w + x];
+        else page.v[i] = pattern == 1 ? y / size & 1 : z % (size + 1) == 0;
+    }
+    int t = below(4);
+    Out o = out(), s = out();
+    page_out(&o, page);
+    region_out(&s, page, 0, 0, 0);
+    o8(&s, (unsigned)t << 1);
+    at_out(&s, usual(t, false));
+    Coder e = coder();
+    code_generic(&e, grab(65536), page, usual(t, false), false, NULL);
+    Out body = flush(&e);
+    body.n -= 2;
+    while (body.n > 1 && body.p[body.n - 2] == 255 && body.p[body.n - 1] == 127) body.n -= 2;
+    oadd(&s, body);
+    header(&o, 38, NULL, 0, s, 0);
+    Bytes data = exact(o);
+    most_made = 48 << 15;  // pixels that the last bits which are read ahead can decide
+    bool ok = jbig2_flows(data, page.w, page.h) && pieces_right(data, page.w, page.h, &page);
     free((void *)data.data);
     return ok;
 }
@@ -1597,6 +1728,11 @@ int main(int argc, char **argv)
         if (!fax_right(page, copies, result)) {
             ++wrong;
             printf("seed %u: the fax is wrong\n", seed + (uint32_t)round);
+        }
+        *story = 0;
+        if (!flow_right(copies) || (round % 100 == 0 && !tail_right())) {
+            ++wrong;
+            printf("seed %u: in pieces it is wrong: %s\n", seed + (uint32_t)round, story);
         }
         if (shared.len) {
             // This page puts something else in the place of the first global segment.

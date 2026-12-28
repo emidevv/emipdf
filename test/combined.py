@@ -127,7 +127,8 @@ def check(work, binary):
             "/Resources << " + res + " >>",
         )
         explicit = draw(prefix + "/F Do", res + " /XObject << /F 4 0 R >>", [form])
-        assert max(abs(p - q) for p, q in zip(actual, explicit)) <= 1, mode
+        # Without a mode the pair is painted finer than any group.
+        assert max(abs(p - q) for p, q in zip(actual, explicit)) <= (7 if mode == "Normal" else 1), mode
 
     # Force many different dependencies between neighboring windows,
     # including two overlapping marks consecutive in submission order.
@@ -173,7 +174,87 @@ def widths(work, binary):
     print("Pairs on papers of several widths passed")
 
 
+def ring(x, y, r):
+    k = 0.5523 * r
+    return (
+        f"{x + r} {y} m {x + r} {y + k} {x + k} {y + r} {x} {y + r} c {x - k} {y + r} {x - r} {y + k} {x - r} {y} c "
+        f"{x - r} {y - k} {x - k} {y - r} {x} {y - r} c {x + k} {y - r} {x + r} {y - k} {x + r} {y} c h "
+    )
+
+
+def star(x, y, r):
+    points = (f"{x + r * sin(0.8 * pi * i):.3f} {y + r * cos(0.8 * pi * i):.3f}" for i in range(5))
+    return " l ".join(points).replace("l", "m", 1) + " l h "
+
+
+def frames():
+    """Marks beside each other in several frames: the code of a page, a form that it draws, and how
+    exact the picture is."""
+    marks = []
+    for i in range(25):
+        x, y = 20.3 + 40 * (i % 5), 20.6 + 40 * (i // 5)
+        shape = ring, star, lambda x, y, r: f"{x - r} {y - r} {1.9 * r} {1.7 * r} re "
+        marks.append(("[5 3] 1 d " if i % 4 == 3 else "") + shape[i % 3](x, y, 13.2) + ("B* " if i % 2 else "B "))
+    corners = [(40 * (i % 5), 40 * (i // 5)) for i in range(25)]
+    plain = "".join(f"q {m}Q " for m in marks)
+    text = "2 Tr BT /T 60 Tf 15 70 Td (Rag) Tj 0 60 Td (Oh) Tj ET "
+    form = "/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << /ExtGState << /G 6 0 R >> >> "
+    group = form + "/Group << /S /Transparency /I true >>"
+    yield "alone", "/G gs " + plain, "", 1
+    yield "in a box", "/G gs 7.3 9.4 170.2 171.9 re W n " + plain, "", 1
+    yield "in a ring", ring(100, 100, 88) + "W n /G gs " + plain, "", 1
+    boxes = (f"q {x + 4} {y + 7.7} 25.5 24.4 re W n {m}Q " for (x, y), m in zip(corners, marks))
+    yield "each in a box", "/G gs " + "".join(boxes), "", 1
+    rings = (f"q {ring(x + 9, y + 21, 19)}W n {m}Q " for (x, y), m in zip(corners, marks))
+    yield "each in a ring", "/G gs " + "".join(rings), "", 16
+    yield "in a form", "/G gs /F Do", stream(plain, form), 1
+    yield "in a group", "/F Do", stream("/G gs " + plain, group), 1
+    yield "letters", "/G gs " + text, "", 1
+    yield "letters in a ring", ring(100, 100, 70) + "W n /G gs " + text, "", 1
+
+
+def opacity(work, binary):
+    """What two opaque pictures say about the shares of the fill and of the outline in a pixel
+    holds for the two with an opacity as well."""
+    fonts = "/Font << /T << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> >> "
+    inks = ("0 g 1 G", 1, 1), ("1 g 0 G", 1, 1), (".8 .2 .6 rg .4 .8 .2 RG", 0.3, 0.6)
+    count = 0
+    for name, code, form, off in frames():
+        found = []
+        for colors, a, b in inks:
+            state = f"<< /ca {a} /CA {b} >>"
+            res = fonts + f"/ExtGState << /G {state} >> /XObject << /F 4 0 R >>"
+            objects = [form or b"null", b"null", state.encode()]
+            found.append(render(work, binary, document(f"{colors} 3 w {code}", objects, res, (200, 200)), 300)[2])
+        for i, (fill, line, seen) in enumerate(zip(*found)):
+            fill, line = 1 - fill / 255, 1 - line / 255
+            wanted = 255 * (1 - a * fill * (1 - FILL[i % 3]) - b * line * (1 - PEN[i % 3]))
+            assert abs(seen - wanted) <= off, (name, i // 3 % 300, i // 900, seen, wanted)
+        count += 1
+    print(count, "frames around pairs with an opacity passed")
+
+
+def stamps(work, binary):
+    """The box of a form cuts a fill with its outline each time that the form is drawn."""
+    places = "", "1 0 0 1 95 4 cm ", "1 0 0 1 40 90 cm "
+    for state in "<< /ca 1 /CA 1 >>", "<< /ca .4 /CA .7 >>", "<< /ca 1 /CA .5 >>":
+        for shape in ring(50, 50, 40), star(50, 50, 60), "5 5 90 90 re ":
+            for paint in "B", "b*":
+                code = f"/G gs 1 0 0 rg 0 0 1 RG 9 w {shape}{paint} "
+                box = "/Type /XObject /Subtype /Form /BBox [20 20 70 80] /Resources << /ExtGState << /G 5 0 R >> >>"
+                res = "/ExtGState << /G 5 0 R >> /XObject << /F 4 0 R >>"
+                pictures = []
+                for mark in "/F Do", "20 20 50 60 re W n " + code:
+                    page = "".join(f"q {at}{mark} Q " for at in places)
+                    pdf = document(page, [stream(code, box), state], res, (200, 200))
+                    pictures.append(render(work, binary, pdf, 200)[2])
+                assert max(abs(x - y) for x, y in zip(*pictures)) <= 1, (state, shape, paint)
+    print("Pairs cut by the box of a form that is drawn again passed")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         check(work, sys.argv[1])
         widths(work, sys.argv[1])
+        opacity(work, sys.argv[1])
+        stamps(work, sys.argv[1])

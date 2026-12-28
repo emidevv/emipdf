@@ -2,15 +2,6 @@
 #pragma once
 #include "tokens.h"
 
-// Streaming content compactor. Start at the beginning of a program.
-// The first string, comment or possible inline image ends compaction.
-typedef struct {
-    Buffer *out;
-    size_t limit;
-    bool verbatim;
-} Compact;
-bool compact_code(void *state, Bytes chunk);
-
 // Looking at a value means reading it from its start, which nothing beats for
 // the usual few hundred bytes. Large ones can be remembered by the owner of
 // the document. That works for the thread that sets it, and for bytes that
@@ -30,6 +21,8 @@ Obj object(Lexer *s);  // consumes all of a dictionary, array, or indirect refer
 Lexer elements(Obj v);
 Obj next_key(Lexer *s);  // of a dictionary: a name, or no kind at its end
 bool word(Obj v, const char *literal);
+// An entry of a dictionary that is null counts as absent (ISO 32000-1, 7.3.9).
+static inline bool missing(Obj v) { return !v.kind || word(v, "null"); }
 bool name(Obj v, const char *literal);
 bool same_name(Obj v, Obj key);
 // Equal for equal names after decoding. Zero if it cannot be decoded.

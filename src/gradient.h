@@ -25,3 +25,6 @@ typedef struct {
 } Gradient;
 bool gradient_load(Gradient *g, File *file, Obj shading);
 bool gradient_sample(const Gradient *g, Point p, Color *color);
+// Whether an axial or radial shading has a colour everywhere, and whether that is always the same.
+bool shading_endless(File *file, Obj shading);
+bool shading_even(File *file, Obj shading, Color *color);

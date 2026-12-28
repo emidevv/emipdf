@@ -35,20 +35,23 @@ bool sfnt_alike(Bytes file, int which)
     return true;
 }
 
-// Where a map of format 4 or 12 keeps its segments. Each says where it ends at
-// "last" and, "apart" bytes on, where it starts.
+// Where a map of format 4, 8, 12 or 13 keeps its segments. Each says where it
+// ends at "last" and, "apart" bytes on, where it starts.
 typedef struct {
     size_t n, last, apart, step;
 } Segments;
 
 static Segments segments(Bytes t)
 {
-    if (half(t, 0) == 4) {
+    const unsigned format = half(t, 0);
+    if (format == 4) {
         const size_t n = half(t, 6) / 2;
         return (Segments){16 + 6 * n > t.len ? 0 : n, 14, 2 + 2 * n, 2};
     }
-    const size_t n = half(t, 0) == 12 ? full(t, 12) : 0, most = t.len < 16 ? 0 : (t.len - 16) / 12;
-    return (Segments){n < most ? n : most, 20, (size_t)-4, 12};
+    if (format != 8 && format != 12 && format != 13) return (Segments){0};
+    // Format 8 has a bit before them for each half of a character.
+    const size_t from = format == 8 ? 8208 : 16, n = full(t, from - 4), most = t.len < from ? 0 : (t.len - from) / 12;
+    return (Segments){n < most ? n : most, from + 4, (size_t)-4, 12};
 }
 
 static uint32_t ends(Bytes t, const Segments *s, size_t i)
@@ -66,8 +69,8 @@ static uint32_t starts(Bytes t, const Segments *s, size_t i)
 static bool rising(Bytes t)
 {
     const Segments s = segments(t);
-    for (size_t i = 1; i < s.n; ++i)
-        if (starts(t, &s, i) <= ends(t, &s, i - 1) || ends(t, &s, i) < ends(t, &s, i - 1)) return false;
+    for (size_t i = 0; i < s.n; ++i)
+        if (starts(t, &s, i) > ends(t, &s, i) || (i && starts(t, &s, i) <= ends(t, &s, i - 1))) return false;
     return true;
 }
 
@@ -96,6 +99,16 @@ int chart(const Chart *m, uint32_t c)
     unsigned gid = 0;
     switch (half(t, 0)) {
     case 0: gid = c < 256 ? byte_at(t, 6 + c) : 0; break;
+    case 2: {
+        // For the first byte of a pair a key says where the second ones are listed, for other bytes it is zero.
+        const unsigned high = c >> 8, low = c & 255;
+        const unsigned key = c < 65536 ? half(t, 6 + 2 * (size_t)(high ? high : low)) & ~7u : 0;
+        const size_t at = 518 + (size_t)key, offset = half(t, at + 6);
+        if (c > 65535 || !high != !key || !offset || low < half(t, at) || low - half(t, at) >= half(t, at + 2)) break;
+        gid = half(t, at + 6 + offset + 2 * (size_t)(low - half(t, at)));
+        if (gid) gid = (gid + half(t, at + 4)) & 65535;
+        break;
+    }
     case 4: {
         const Segments s = segments(t);
         const size_t i = c > 65535 ? s.n : segment(m, &s, c), from = 16 + 2 * s.n + 2 * i, jump = from + 4 * s.n;
@@ -111,10 +124,13 @@ int chart(const Chart *m, uint32_t c)
     case 10:
         gid = c >= full(t, 12) && c - full(t, 12) < full(t, 16) ? half(t, 20 + 2 * (size_t)(c - full(t, 12))) : 0;
         break;
-    case 12: {
+    case 8:
+    case 12:
+    case 13: {
         const Segments s = segments(t);
-        const size_t i = segment(m, &s, c);
-        return i < s.n ? (int)((full(t, 24 + 12 * i) + c - full(t, 16 + 12 * i)) & 65535) : -1;
+        const size_t i = segment(m, &s, c), at = s.last + 12 * i;
+        if (i == s.n) return -1;
+        return (int)((full(t, at + 4) + (half(t, 0) == 13 ? 0 : c - full(t, at - 4))) & 65535);
     }
     }
     return gid ? (int)gid : -1;
@@ -124,14 +140,17 @@ Charts charts(Bytes file, int which)
 {
     Charts m = {0};
     Bytes t = table_of(file, which, "cmap");
-    int best = 0;
+    int best = 0, looks = 0;
     for (size_t i = 0, n = half(t, 2); i < n && 12 + 8 * i <= t.len; ++i) {
         unsigned owner = half(t, 4 + 8 * i), kind = half(t, 6 + 8 * i);
         Bytes map = piece(t, full(t, 8 + 8 * i), SIZE_MAX);
         unsigned format = half(map, 0);
-        if (format != 0 && format != 4 && format != 6 && format != 10 && format != 12) continue;
+        if ((format > 12 || format % 2) && format != 13) continue;
+        // Nobody believes one of these if anything is wrong with its groups. More than a few are not looked through.
+        if ((format == 8 || format > 10) && (++looks > 16 || !rising(map))) continue;
         m.any = true;
-        int rank = owner == 3 && kind == 10 ? 4 : owner == 3 && kind == 1 ? 3 : owner == 0 ? 2 : 0;
+        const int rank = owner == 3 && kind == 10 ? 4 : owner == 3 && kind == 1 ? 3
+                         : owner ? 0 : kind == 4 || kind == 6 ? 2 : 1;
         if (rank > best) {
             best = rank;
             m.unicode.text = map;
@@ -630,19 +649,21 @@ static const char standard[STANDARD][20] = {
 enum { DEEP = 10 };  // subroutines, or parts of parts
 typedef struct {
     Index subrs;
-    double usual, nominal, unit;
+    double usual, nominal;
+    Matrix grid;
 } Private;
 struct Shapes {
     Bytes file;
     int count;
-    double unit;     // of the grid that the points lie on
-    double lean[3];  // x by x, y by x and x by y, if the matrix has more to say
-    double across;   // of the table with the advances, if a compact font has one
-    bool leans, compact, keyed;
+    Matrix grid;    // from the points of the outlines to units of the text
+    double across;  // of the table with the advances, if a compact font has one
+    bool compact, keyed;
     // TrueType
-    Bytes glyf, loca, hmtx;
+    Bytes glyf, loca, hmtx, post;
     bool wide_loca;
     unsigned metrics;
+    uint32_t *text;  // where "post" keeps the names that are not among the usual ones
+    size_t texts;
     // A compact font
     Index glyphs, global, strings;
     size_t select;  // which part of a font with keys a glyph is in
@@ -677,6 +698,19 @@ static bool instructed(Bytes file)
     return n > 20000;
 }
 
+// All of a table that says less than it holds, if there is room for it before the next one.
+static Bytes whole_table(Bytes file, Bytes table, size_t needed)
+{
+    if (!table.len || table.len >= needed) return table;
+    const size_t at = (size_t)(table.data - file.data), start = sfnt_start(file, 0);
+    size_t end = file.len;
+    for (unsigned i = 0; i < half(file, start + 4); ++i) {
+        const size_t other = full(file, start + 20 + 16 * (size_t)i);
+        if (other > at && other < end) end = other;
+    }
+    return needed <= end - at ? piece(file, at, needed) : table;
+}
+
 static bool open_outlines(Shapes *s)
 {
     Bytes head = sfnt_table(s->file, "head"), top = sfnt_table(s->file, "maxp"), across = sfnt_table(s->file, "hhea");
@@ -690,7 +724,8 @@ static bool open_outlines(Shapes *s)
     if (head.len < 54 || across.len < 36 || !sfnt_entry(s->file, 0, "glyf") || !s->loca.len || !s->count || em < 16 ||
         em > 16384 || instructed(s->file))
         return false;
-    s->unit = 1. / em;
+    s->loca = whole_table(s->file, s->loca, (size_t)(s->count + 1) * (s->wide_loca ? 4 : 2));
+    s->grid = (Matrix){1. / em, 0, 0, 1. / em, 0, 0};
     return true;
 }
 
@@ -990,25 +1025,17 @@ static bool private_part(Bytes c, const double *place, Private *p)
     return !own || index_at(c, at + own, &p->subrs);
 }
 
-// The size of one step in a font with this matrix, or zero if it does more than that.
-static double plain_unit(const double *m, int n)
-{ return n == 6 && m[3] > 0 && fabs(m[0] - m[3]) < 1e-6 * m[3] && !m[1] && !m[2] && !m[4] && !m[5] ? m[3] : 0; }
+static Matrix six(const double *v) { return (Matrix){v[0], v[1], v[2], v[3], v[4], v[5]}; }
 
-// Slanted and narrow fonts have such matrices.
-static bool set_matrix(Shapes *s, const double *m, int n)
+// Slanted, narrow and shifted fonts have other matrices than most. Upside down or out of all proportion is not for us.
+static bool usual_matrix(Matrix m)
 {
-    s->unit = plain_unit(m, n);
-    s->leans = !s->unit;
-    if (!s->leans) return s->unit > 1e-5 && s->unit < .1;
-    if (n != 6 || !(m[3] > 1e-5 && m[3] < .1 && m[0] > .05 * m[3] && m[0] < 20 * m[3]) ||
-        !(fabs(m[1]) < 5 * m[3] && fabs(m[2]) < 5 * m[3]) || m[4] || m[5])
-        return false;
-    s->unit = m[3];
-    s->lean[0] = m[0] / m[3];
-    s->lean[1] = m[1] / m[3];
-    s->lean[2] = m[2] / m[3];
-    return true;
+    return m.d > 1e-5 && m.d < .1 && m.a > .05 * m.d && m.a < 20 * m.d && fabs(m.b) < 5 * m.d && fabs(m.c) < 5 * m.d &&
+           fabs(m.e) < 100 && fabs(m.f) < 100;
 }
+
+static bool same_step(Matrix m, double step)
+{ return fabs(m.a - step) < 1e-3 * step && fabs(m.d - m.a) < 1e-6 * step && !m.b && !m.c && !m.e && !m.f; }
 
 static bool open_compact(Shapes *s, Arena *a, bool bare, unsigned em)
 {
@@ -1020,7 +1047,6 @@ static bool open_compact(Shapes *s, Arena *a, bool bare, unsigned em)
         return false;
     double v[48], own[2] = {0};
     size_t outlines = 0, array = 0;
-    double whole = 0;  // the matrix for all parts of a font with keys
     bool matrix = false;
     int n, op;
     Bytes d = item_of(c, &tops, 0);
@@ -1036,8 +1062,8 @@ static bool open_compact(Shapes *s, Arena *a, bool bare, unsigned em)
         if (op == 256 + 6 && at != 2) return false;  // of Type 1
         if (op == 256 + 7) {
             matrix = true;
-            whole = plain_unit(v, n);
-            if (font.keyed ? !whole : !set_matrix(s, v, n)) return false;
+            if (n != 6) return false;
+            s->grid = six(v);
         }
     }
     if (!index_at(c, outlines, &s->glyphs) || !s->glyphs.count || s->glyphs.count > 65535 ||
@@ -1045,11 +1071,14 @@ static bool open_compact(Shapes *s, Arena *a, bool bare, unsigned em)
         return false;
     s->count = (int)s->glyphs.count;
     s->keyed = font.keyed;
-    if (!matrix) s->unit = bare ? .001 : 1. / em;
-    if (!bare && matrix && (font.keyed || s->leans || fabs(s->unit * em - 1) > 1e-3) && em != 1000) return false;
+    const double step = bare ? .001 : 1. / em;
+    if (!matrix) s->grid = (Matrix){step, 0, 0, step, 0, 0};
+    else if (!bare && em != 1000 && (font.keyed || !same_step(s->grid, step))) return false;
     if (!font.keyed) {
         s->part = take(a, 1, sizeof *s->part);
-        return s->part && private_part(c, own, s->part);
+        if (!s->part || !usual_matrix(s->grid) || !private_part(c, own, s->part)) return false;
+        s->part->grid = s->grid;
+        return true;
     }
     unsigned format = byte_at(c, s->select);
     if (!array || !s->select || (format && format != 3) || !index_at(c, array, &fonts) || !fonts.count ||
@@ -1061,16 +1090,17 @@ static bool open_compact(Shapes *s, Arena *a, bool bare, unsigned em)
     for (size_t k = 0; k < fonts.count; ++k) {
         d = item_of(c, &fonts, k);
         own[0] = own[1] = 0;
-        double unit = matrix ? whole : s->unit;
+        Matrix grid = s->grid;
         for (size_t i = 0; (op = entry(d, &i, v, &n)) >= 0;) {
             if (op == 18 && n >= 2) {
                 own[0] = v[n - 2];
                 own[1] = v[n - 1];
             }
-            if (op == 256 + 7) unit = plain_unit(v, n) * (matrix ? whole : 1);
+            if (op == 256 + 7 && n != 6) return false;
+            if (op == 256 + 7) grid = matrix ? concat(s->grid, six(v)) : six(v);
         }
-        if (!(unit > 1e-5 && unit < .1) || !private_part(c, own, s->part + k)) return false;
-        s->part[k].unit = unit;
+        if (!usual_matrix(grid) || !private_part(c, own, s->part + k)) return false;
+        s->part[k].grid = grid;
     }
     if (!bare) return true;
     // Such a font is asked for characters.
@@ -1102,7 +1132,8 @@ typedef struct {
     const Shapes *s;
     const Private *own;
     Builder *out;
-    double v[48], x, y, wide, unit;
+    double v[48], x, y, wide;
+    Matrix grid;
     int n, stems, budget;
     bool measured, moved;  // a contour begins with the next line
     bool composed;         // part of an accented letter
@@ -1137,7 +1168,8 @@ static bool begin(Strokes *t)
 {
     if (!t->moved) return t->out->n > 0;
     t->moved = false;
-    return end_contour(t) && vertex(t->out, MOVE, t->x * t->unit, t->y * t->unit);
+    const Point p = map(t->grid, t->x, t->y);
+    return end_contour(t) && vertex(t->out, MOVE, p.x, p.y);
 }
 
 static bool line_by(Strokes *t, double dx, double dy)
@@ -1146,12 +1178,13 @@ static bool line_by(Strokes *t, double dx, double dy)
     if (!begin(t)) return false;
     t->x += dx;
     t->y += dy;
-    return vertex(t->out, LINE, t->x * t->unit, t->y * t->unit);
+    const Point p = map(t->grid, t->x, t->y);
+    return vertex(t->out, LINE, p.x, p.y);
 }
 
 static bool curve_by(Strokes *t, double ax, double ay, double bx, double by, double cx, double cy)
 {
-    double u = t->unit;
+    const Matrix m = t->grid;
     if (!begin(t)) return false;
     ax += t->x;
     ay += t->y;
@@ -1159,7 +1192,7 @@ static bool curve_by(Strokes *t, double ax, double ay, double bx, double by, dou
     by += ay;
     t->x = bx + cx;
     t->y = by + cy;
-    return cubic(t->out, (Point){ax * u, ay * u}, (Point){bx * u, by * u}, (Point){t->x * u, t->y * u});
+    return cubic(t->out, map(m, ax, ay), map(m, bx, by), map(m, t->x, t->y));
 }
 
 static bool compose(Strokes *t, double x, double y, double base, double accent);
@@ -1476,9 +1509,7 @@ static int letters(Letters *l, Bytes code, int depth)
                 // Seven points: the first one only served as a reference.
                 const double *f = l->flex;
                 l->flexing = false;
-                double u = t->unit;
-#define P(k) \
-    (Point) { f[2 * (k)] * u, f[2 * (k) + 1] * u }
+#define P(k) map(t->grid, f[2 * (k)], f[2 * (k) + 1])
                 if (t->moved || !t->out->n || !cubic(t->out, P(1), P(2), P(3)) || !cubic(t->out, P(4), P(5), P(6)))
                     return FAILED;
 #undef P
@@ -1507,24 +1538,23 @@ static bool draw_at(const Shapes *s, int gid, double x, double y, bool composed,
                            .budget = composed ? 1 << 16 : 1 << 20,
                            .x = x,
                            .y = y,
-                           .unit = s->unit,
+                           .grid = s->grid,
                            .composed = composed}};
         ok = letters(&l, s->letter[gid].code, 0) == ENDED && (!out->n || end_contour(&l.t));
-        *wide = l.t.wide * s->unit;
+        *wide = l.t.wide * s->grid.a;
     } else {
         int part = part_of(s, (unsigned)gid);
         if (s->keyed && part >= s->parts) return false;
-        double unit = s->keyed ? s->part[part].unit : s->unit;
         Strokes t = {.s = s,
                      .own = s->part + part,
                      .out = out,
                      .budget = composed ? 1 << 16 : 1 << 20,
                      .x = x,
                      .y = y,
-                     .unit = unit,
+                     .grid = s->part[part].grid,
                      .composed = composed};
         ok = strokes(&t, item_of(s->file, &s->glyphs, (size_t)gid), 0) == ENDED && end_contour(&t);
-        *wide = t.wide * unit;
+        *wide = t.wide * t.grid.a;
     }
     return ok;
 }
@@ -1538,50 +1568,6 @@ static bool compose(Strokes *t, double x, double y, double base, double accent)
         two = shapes_named(t->s, standard[standard_code((int)accent)]);
     return one > 0 && two > 0 && draw_at(t->s, one, 0, 0, true, t->out, &wide) &&
            draw_at(t->s, two, x, y, true, t->out, &wide);
-}
-
-static uint32_t hash_name(const Byte *p, size_t n)
-{
-    uint32_t h = 2166136261u;
-    for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 16777619u;
-    return h;
-}
-
-static Bytes string_of(const Shapes *s, unsigned sid)
-{
-    if (s->letter) return s->letter[sid].name;
-    if (sid < STANDARD) return (Bytes){(const Byte *)standard[sid], strnlen(standard[sid], sizeof *standard)};
-    return item_of(s->file, &s->strings, sid - STANDARD);
-}
-
-static bool enter_name(void *arg, unsigned sid, unsigned gid)
-{
-    Shapes *s = arg;
-    Bytes text = string_of(s, sid);
-    if (!text.len || !gid) return true;
-    uint32_t h = hash_name(text.data, text.len);
-    size_t i = h & (s->room - 1);
-    // The first of several glyphs with one name is meant.
-    for (; s->named[i].gid; i = (i + 1) & (s->room - 1)) {
-        if (s->named[i].hash != h) continue;
-        Bytes known = string_of(s, s->named[i].sid);
-        if (known.len == text.len && !memcmp(known.data, text.data, text.len)) return true;
-    }
-    s->named[i] = (struct Named){h, (uint16_t)sid, (uint16_t)gid};
-    return true;
-}
-
-int shapes_named(const Shapes *s, const char *text)
-{
-    if (!s->room) return 0;
-    size_t n = strlen(text);
-    uint32_t h = hash_name((const Byte *)text, n);
-    for (size_t i = h & (s->room - 1); s->named[i].gid; i = (i + 1) & (s->room - 1)) {
-        if (s->named[i].hash != h) continue;
-        Bytes own = string_of(s, s->named[i].sid);
-        if (own.len == n && !memcmp(own.data, text, n)) return s->named[i].gid;
-    }
-    return 0;
 }
 
 // The names that the first glyphs of a TrueType font had on the Macintosh.
@@ -1847,53 +1833,102 @@ static const char old_name[OLD_NAMES][17] = {
     "ccaron",
     "dcroat",
 };
-static Bytes text_of(const char *s) { return (Bytes){(const Byte *)s, strlen(s)}; }
-
-static bool post_names(Bytes post, unsigned glyphs, bool (*see)(void *, Bytes name, unsigned gid), void *arg)
+// By its number in the table "post".
+static Bytes old_string(const Shapes *s, unsigned which)
 {
-    uint32_t format = full(post, 0);
-    if (format == 0x10000) {
-        for (unsigned g = 0; g < glyphs && g < OLD_NAMES; ++g)
-            if (!see(arg, text_of(old_name[g]), g)) return true;
-        return true;
+    if (which < OLD_NAMES) return (Bytes){(const Byte *)old_name[which], strnlen(old_name[which], sizeof *old_name)};
+    which -= OLD_NAMES;
+    return which < s->texts ? piece(s->post, s->text[which] + 1, s->post.data[s->text[which]]) : (Bytes){0};
+}
+
+static uint32_t hash_name(const Byte *p, size_t n)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 16777619u;
+    return h;
+}
+
+static Bytes string_of(const Shapes *s, unsigned sid)
+{
+    if (s->letter) return s->letter[sid].name;
+    if (!s->compact) return old_string(s, sid);
+    if (sid < STANDARD) return (Bytes){(const Byte *)standard[sid], strnlen(standard[sid], sizeof *standard)};
+    return item_of(s->file, &s->strings, sid - STANDARD);
+}
+
+static bool enter_name(void *arg, unsigned sid, unsigned gid)
+{
+    Shapes *s = arg;
+    Bytes text = string_of(s, sid);
+    if (!text.len || !gid) return true;
+    uint32_t h = hash_name(text.data, text.len);
+    size_t i = h & (s->room - 1);
+    // The first of several glyphs with one name is meant.
+    for (; s->named[i].gid; i = (i + 1) & (s->room - 1)) {
+        if (s->named[i].hash != h) continue;
+        Bytes known = string_of(s, s->named[i].sid);
+        if (known.len == text.len && !memcmp(known.data, text.data, text.len)) return true;
     }
-    if (format != 0x20000) return true;
-    unsigned n = half(post, 32), count = 0;
-    size_t from = 34 + 2 * (size_t)n;
-    for (size_t at = from; at < post.len && count < 65536; at += 1 + post.data[at]) ++count;
-    uint32_t *place = mem_new((size_t)count + 1, sizeof *place);
-    if (!place) return false;
-    for (unsigned i = 0; i < count; ++i, from += 1 + post.data[from]) place[i] = (uint32_t)from;
-    for (unsigned g = 0; g < n && g < glyphs; ++g) {
-        unsigned which = half(post, 34 + 2 * (size_t)g);
-        Bytes name = {0};
-        if (which < OLD_NAMES) name = text_of(old_name[which]);
-        else if (which - OLD_NAMES < count) {
-            size_t at = place[which - OLD_NAMES];
-            name = piece(post, at + 1, post.data[at]);
-        }
-        if (!see(arg, name, g)) break;
+    s->named[i] = (struct Named){h, (uint16_t)sid, (uint16_t)gid};
+    return true;
+}
+
+int shapes_named(const Shapes *s, const char *text)
+{
+    if (!s->room) return 0;
+    size_t n = strlen(text);
+    uint32_t h = hash_name((const Byte *)text, n);
+    for (size_t i = h & (s->room - 1); s->named[i].gid; i = (i + 1) & (s->room - 1)) {
+        if (s->named[i].hash != h) continue;
+        Bytes own = string_of(s, s->named[i].sid);
+        if (own.len == n && !memcmp(own.data, text, n)) return s->named[i].gid;
     }
-    mem_free(place);
+    return 0;
+}
+
+static bool name_room(Shapes *s, Arena *a, size_t names)
+{
+    for (s->room = 64; s->room < 2 * names;) s->room *= 2;
+    s->named = take(a, s->room, sizeof *s->named);
+    if (!s->named) return false;
+    memset(s->named, 0, s->room * sizeof *s->named);
+    return true;
+}
+
+// The table "post" has the usual names in their usual order, or says for each
+// glyph which one it has. The names that are not usual follow then.
+enum { ORDERED = 0x10000, NUMBERED = 0x20000, MOVED = 0x25000, LIST = 34 };
+static unsigned name_of(Bytes post, unsigned gid)
+{
+    const uint32_t format = full(post, 0);
+    return format == NUMBERED ? half(post, LIST + 2 * (size_t)gid)
+           : format == MOVED  ? gid + (unsigned)(int8_t)byte_at(post, LIST + (size_t)gid)
+                              : gid;
+}
+
+static bool open_names(Shapes *s, Arena *a)
+{
+    const Bytes post = s->post = sfnt_table(s->file, "post");
+    const uint32_t format = full(post, 0);
+    unsigned n = format == ORDERED ? OLD_NAMES : format == NUMBERED || format == MOVED ? half(post, 32) : 0;
+    if (format == NUMBERED) {
+        const size_t from = LIST + 2 * (size_t)n;
+        for (size_t at = from; at < post.len && s->texts < 65536; at += 1 + (size_t)post.data[at]) ++s->texts;
+        if (!(s->text = take(a, s->texts + 1, sizeof *s->text))) return false;
+        for (size_t i = 0, at = from; i < s->texts; at += 1 + (size_t)post.data[at]) s->text[i++] = (uint32_t)at;
+    }
+    if (n > (unsigned)s->count) n = (unsigned)s->count;
+    if (n && !name_room(s, a, n)) return false;
+    for (unsigned g = 0; g < n; ++g) enter_name(s, name_of(post, g), g);
     return true;
 }
 
 bool shapes_names(const Shapes *s, bool (*see)(void *, Bytes name, unsigned gid), void *arg)
 {
-    if (!s->letter && !s->compact) return post_names(sfnt_table(s->file, "post"), (unsigned)s->count, see, arg);
     for (size_t i = 0; i < s->room; ++i) {
         const struct Named *e = s->named + i;
-        if (e->gid && !see(arg, string_of(s, e->sid), e->gid)) break;
+        if (e->gid && !see(arg, string_of(s, e->sid), e->gid)) return false;
     }
-    return true;
-}
-
-static bool name_room(Shapes *s, Arena *a)
-{
-    for (s->room = 64; s->room < 2 * (size_t)s->count;) s->room *= 2;
-    s->named = take(a, s->room, sizeof *s->named);
-    if (!s->named) return false;
-    memset(s->named, 0, s->room * sizeof *s->named);
     return true;
 }
 
@@ -1975,7 +2010,9 @@ static bool open_letters(Shapes *s, Arena *a)
             if (*stop) return false;
         }
     }
-    if (!set_matrix(s, m, n)) return false;
+    if (!n) return false;
+    s->grid = six(m);
+    if (!usual_matrix(s->grid)) return false;
     for (body += sizeof start - 1; body < end && blank_space(*body);) ++body;
     if (end - body < 8) return false;
     bool hex = true;
@@ -2049,7 +2086,7 @@ static bool open_letters(Shapes *s, Arena *a)
     struct Letter first = s->letter[0];
     s->letter[0] = s->letter[bare];
     s->letter[bare] = first;
-    if (!name_room(s, a)) return false;
+    if (!name_room(s, a, (size_t)s->count)) return false;
     for (int i = 0; i < s->count; ++i) enter_name(s, (unsigned)i, (unsigned)i);
     return true;
 }
@@ -2079,7 +2116,7 @@ const Shapes *shapes_open(Arena *a, Bytes program)
     if (!s) return NULL;
     *s = (Shapes){.file = program};
     uint32_t tag = full(program, sfnt_start(program, 0));
-    if (tag == 0x10000 || tag == 0x74727565) return open_outlines(s) ? s : NULL;
+    if (tag == 0x10000 || tag == 0x74727565) return open_outlines(s) && open_names(s, a) ? s : NULL;
     if (tag >> 16 == 0x8001) {
         s->file = join_parts(a, program);
         tag = full(s->file, 0);
@@ -2102,8 +2139,8 @@ const Shapes *shapes_open(Arena *a, Bytes program)
     if (!open_compact(s, a, bare, em)) return NULL;
     Cff font;
     if (!s->keyed && cff_font(s->file, &font)) {
-        if (!name_room(s, a)) return NULL;
-        if (!cff_names(s->file, &font, enter_name, s)) s->room = 0;
+        if (!name_room(s, a, (size_t)s->count)) return NULL;
+        if (!cff_names(s->file, &font, enter_name, s)) return NULL;
     }
     return s;
 }
@@ -2112,26 +2149,21 @@ bool shapes_outline(const Shapes *s, int gid, Builder *out, double *wide)
 {
     *wide = 0;
     if (gid < 0) return false;
+    // A character or a glyph that is not there shows nothing and takes no room.
+    if (s->place && gid && (gid >= (int)s->places || !(gid = s->place[gid]))) return true;
+    if (gid >= s->count) return true;
     if (!s->compact && !s->letter) {
         Contours c = {.budget = 256};
-        bool ok = gather(s, &c, (unsigned)gid, 0) && conics(&c, s->unit, out);
-        *wide = c.advance * s->unit;
+        bool ok = gather(s, &c, (unsigned)gid, 0) && conics(&c, s->grid.a, out);
+        *wide = c.advance * s->grid.a;
         reset(&c.arena);
         return ok;
     }
-    // A character that is not there shows nothing and takes no room.
-    if (s->place && gid && (gid >= (int)s->places || !(gid = s->place[gid]))) return true;
-    if (gid >= s->count || !draw_at(s, gid, 0, 0, false, out, wide)) return false;
+    if (!draw_at(s, gid, 0, 0, false, out, wide)) return false;
     if (s->compact && s->metrics) {
         int advance, bearing;
         metrics_of(s, (unsigned)gid, &advance, &bearing);
         *wide = advance * s->across;
     }
-    if (!s->leans) return true;
-    for (int i = 0; i < out->n; ++i) {
-        Point p = out->v[i].p;
-        out->v[i].p = (Point){p.x * s->lean[0] + p.y * s->lean[2], p.y + p.x * s->lean[1]};
-    }
-    if (!s->metrics) *wide *= s->lean[0];
     return true;
 }

@@ -39,11 +39,11 @@ def check(work, binary):
     solid = draw("0 1 0 0 K" + stroke)
     assert solid and draw("0 1 0 0 K [2 0] 0 d" + stroke) == solid
     assert draw("0 1 0 0 K 2 J [2 0] 0 d" + stroke) == solid
-    for code in ("0 0 0 k", "0 0 /X 0 K", "/Process cs 0 0 0 scn"):
+    # With too few numbers the color stays as it is.
+    assert draw("/Process cs 0 1 0 0 scn 0 0 0 scn" + fills) == draw("0 1 0 0 k" + fills)
+    for code in ("0 0 0 k", "0 0 /X 0 K"):
         assert draw(code) is None
-    print(
-        "Six process colors, 30 equivalent selections, defaults, clamping, mixed pairs, zero gaps and three refusals passed"
-    )
+    print("Six process colors, 30 equivalent selections, defaults, clamping, mixed pairs, zero gaps and two refusals passed")
 
 
 if __name__ == "__main__":

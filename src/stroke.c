@@ -337,6 +337,67 @@ static bool outline_run(Builder *out, Matrix m, Pen pen, const Vertex *v, int n,
     return ok;
 }
 
+// Where in a period of a long list of dashes is this place? At the first length that begins there, if one does.
+static int find_length(const Dash *d, double place)
+{
+    const int n = d->n & 1 ? 2 * d->n : d->n;
+    int low = 0, high = n;
+    while (low < high) {
+        const int mid = (low + high) / 2;
+        if (d->starts[mid] < place) low = mid + 1;
+        else high = mid;
+    }
+    return low < n && d->starts[low] == place ? low : low - 1;
+}
+
+// Each part of the period gets one dash, with all the ink that lies in it.
+static Dash *gather(const Dash *d, int parts, Arena *arena)
+{
+    const int n = d->n & 1 ? 2 * d->n : d->n;
+    const double part = d->period / parts;
+    double *lengths = take(arena, 4 * (size_t)parts, sizeof *lengths), at = 0;
+    Dash *few = take(arena, 1, sizeof *few);
+    if (!lengths || !few) return NULL;
+    double *starts = lengths + 2 * parts;
+    memset(lengths, 0, 2 * (size_t)parts * sizeof *lengths);
+    for (int i = 0, k = 0; i < n; ++i) {
+        double from = at;
+        at += d->lengths[i % d->n];
+        for (; k + 1 < parts && at >= (k + 1) * part; from = ++k * part)
+            if (!(i & 1)) lengths[2 * k] += (k + 1) * part - from;
+        if (!(i & 1)) lengths[2 * k] += at - from;
+    }
+    for (int k = 0; k < parts; ++k) {
+        lengths[2 * k] = fmin(lengths[2 * k], part);
+        lengths[2 * k + 1] = part - lengths[2 * k];
+        starts[2 * k] = k * part;
+        starts[2 * k + 1] = k * part + lengths[2 * k];
+    }
+    *few = (Dash){2 * parts, d->phase, d->period, d->duty, lengths, starts, NULL};
+    return few;
+}
+
+bool index_dash(Dash *d, Arena *arena)
+{
+    enum { MANY = 256, STEP = 4 };
+    const int n = d->n & 1 ? 2 * d->n : d->n;
+    if (n > MANY) {
+        double *starts = take(arena, (size_t)n, sizeof *starts), at = 0;
+        if (!starts) return false;
+        for (int i = 0; i < n; at += d->lengths[i++ % d->n]) starts[i] = at;
+        d->starts = starts;
+    }
+    int parts = 1;
+    while (parts * STEP < n / 2) parts *= STEP;
+    for (; parts; parts /= STEP) {
+        Dash *few = gather(d, parts, arena);
+        if (!few) return false;
+        d->coarse = few;
+        d = few;
+    }
+    return true;
+}
+
 // At a genuine corner a join is solid only when the dash reaches the
 // corner and continues on the next segment. A dash sequence begins
 // and ends with caps, including at the moveto of a closed subpath.
@@ -344,6 +405,10 @@ bool ink_across(const Dash *d, double phase)
 {
     double x = (phase - floor(phase)) * d->period;
     int n = (d->n & 1) ? 2 * d->n : d->n;
+    if (d->starts) {
+        const int i = find_length(d, x);
+        return !(i & 1) && d->starts[i] != x;
+    }
     double end = 0;
     for (int i = 0; i < n; ++i) {
         end += d->lengths[i % d->n];
@@ -361,6 +426,7 @@ bool dash_outline(Builder *out, Builder *solid, Path input, Matrix m, Pen pen, d
     double norm = .5 * (hypot(m.a + m.d, m.b - m.c) + hypot(m.a - m.d, m.b + m.c));
     out->n = solid->n = 0;
     if (!pen.dash || !(norm > 0 && norm < 1e30)) return false;
+    pen.dash = few_dashes(pen.dash, norm);
     Builder flat = {0};
     bool ok = flatten_fill(&flat, input, IDENTITY, tol / norm);
     Matrix project = IDENTITY;
@@ -407,7 +473,7 @@ static bool envelope(Builder *out, Matrix m, Pen pen, Point a, Point b, double l
 {
     const Dash *dash = pen.dash;
     double period = dash->period;
-    if (!pen.cap || length <= 64 * period) return true;
+    if (!pen.cap || length <= 64 * period || dash->starts) return true;
     int n = (dash->n & 1) ? dash->n * 2 : dash->n;
     double gap = 0;
     for (int i = 1; i < n; i += 2) gap = fmax(gap, dash->lengths[i % dash->n]);
@@ -463,6 +529,11 @@ static void within(Box b, Point a, Point z, double len, double *from, double *to
 static int interval(const Dash *dash, double phase, double *left)
 {
     int index = 0;
+    if (dash->starts) {
+        index = find_length(dash, phase);
+        *left = fmax(dash->starts[index] + dash->lengths[index % dash->n] - phase, 0);
+        return index;
+    }
     // At an exact phase boundary a zero-length *on* interval is a dot
     // with round caps, including the very first interval of the subpath.
     while (phase > 0 && phase >= dash->lengths[index % dash->n]) {
@@ -478,7 +549,7 @@ static int interval(const Dash *dash, double phase, double *left)
 static bool dashed(Builder *out, Builder *run, Matrix m, Pen pen, const Vertex *v, int n, double tol,
                    const double *along, const Box *near)
 {
-    const Dash *dash = pen.dash;
+    const Dash *dash = pen.cap ? pen.dash : few_dashes(pen.dash, longest(m));
     // Lengths and phase are always in user units. Only after placing
     // the dashes does a hairline acquire its one-pixel device pen.
     bool hairline = !pen.width;

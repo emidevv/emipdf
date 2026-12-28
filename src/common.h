@@ -17,6 +17,7 @@ typedef struct {
     Byte *data;
     int w, h;
     double width, height;  // points, after UserUnit and rotation
+    bool lacking;          // something of the page is left out
 } Frame;
 
 static inline bool dimensions(Frame *im, double w, double h, int side)

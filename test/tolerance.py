@@ -37,6 +37,154 @@ BEND = (
     "-952 587.7 -504.3 140 48 140 c 600.3 140 1048 587.7 1048 1140 c S "
 )
 INTO_SIGHT = " 1 0 0 1 0 -60 cm "
+# Marks of every kind, and what gives them no ink.
+UNSEEN = "3 w 2 2 80 60 re B 0 0 m 90 80 l S BT /F 30 Tf 2 Tr 8 30 Td (Word) Tj ET q 40 0 0 40 9 9 cm /I Do Q "
+THIN = "8 20.2 80 .3 re f 20.4 5 .3 60 re f 30 40.4 9 .5 re f 50.1 50.3 .4 .3 re f"
+STENCIL = stream(b"\xaa\x55", "/Subtype /Image /ImageMask true /Width 8 /Height 2 /BitsPerComponent 1")
+MIX = stream("{ mul }", "/FunctionType 4 /Domain [0 1 0 1] /Range [0 1]")
+NAMES = (
+    f"/Font << /F {FONT} >> /XObject << /I 4 0 R >> "
+    "/ColorSpace << /None [/Separation /None /DeviceGray << /FunctionType 2 /Domain [0 1] /N 1 >>] "
+    "/Nothing [/DeviceN [/None /None] /DeviceGray 5 0 R] >>"
+)
+# Mistakes in contents, and what viewers make of them.
+MANY = "%s rg %s %d %d 1 1 re f"
+TRIANGLE = "50 40 m 90 40 l 90 70 l h f"
+MISTAKES = {
+    "words that mean nothing": (BLOCK + "1 (a) foo what endobj null 5 0 R ] >> ) } <zz> EI " * 300 + AFTER, BLOCK + AFTER),
+    "names of nothing": (BLOCK + "/N cs /N CS 5 cs /N gs 5 gs /N Do 5 Do /N sh " * 300 + AFTER, BLOCK + AFTER),
+    "more operands than are needed": (
+        "9 1 0 0 1 2 3 cm 0 .5 g 7 1 w 5 0 0 1 rg 1 5 5 40 30 re 4 f 9 0 1 1 0 k 3 " + TRIANGLE.replace(" l ", " l 7 "),
+        "1 0 0 1 2 3 cm .5 g 1 w 0 0 1 rg 5 5 40 30 re f 0 1 1 0 k " + TRIANGLE,
+    ),
+    "more operands in thousands of marks": tuple(
+        " ".join(MANY % (f"{a}{i % 5 / 4} {i % 7 / 6:.3f} 0", b, i % 90, i // 90 * 2) for i in range(3600))
+        for a, b in (("1 ", "7 8"), ("", ""))
+    ),
+    "too few numbers for a colour": (
+        "/DeviceRGB cs 0 0 1 sc 1 sc sc 5 5 40 30 re f /DeviceCMYK cs 0 1 1 0 sc 1 1 1 scn " + TRIANGLE,
+        "0 0 1 rg 5 5 40 30 re f 0 1 1 0 k " + TRIANGLE,
+    ),
+    "a pattern that is not there": ("/Pattern cs /N scn 5 5 40 30 re f 1 0 0 rg " + TRIANGLE, "1 0 0 rg " + TRIANGLE),
+    "a clip without a path": ("W n W* n " + BLOCK + "W n " + AFTER, BLOCK + AFTER),
+    "two rules for a clip": ("5 5 80 70 re 20 20 40 40 re W W* n " + BLOCK, "5 5 80 70 re 20 20 40 40 re W* n " + BLOCK),
+    "signs without a number": ("0 0 1 rg - 5 5 40 30 re f 1 - -- rg " + TRIANGLE, "0 0 1 rg 5 5 40 30 re f 1 0 0 rg " + TRIANGLE),
+    "numbers with two points": ("0 0 1 rg 9.5.5 5 40 30 re f", "0 0 1 rg .5 5 40 30 re f"),
+    "a string without an end": (BLOCK + AFTER + " (abc Tj", BLOCK + AFTER),
+    "an array without an end": (BLOCK + AFTER + " [1 2 0 0 96 80 re f", BLOCK + AFTER),
+    "many beginnings of a path": (BLOCK + "1 0 0 rg " + "7 7 m 9 9 m " * 99 + TRIANGLE, BLOCK + "1 0 0 rg " + TRIANGLE),
+    "corners far away": (f"5 5 m 45 5 l 45 1{'0' * 20} l 5 1{'0' * 20} l f", "5 5 40 100 re f"),
+}
+# Pictures, shadings and a cell in a space, which are seen if it has an ink.
+MARKS_IN = "q 40 0 0 40 3 9 cm /I Do Q q 40 0 0 40 50 9 cm /P Do Q q 5 60 40 9 re W n /S sh Q " + (
+    "/Pattern cs /SP scn 50 60 40 9 re f /UC cs 1 /U scn 5 71 80 1 re f 0 g "
+)
+
+
+def inked(name, code=MARKS_IN):
+    space = f"[/Separation /{name} /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [.2 .4 .6] /N 1 >>]"
+    one = "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [1] /N 1 >>"
+    shading = f"<< /ShadingType 2 /ColorSpace {space} /Coords [0 0 90 0] /Extend [true true] /Function {one} >>"
+    picture = "/Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace "
+    return document(
+        BLOCK + code + AFTER,
+        [
+            stream(b"\xff", picture + space),
+            stream(b"\0", picture + f"[/Indexed {space} 0 <ff>]"),
+            stream("0 0 9 9 re f", "/PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9"),
+        ],
+        f"/XObject << /I 4 0 R /P 5 0 R >> /Shading << /S {shading} >> /ColorSpace << /UC [/Pattern {space}] >> "
+        f"/Pattern << /SP << /PatternType 2 /Shading {shading} >> /U 6 0 R >>",
+    )
+
+
+def stand_ins(direct):
+    """Marks of every kind in the spaces of the device, for which the resources have others, or in these."""
+    one = "<< /FunctionType 2 /Domain [0 1] /C0 [%s] /C1 [%s] /N 1 >>"
+    spaces = {
+        "Gray": ("[/Separation /Ink /DeviceRGB %s]" % (one % ("0 .2 .6", "1 .5 0")), ".25"),
+        "RGB": (
+            "[/CalRGB << /WhitePoint [.9505 1 1.089] /Gamma [2.2 2.2 2.2] "
+            "/Matrix [.3576 .7152 .1192 .4124 .2126 .0193 .1805 .0722 .9505] >>]",
+            ".8 .4 0",
+        ),
+        "CMYK": ("[/DeviceN [/A /B /C /D] /DeviceRGB 4 0 R]", ".1 .6 .3 .7"),
+    }
+    extra = [stream("{ pop 3 1 roll }", "/FunctionType 4 /Domain [0 1 0 1 0 1 0 1] /Range [0 1 0 1 0 1]")]
+    body, names = [], {"ColorSpace": "", "XObject": "", "Shading": "", "Pattern": ""}
+    for i, (kind, (space, color)) in enumerate(spaces.items()):
+        name = kind if direct else "Device" + kind
+        own = space if direct else "/" + name
+        names["ColorSpace"] += f"/{'' if direct else 'Default'}{kind} {space} /U{kind} [/Pattern {own}] "
+        data = bytes(round(255 * float(v)) for v in color.split())
+        smooth = f"/ColorSpace {own} /Coords [0 0 99 0] /Extend [true true] /Function {one % (color, color)}"
+        corner = [b"\0" + bytes([x, y]) + data for x, y in ((40, 10), (50, 10), (40, 30), (50, 30))]
+        size = "/Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace "
+        marks = {
+            "XObject": [
+                stream(data, size + own),
+                stream(b"\0", size + f"[/Indexed {own} 0 <{data.hex()}>]"),
+                stream(f"/{name} cs {color} sc 0 0 9 9 re f", "/Subtype /Form /BBox [0 0 9 9]"),
+            ],
+            "Shading": [
+                f"<< /ShadingType 2 {smooth} >>",
+                stream(
+                    b"".join(corner[j] for j in (0, 1, 2, 1, 2, 3)),
+                    f"/ShadingType 4 /ColorSpace {own} /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 "
+                    f"/Decode [0 255 0 255 {'0 1 ' * len(data)}]",
+                ),
+            ],
+            "Pattern": [
+                f"<< /PatternType 2 /Shading << /ShadingType 2 {smooth} >> >>",
+                stream("0 0 9 9 re f", "/PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9"),
+            ],
+        }
+        for key, values in marks.items():
+            for j, value in enumerate(values):
+                extra.append(value)
+                names[key] += f"/{kind}{j} {len(extra) + 3} 0 R "
+        fill = {"Gray": "g", "RGB": "rg", "CMYK": "k"}[kind]
+        body.append(
+            f"q 1 0 0 1 0 {23 * i} cm "
+            + (f"/{kind} cs {color} scn" if direct else f"{color} {fill}")
+            + " 0 0 9 9 re f "
+            + " ".join(f"q 9 0 0 9 {10 * j + 10} 0 cm /{kind}{j} Do Q" for j in (0, 1))
+            + f" q 1 0 0 1 30 0 cm /{kind}2 Do Q q 40 0 9 9 re W n /{kind}0 sh Q "
+            + f"q 9 0 0 9 50 0 cm BI /W 1 /H 1 /BPC 8 /CS /{name} /F /AHx "
+            + f"ID {data.hex()}> EI Q /Pattern cs /{kind}0 scn 60 0 9 9 re f /U{kind} cs {color} /{kind}1 scn "
+            + f"70 0 9 9 re f 1 0 0 1 0 0 cm /{kind}1 sh Q"
+        )
+    return document(" ".join(body), extra, " ".join(f"/{key} << {value}>>" for key, value in names.items()))
+
+
+LAB = "/ColorSpace << /L [/Lab << /WhitePoint [.95 1 1.09] %s >>] >>"
+
+
+def undyed(cell, form, square, paint=2):
+    """A cell without a colour of its own, with a form and a pattern in it."""
+    tiling = "/PatternType 1 /PaintType %d /TilingType 1 /BBox [0 0 40 40] /XStep %d /YStep %d "
+    spaces = "/ColorSpace << /C [/Pattern /DeviceRGB] >> "
+    names = "/Resources << /XObject << /X 5 0 R >> /Pattern << /Q 6 0 R >> " + spaces + ">>"
+    return document(
+        "/C cs 0 .4 .8 /P scn 2 3 90 70 re f",
+        [stream(cell, tiling % (2, 40, 40) + names), stream(form, FORM), stream(square, tiling % (paint, 5, 5))],
+        spaces + "/Pattern << /P 4 0 R >>",
+    )
+
+
+def undyed_glyph(form):
+    """A glyph that takes the colour of the text, with a form in it."""
+    return document(
+        "0 .4 .8 rg BT /F 70 Tf 5 10 Td (a) Tj ET",
+        [
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] /FirstChar 97 /LastChar 97 "
+            "/Widths [1] /Encoding << /Differences [97 /a] >> /CharProcs << /a 5 0 R >> "
+            "/Resources << /XObject << /X 6 0 R >> >> >>",
+            stream("1 0 0 0 1 1 d1 .01 0 0 .01 0 0 cm 0 0 30 50 re f /X Do"),
+            stream(form, FORM),
+        ],
+        "/Font << /F 4 0 R >>",
+    )
 
 
 def damage(code):
@@ -129,18 +277,62 @@ if __name__ == "__main__":
         BLOCK + "/X Do " + AFTER, [stream(code, fields), *more], f"/XObject << /X 4 0 R >> {extra}"
     )
     state = lambda code, fields: document(code, [], f"/ExtGState << /G << {fields} >> >>")
+    # A cell and a glyph that have no colours, with a form and another glyph in them.
+    glyph = lambda number, more: (
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] /FirstChar 97 /LastChar 97 "
+        f"/Widths [1] /Encoding << /Differences [97 /a] >> /CharProcs << /a {number} 0 R >> /Resources << {more} >> >>"
+    )
+    colorless = lambda own: document(
+        "/C cs 0 .4 .8 /P scn 0 0 96 40 re f .8 .4 0 rg BT /F 1 Tf 0 40 Td (a) Tj ET",
+        [
+            stream(
+                own + "0 0 7 7 re f /X Do BT /G 9 Tf 14 1 Td (a) Tj ET",
+                "/PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 24 20] /XStep 24 /YStep 20 "
+                "/Resources << /XObject << /X 5 0 R >> /Font << /G 6 0 R >> >>",
+            ),
+            stream(own + "8 8 7 7 re B", FORM),
+            glyph(7, ""),
+            stream("1 0 d0 " + own + "0 0 1 1 re f"),
+            glyph(9, "/XObject << /X 5 0 R >> /Font << /G 6 0 R >>"),
+            stream("96 0 0 0 96 80 d1 " + own + "30 2 9 9 re B /X Do BT /G 9 Tf 50 1 Td (a) Tj ET"),
+        ],
+        "/ColorSpace << /C [/Pattern /DeviceRGB] >> /Pattern << /P 4 0 R >> /Font << /F 8 0 R >>",
+    )
     inner = "0 1 0 rg 20 20 50 40 re f "
+    twice = inner + "1 0 0 rg 30 30 60 45 re f "
     knockout = FORM + "/Group << /S /Transparency /K true >> /Resources << /ExtGState << /G << %s >> >> >>"
     inks = "0 1 1 0 k 5 5 40 30 re f 1 0 0 0 k 50 40 40 30 re f 0 0 0 1 k 5 50 9 9 re f"
     profile, printed = stream(inks_profile(), "/N 4"), "/OutputIntents [<< /S /GTS_PDFX /DestOutputProfile 4 0 R >>] "
     catalog = lambda pdf, more: bytes(pdf).replace(b"/Type /Catalog", b"/Type /Catalog " + more.encode())
     rebuilt = lambda pdf: write(objects(pdf))
     ticks = [f"{i} 20 m {i} 24 l S" for i in range(10, 85)] + ["5 20 m 90 20 l S"]
+    square = "q 90 0 0 90 0 0 cm BI /W 2 /H 2 /BPC 8 "
     same = {
         "ticks followed by an axis": (document(" ".join(ticks)), document(" n ".join(ticks))),
         "unknown words": (document(BLOCK + "frob 1 2 (a) whatever /N zz " + AFTER), plain),
-        "names of nothing": (document(BLOCK + "/N Do /N sh /N gs " + AFTER), plain),
+        "a picture in the text with a space that has a name": (
+            document(square + "/CS /Mine ID abcdefghijkl EI Q", [], "/ColorSpace << /Mine /DeviceRGB >>"),
+            document(square + "/CS /RGB ID abcdefghijkl EI Q"),
+        ),
+        **{what: (document(odd), document(usual)) for what, (odd, usual) in MISTAKES.items()},
+        # Forms can take them from there, but no viewer does that for a cell.
+        "names in a cell that only the page has": tuple(
+            document(
+                "/Pattern cs /P scn 0 0 96 80 re f",
+                [
+                    stream(
+                        names + BLOCK,
+                        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 48 40] /XStep 48 /YStep 40 /Resources << >>",
+                    ),
+                    stream(inner, FORM),
+                ],
+                "/Pattern << /P 4 0 R >> /XObject << /X 5 0 R >> /ExtGState << /G << /ca 0 >> >>",
+            )
+            for names in ("/X Do /G gs ", "")
+        ),
         "Tf without operands": (document(BLOCK + "BT Tf /F Tf ET " + AFTER), plain),
+        "text before any font": (document(BLOCK + "BT (abc) Tj [(d) 9 (e)] TJ ET " + AFTER), plain),
+        "an end of compatibility too many": (document("EX BX what EX EX " + BLOCK + AFTER), plain),
         "an undefined font name": (
             text(WORDS + "/Other 20 Tf (abc) Tj /F 18 Tf (fg) Tj ET"),
             document(
@@ -148,6 +340,21 @@ if __name__ == "__main__":
                 [FONT, "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>"],
                 "/Font << /F 4 0 R /Other 5 0 R >>",
             ),
+        ),
+        **{
+            f"a font that is {what}": (
+                document(WORDS + "(abc) Tj ET " + BLOCK, [font], "/Font << /F 4 0 R >>"),
+                document(WORDS + "(abc) Tj ET " + BLOCK),
+            )
+            for what, font in {"null": "null", "a number": "7", "empty": "<< >>", "cut short": "<< /Widths [ 1 >>"}.items()
+        },
+        "a name of ten thousand letters": tuple(
+            document(
+                WORDS + "(ABC) Tj ET " + BLOCK,
+                [FONT.replace("/WinAnsiEncoding", f"<< /Differences [65 /C /{'n' * length} /A] >>")],
+                "/Font << /F 4 0 R >>",
+            )
+            for length in (10000, 9)
         ),
         "a name with blanks": (
             document(
@@ -158,6 +365,10 @@ if __name__ == "__main__":
             ),
             document(WORDS + "(abc) Tj ET " + BLOCK, [FONT], "/Font << /F 4 0 R >>", rotate=90),
         ),
+        "turned by many rounds": (document(BLOCK, rotate=90000000090), document(BLOCK, rotate=90)),
+        "turned back": (document(BLOCK, rotate=-450), document(BLOCK, rotate=270)),
+        "a unit larger than the earth": (document(BLOCK, options=f"/UserUnit 1{'0' * 44}"), document(BLOCK)),
+        "a unit smaller than an atom": (document(BLOCK, options=f"/UserUnit .{'0' * 20}1"), document(BLOCK)),
         "a colour without numbers": (document("/DeviceRGB cs sc 5 5 40 30 re f"), document("5 5 40 30 re f")),
         "points and long numbers": (document(f". . 1. rg 5.{'0' * 120} 5 40 30.{'0' * 99}1 re f " + AFTER), plain),
         "numbers with letters": (document(BLOCK + "1 2e-05 3 -inf 1 1E+2 " + AFTER), plain),
@@ -211,6 +422,14 @@ if __name__ == "__main__":
             document(BLOCK + AFTER, [], "/ColorSpace << /DefaultRGB /DeviceRGB /DefaultGray 99 0 R >>"),
             plain,
         ),
+        "default colours that are chosen": (
+            document(
+                "5 5 40 30 re f .4 g " + AFTER.replace("1 0 0 rg", ""),
+                ["<< /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >>"],
+                "/ColorSpace << /DefaultGray [/Separation /Red /DeviceRGB 4 0 R] >>",
+            ),
+            document("5 5 40 30 re f " + AFTER),
+        ),
         "default colours that are not used": (
             document(
                 BLOCK + AFTER, [], "/ColorSpace << /DefaultGray [/CalGray << /WhitePoint [.95 1 1.09] /Gamma 3 >>] >>"
@@ -247,6 +466,10 @@ if __name__ == "__main__":
             form(inner, knockout % ""),
         ),
         "shape as opacity where all is opaque": (form("/G gs " + inner, knockout % "/AIS true"), form(inner)),
+        "shape as opacity in a knockout group": (
+            form("/G gs " + twice, knockout % "/AIS true /ca .5"),
+            form("/G gs " + twice, (knockout % "/ca .5").replace("/K true", "")),
+        ),
         "marks without opacity": (state(BLOCK + "q /G gs 0 0 96 80 re B Q " + AFTER, "/ca 0 /CA 0"), plain),
         "a blend mode in a plain form": (
             form("/G gs " + inner, FORM + "/Resources << /ExtGState << /G << /BM /Multiply >> >> >>"),
@@ -278,6 +501,7 @@ if __name__ == "__main__":
                 "/XObject << /I 4 0 R >>",
             ),
         ),
+        "colours where they come from outside": (colorless("1 0 0 rg 0 1 0 RG /DeviceGray cs .5 sc "), colorless("")),
         # A hatch of 9 x 3 samples, and the same as rectangles.
         "a stencil in a pattern": (
             document(
@@ -311,6 +535,24 @@ if __name__ == "__main__":
                 ],
                 "/ColorSpace << /C [/Pattern /DeviceRGB] >> /Pattern << /P 4 0 R >>",
             ),
+        ),
+        # There the colour is given from outside, and operators that set one have no effect.
+        "colours in a cell without one": (
+            undyed(
+                "1 0 0 rg 0 0 9 9 re f /X Do /Pattern cs /Q scn 20 20 20 20 re f",
+                ".5 g 0 1 0 RG 12 2 9 9 re B 3 w 0 0 1 0 K 2 30 m 18 38 l S",
+                "0 0 1 rg 0 0 3 3 re f",
+                1,
+            ),
+            undyed(
+                "0 0 9 9 re f /X Do /C cs 0 .4 .8 /Q scn 20 20 20 20 re f",
+                "12 2 9 9 re B 3 w 2 30 m 18 38 l S",
+                "0 0 3 3 re f",
+            ),
+        ),
+        "colours in a form behind d1": (
+            undyed_glyph("1 0 0 rg 40 0 30 20 re f /Pattern cs 0 1 0 RG 5 w 40 40 m 90 70 l S"),
+            undyed_glyph("40 0 30 20 re f 5 w 40 40 m 90 70 l S"),
         ),
         # The opacity of a plain form is that of each mark, but an outline
         # and its fill are one mark.
@@ -351,7 +593,19 @@ if __name__ == "__main__":
             document("q 80 0 0 .3 8 40.2 cm BI /IM true /W 1 /H 1 /BPC 1 /F /AHx ID 00> EI Q"),
             document("8 40 80 1 re f"),
         ),
+        "thin marks under a mask": (
+            document(
+                "/G gs " + THIN,
+                [stream(".5 g 0 0 96 80 re f", FORM + "/Group << /S /Transparency /CS /DeviceGray >>")],
+                "/ExtGState << /G << /SMask << /S /Luminosity /G 4 0 R >> >> >>",
+            ),
+            document("/G gs " + THIN, [], HALF),
+        ),
         "a line that begins far away": (document(REMOTE + LINE), document(LINE)),
+        "pages of a branch that says it has none": (
+            rebuilt(plain.replace(b"/Count 1 /Kids [3 0 R]", b"/Count 0 /Kids [3 0 R]")),
+            plain,
+        ),
         "a line that comes into sight": (
             document("7 w " + BEND * 40 + INTO_SIGHT + BEND * 40),
             document("7 w " + ("1 1 m " + BEND) * 40 + INTO_SIGHT + ("2 3 m " + BEND) * 40),
@@ -363,6 +617,29 @@ if __name__ == "__main__":
             plain,
         ),
         "black ink alone": (document(INK % (0, 0)), document(INK % (1e-7, 1e-7))),
+        "marked contents and extensions in each other": (
+            document("/A BMC BX " * 5000 + BLOCK + "EX EMC " * 5000 + AFTER),
+            document(BLOCK + AFTER),
+        ),
+        "a space of patterns before one is chosen": (
+            document(BLOCK + "/Pattern cs /Pattern CS " + UNSEEN + "0 g 0 G " + AFTER, [STENCIL, MIX], NAMES),
+            document(BLOCK + AFTER),
+        ),
+        "a space whose only ink is named None": (
+            document(BLOCK + "/None cs /None CS 1 scn .5 SCN " + UNSEEN + "0 g 0 G " + AFTER, [STENCIL, MIX], NAMES),
+            document(BLOCK + AFTER),
+        ),
+        "a space whose inks are all named None": (
+            document(BLOCK + "/Nothing cs /Nothing CS 1 1 scn " + UNSEEN + "0 g 0 G " + AFTER, [STENCIL, MIX], NAMES),
+            document(BLOCK + AFTER),
+        ),
+        "marks of every kind in a space without ink": (inked("None"), document(BLOCK + AFTER)),
+        "other spaces for those of the device": (stand_ins(False), stand_ins(True)),
+        "an ink named All in marks of every kind": (inked("All"), inked("Other")),
+        "the ranges of Lab the wrong way round": (
+            document("/L cs 60 30 -40 scn 5 5 80 60 re f", [], LAB % "/Range [90 -90 80 -80]"),
+            document("/L cs 60 30 -40 scn 5 5 80 60 re f", [], LAB % "/Range [-90 90 -80 80]"),
+        ),
         "a mark that is covered inside a round clip": (
             document(ROUND + "/S sh 0 0 1 rg 0 0 96 80 re f", [], f"/Shading << /S {RAMP} >>"),
             document(ROUND + "0 0 1 rg 0 0 96 80 re f"),
@@ -390,9 +667,7 @@ if __name__ == "__main__":
         worst = max(abs(a - b) for a, b in zip(got[2], want[2]))
         assert worst <= 2, (title, "differs by", worst)
     refused = {
-        "too many unknown words": document(BLOCK + "what " * 17 + AFTER),
         "a number with an operator behind it": document("1 0 0rg " + BLOCK + AFTER),
-        "a word of the file": document(BLOCK + "endobj " + AFTER),
         "a name that the page has": document(
             BLOCK + "/X Do " + AFTER,
             [stream("/Y Do", FORM + "/Resources << /XObject << /Z 5 0 R >> >>"), stream(inner, FORM)],
@@ -400,16 +675,12 @@ if __name__ == "__main__":
         ),
         "text without a font": text(WORDS + "/F Tf (abc) Tj"),
         "a mark in text that is shown": text(WORDS + "4 Tr (Rag) Tj ET 1 0 0 rg 0 0 96 80 re f"),
-        "a colour without numbers after another": document("1 0 0 rg sc 5 5 40 30 re f"),
-        "a spacing in an array": text(WORDS + "[(ab) 3 Tc (cd)] TJ"),
-        "a picture in default colours": document(
-            BLOCK + "/I Do",
-            [SAMPLES],
-            "/XObject << /I 4 0 R >> /ColorSpace << /DefaultGray [/CalGray << /WhitePoint [.95 1 1.09] /Gamma 3 >>] >>",
+        "a layer that the page has": form(
+            "/OC /L BDC " + inner + "EMC", FORM + "/Resources << >>", "/Properties << /L 5 0 R >>", ["<< /Type /OCG >>"]
         ),
-        "shape as opacity in a knockout group": form("/G gs " + inner, knockout % "/AIS true /ca .5"),
-        "pages of a branch that says it has none": rebuilt(
-            document(BLOCK + AFTER).replace(b"/Count 1 /Kids [3 0 R]", b"/Count 0 /Kids [3 0 R]")
+        "a spacing in an array": text(WORDS + "[(ab) 3 Tc (cd)] TJ"),
+        "shape and opacity in a knockout group": form(
+            "/G gs " + twice + "/H gs " + inner, knockout % "/AIS true /ca .5 >> /H << /AIS false"
         ),
     }
     for title, pdf in refused.items():

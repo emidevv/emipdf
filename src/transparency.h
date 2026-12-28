@@ -8,6 +8,8 @@
 bool transparency_required(List list, Box page);
 // Forms with a function shading that only the compositor paints.
 bool shader_stack(List list);
+// Marks in the mode Difference over thin lines, which only the compositor keeps apart within a pixel.
+bool fine_backdrop(List list);
 // All of the page, or only a part of one that has been painted: some whole pixels.
 bool transparency_page(File *file, Frame *im, List list, const Box *part);
 
@@ -15,9 +17,9 @@ bool transparency_page(File *file, Frame *im, List list, const Box *part);
 // On failure do not modify any pixel.
 bool transparency_form(File *file, Frame *im, Placed op);
 
-// Whether the marks of a plain form that have no opacity, blend mode or mask
-// surely inherit those of the form.
-bool unambiguous(File *file, const Program *form, const Ink *inherited, double stroke);
+// What the transfer function of a soft mask makes of each of the 256 values of a light.
+bool mask_table(File *file, Obj function, float lut[256]);
 
-// Blend later marks on a background rendered over both white and black.
-bool transparency_over(File *file, Frame *im, const Frame *black, List list);
+// Blend marks on what is there: on a page, or on white and black paper with the same marks. Returns how many are done.
+// It can be asked again for the others, but 0 says that the first one is not for this painter.
+int transparency_run(File *file, Frame *im, Frame *black, const Placed *marks, int count);

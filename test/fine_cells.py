@@ -74,9 +74,23 @@ def page(lattice, step):
     return document(code, EXTRA + patterns, f"/Pattern << {' '.join(names)} >>", (len(USES) * SIDE, len(CELLS) * SIDE))
 
 
+def empty(work, binary):
+    """Cells with nothing in them, whose boxes hold up to 10^16 steps, leave the page as it is."""
+    ground, use = "1 .5 0 rg 0 0 40 40 re f", "/Pattern cs /P0 scn 0 0 40 40 re f"
+    for box, step in (("0 0 1000000000000 10", 10), ("0 0 1000000 1000000", 0.01)):
+        cell = stream("", f"{TILE}/XStep {step} /YStep {step} /BBox [{box}]")
+        plain, tiled = (
+            render(work, binary, document(code, EXTRA + [cell], f"/Pattern << /P0 {4 + len(EXTRA)} 0 R >>", (40, 40)), 40)
+            for code in (ground, f"{ground} {use}")
+        )
+        if not plain or tiled != plain:
+            yield "empty cell", box, step
+
+
 def main(binary):
     faults = []
     with tempfile.TemporaryDirectory() as work:
+        faults += empty(work, binary)
         for lattice in LATTICES:
             for step in (0.0251, 0.16, 0.8, 2.5, 8):
                 picture = render(work, binary, page(lattice, step), len(CELLS) * SIDE)

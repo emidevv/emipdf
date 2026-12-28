@@ -177,6 +177,22 @@ def upright(work, binary):
         same(found[3 * SIDE * at : 3 * SIDE * (at + 1)], line, 2)
 
 
+def filled_by_forms(work, binary, often):
+    """Every so often the same form fills the layer, in the colour that is set."""
+    code = stack(8000, 100)
+    parts = code.split(f"{PAGE} f")
+    mixed = "".join(p + (f"{PAGE} f" if i % often else "/X Do") for i, p in enumerate(parts[:-1]))
+    found = picture(work, binary, mixed, (stream(f"{PAGE} f", FORM),), "/XObject << /X 4 0 R >>", timeout=20)
+    same(found, picture(work, binary, code), 1)
+
+
+def filled_in_pieces(work, binary, area):
+    """The same rectangle, drawn with more points than it has corners."""
+    code = stack(4000, 30)
+    found = picture(work, binary, code.replace(PAGE, area), side=1000, timeout=10)
+    same(found, picture(work, binary, code, side=1000), 1)
+
+
 def many(work, binary):
     levels = 100000
     code = "\n".join(f"{circle(90, 110, round(75 - 0.0007 * i, 4))}W n 0 .{i % 10} 1 rg {PAGE} f" for i in range(levels))
@@ -191,6 +207,12 @@ def many(work, binary):
     assert pixels[middle + 15 : middle + 18] == bytes((255, 0, 0)), "inside the lens"
 
 
+PIECES = {
+    "sides in halves": "-9 -9 m 90 -9 l 210 -9 l 210 90 l 210 210 l 90 210 l -9 210 l -9 90 l h",
+    "a side that is a curve": "-9 -9 m 50 -9 120 -9 210 -9 c 210 210 l -9 210 l h",
+    "a beginning on a side": "90 -9 m 210 -9 l 210 210 l -9 210 l -9 -9 l h",
+}
+
 with tempfile.TemporaryDirectory() as work:
     cases = [(f"{n} levels in {name}", cut, clip, stack(n)) for n in (100, 1500) for name, clip in CUTS.items()]
     cases += [(f"1500 levels in {name}", surrounded, clip, stack(1500)) for name, clip in AROUND.items()]
@@ -198,6 +220,8 @@ with tempfile.TemporaryDirectory() as work:
     cases.append(("a repainted clip", repaints))
     cases += [("text with its own clip", text), ("a picture in each", pictures)]
     cases += [("upright boxes", upright), ("100000 levels", many)]
+    cases += [(f"a form in every level of {n}", filled_by_forms, n) for n in (1, 7)]
+    cases += [(f"a rectangle with {name}", filled_in_pieces, area) for name, area in PIECES.items()]
     wrong = []
     for name, test, *rest in cases:
         try:

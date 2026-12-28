@@ -5,13 +5,13 @@
 
 // One reader belongs to the interpreter. Each concurrent piece takes
 // another reader. The last one hands the memory back to the stream.
-// A piece that finds more than its batch interrupts the stream, and the
-// page is read once more in one piece.
+// A piece that finds more than its batch interrupts the whole text, and
+// the page is read once more in one piece.
 typedef struct {
     Buffer bytes;
     struct FlateFlow *flow;
     _Atomic int readers;
-    _Atomic bool interrupted;
+    _Atomic bool *interrupted;
 } Chunk;
 void chunk_release(Chunk *chunk);
 
@@ -37,7 +37,7 @@ bool batch_probe(Batch *batch, Lexer *s, Matrix m, Pen pen, bool rgb, bool final
 // synchronous stage shortens code, continue at the unconsumed operator
 // using its corrected final_size or final_color.
 bool batch_stage(Scene *s, Batch *batch, Matrix m, Pen pen, Chunk *chunk);
-bool batch_busy(const Scene *s);  // other threads may still read the text of a batch
+bool batch_wait(Scene *s);
 void batch_drop(Scene *s);
 bool batch_paint(Pool *pool, Frame *im, const Placed *op);
 // Adopt a completed opaque page on success, valid at this placement only.
@@ -63,6 +63,8 @@ bool dust_rect(Dust *d, const double v[4], Matrix m, Box clip, int way);
 // tells how many marks it is, 0 if it is something else.
 int dust_ribbon(Path path, Matrix m, const Pen *pen);
 int dust_stroke(Dust *d, Path path, Matrix m, Box clip, const Pen *pen, Color color);
-// Whether the lines of a path are finer than THINNEST, but not as close as APART if they come row by row.
-bool fine_lines(Path path, double width, double scale);
+// Marks that others have already put together, for one tile of 16x16 pixels: their colour from 0
+// to 255 times the area that they take, this area, and in which of 8x8 parts of the pixel it is.
+// Any thread may bring a tile.
+void dust_lay(Dust *d, int tile, const float (*ink)[4], const uint64_t *cells);
 bool dust_settle(Dust *d, Pool *pool, Frame *im);

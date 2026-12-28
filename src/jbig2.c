@@ -701,22 +701,28 @@ static int free_row(Arithmetic *r, State *cx, Bitmap b, int y, const Template *a
     return cost;
 }
 
+// The rows of a bitmap from row y on. ltp: whether the last one is like the one above it.
 // Counts the rows that are complete, for those who show a damaged region.
-static void generic(Arithmetic *r, State *cx, Bitmap b, const Template *at, bool tp, const Bitmap *skip, int *rows)
+static void generic_rows(Arithmetic *r, State *cx, Bitmap b, const Template *at, bool tp, const Bitmap *skip, int y,
+                         unsigned *ltp, int *rows)
 {
     static const int sltp[] = {0x9b25, 0x795, 0xe5, 0x195};
-    if (!b.p) return;
     int t = at->t;
-    unsigned ltp = 0;
     bool plain = !skip && !memcmp(at, &nominal[t], sizeof *at);
-    for (int y = 0; y < b.h; ++y) {
+    for (; y < b.h; ++y) {
         int cost = b.stride + 4;
-        if (tp) ltp ^= decision(r, cx + sltp[t]);
-        if (ltp) memcpy(row(b, y), row(b, y - 1), (size_t)b.stride * sizeof *b.p);
+        if (tp) *ltp ^= decision(r, cx + sltp[t]);
+        if (*ltp) memcpy(row(b, y), row(b, y - 1), (size_t)b.stride * sizeof *b.p);
         else cost = plain ? fixed[t](r, cx, b, y) : free_row(r, cx, b, y, at, skip);
         spend(r->d, (uint64_t)cost);
         if (rows) *rows = y + 1;
     }
+}
+
+static void generic(Arithmetic *r, State *cx, Bitmap b, const Template *at, bool tp, const Bitmap *skip, int *rows)
+{
+    unsigned ltp = 0;
+    if (b.p) generic_rows(r, cx, b, at, tp, skip, 0, &ltp, rows);
 }
 
 // 6.3.5. Three rows of the reference about (x-GRREFERENCEDX, y-GRREFERENCEDY),
@@ -964,21 +970,29 @@ static void black_run(uint64_t *p, int x, int end)
 
 static bool end_of_block(const Input *s) { return peek(s) >> 8 == 0x1001; }
 
-static void mmr(Input *s, Bitmap b, bool aligned, int *rows)
+// Where the colour changes in the last row, plus sentinels, and room for those of the next.
+typedef struct {
+    int *prev, *curr, count;
+} Changes;
+
+static Changes no_changes(Decoder *d, int width)
+{
+    if (!d->fax) init_runs(d);
+    return (Changes){scrap(d, (size_t)width + 4, int), scrap(d, (size_t)width + 4, int), 0};
+}
+
+// The next rows of a region, counted in *rows.
+static void mmr_rows(Input *s, Changes *c, Bitmap b, bool aligned, int *rows)
 {
     Decoder *d = s->d;
-    if (!b.p) return;
-    if (!d->fax) init_runs(d);
-    // Sorted changing elements, plus sentinels. Advancing 'first' past
-    // columns already coded avoids rescanning long runs on the line above.
-    int *prev = scrap(d, (size_t)b.w + 4, int), *curr = scrap(d, (size_t)b.w + 4, int);
-    int count = 0;
     for (int y = 0; y < b.h; ++y) {
         if (aligned) align_byte(s);
-        if (end_of_block(s)) break;  // fewer rows than promised
+        if (end_of_block(s)) return;  // fewer rows than promised
+        // Advancing 'first' past columns already coded avoids rescanning long runs on the line above.
+        int *prev = c->prev, *curr = c->curr;
         int x = 0, first = 0, n = 0, color = 0, codes = 0;
         uint64_t *p = row(b, y);
-        prev[count] = prev[count + 1] = prev[count + 2] = b.w;
+        prev[c->count] = prev[c->count + 1] = prev[c->count + 2] = b.w;
         do {
             if (n || x)
                 while (prev[first] <= x) ++first;
@@ -1022,13 +1036,20 @@ static void mmr(Input *s, Bitmap b, bool aligned, int *rows)
             x = next;
             color ^= 1;
         } while (x < b.w);
-        count = n;
-        int *tmp = prev;
-        prev = curr;
-        curr = tmp;
+        c->count = n;
+        c->prev = curr;
+        c->curr = prev;
         spend(d, (uint64_t)codes * 4 + 4);
-        if (rows) *rows = y + 1;
+        ++*rows;
     }
+}
+
+static void mmr(Input *s, Bitmap b, int *rows)
+{
+    int count = 0;
+    if (!b.p) return;
+    Changes c = no_changes(s->d, b.w);
+    mmr_rows(s, &c, b, false, rows ? rows : &count);
     if (end_of_block(s)) skip_bits(s, 24);
     align_byte(s);
 }
@@ -1047,7 +1068,7 @@ static void patterns(Input *s, Segment *seg)
     seg->symbols = array(d, count, Bitmap);
     for (int i = 0; i < count; ++i) seg->symbols[i] = slice(b, i * w, w);
     seg->count = count;
-    if (flags & 1) mmr(s, b, false, NULL);
+    if (flags & 1) mmr(s, b, NULL);
     else {
         Arithmetic r = arithmetic(s);
         Template at = nominal[t];
@@ -1077,7 +1098,7 @@ static void gray_planes(Gray *g)
 {
     Decoder *d = g->s->d;
     if (g->mmr)
-        for (; g->done < g->depth; ++g->done) mmr(g->s, g->planes[g->done], false, NULL);
+        for (; g->done < g->depth; ++g->done) mmr(g->s, g->planes[g->done], NULL);
     else if (g->depth) {
         Arithmetic r = arithmetic(g->s);
         State *cx = contexts(d, &d->scrap, gb_size[g->t]);
@@ -1623,7 +1644,7 @@ static void collective(Coding *c, int first, int width, int height)
     if (size) {
         size_t n = (uint64_t)size > s->left ? s->left : (size_t)size;
         Input sub = {d, read_bytes(s, n), n, 0, n < (uint64_t)size};
-        mmr(&sub, b, false, NULL);
+        mmr(&sub, b, NULL);
     } else if (b.p) {
         size_t bytes = ((size_t)width + 7) / 8;
         for (int y = 0; y < height; ++y) {
@@ -1785,7 +1806,7 @@ static void region(Input *s, Segment *seg, Refs refs, int64_t rows)
     else if (kind == 36) {
         unsigned flags = get8(s);
         int t = (flags >> 1) & 3;
-        if (flags & 1) mmr(s, b, false, done);
+        if (flags & 1) mmr(s, b, done);
         else {
             Template at = adaptive(s, t, t ? 1 : (flags & 16) ? 12 : 4);
             Arithmetic r = arithmetic(s);
@@ -2142,22 +2163,12 @@ static void shared_segments(Decoder *d, Bytes src, Keepsake *keep)
     if (d->shareable && d->count) keep_globals(d, src, keep, page, work);
 }
 
-// PLAIN: no segments, only the data of one MMR region, of which each row can begin with a byte.
-typedef enum { SEGMENTS, PLAIN, PLAIN_BYTES } Layout;
-
-static void decode(Decoder *d, Bytes data, Bytes globals, int width, int height, Layout how, Keepsake *keep)
+static void decode(Decoder *d, Bytes data, Bytes globals, int width, int height, Keepsake *keep)
 {
     jmp_buf here;
     d->error = &here;
     if (setjmp(here)) return;  // no room for the page, or damage without a segment around it
     d->page = bitmap(d, &d->local, width, height);
-    if (how != SEGMENTS) {
-        Input s = {.d = d, .p = data.data, .left = data.len};
-        int rows = 0;
-        mmr(&s, d->page, how == PLAIN_BYTES, &rows);
-        d->started = rows == height;
-        return;
-    }
     if (keep && globals.len) shared_segments(d, globals, keep);
     else segments(d, globals);
     segments(d, data);
@@ -2176,7 +2187,7 @@ static bool decode_part(void *arg, int part, int slot)
     (void)slot;
     const Page *p = arg;
     Ahead *a = p->d->ahead;
-    if (!part) decode(p->d, p->data, p->globals, p->width, p->height, SEGMENTS, p->keep);
+    if (!part) decode(p->d, p->data, p->globals, p->width, p->height, p->keep);
     for (int i = part ? part - 1 : 0, end = part ? part : p->d->offered; i < end; ++i) {
         if (pthread_mutex_trylock(&a[i].lock)) continue;
         if (part && !a[i].taken) decode_alone(a + i);
@@ -2211,8 +2222,30 @@ static void side_by_side(Page *p, Pool *pool)
     mem_free(d->ahead);
 }
 
-static bool picture(Bytes data, Bytes globals, int width, int height, Layout how, bool black, Byte *out, Keepsake *keep,
-                    Pool *pool)
+static void close_decoder(Decoder *d)
+{
+    reset(&d->scrap.arena);
+    reset(&d->kept.arena);
+    reset(&d->local.arena);
+    mem_free(d);
+}
+
+// Rows as bytes. A set bit denotes black here, and there as well if flip is 0.
+static void pack_rows(Bitmap b, uint64_t flip, Byte *out)
+{
+    const size_t n = ((size_t)b.w + 7) / 8;
+    for (int y = 0; y < b.h; ++y, out += n) {
+        const uint64_t *p = row(b, y);
+        size_t i = 0;
+        for (; n - i >= 8; i += 8) {
+            const uint64_t v = swapped(p[i >> 3] ^ flip);
+            memcpy(out + i, &v, sizeof v);
+        }
+        for (; i < n; ++i) out[i] = (Byte)((p[i >> 3] ^ flip) >> (56 - 8 * (i & 7)));
+    }
+}
+
+bool jbig2_shared(Bytes data, Bytes globals, int width, int height, Byte *out, Keepsake *keep, Pool *pool)
 {
     if (width <= 0 || height <= 0 || width > 32768 || height > 32768 || (size_t)width * (size_t)height > MAX_PIXELS ||
         data.len > (16u << 20) || globals.len > (16u << 20))
@@ -2225,28 +2258,300 @@ static bool picture(Bytes data, Bytes globals, int width, int height, Layout how
     d->space = (64u << 20) + pixels * 4 + len * 64;
     if (d->space > (768u << 20)) d->space = 768u << 20;
     d->work = (int64_t)((32u << 20) + (pixels < (8u << 20) ? pixels * 64 : (448u << 20) + pixels * 8) + len * 64);
-    if (how != SEGMENTS || !pool) decode(d, data, globals, width, height, how, keep);
+    if (!pool) decode(d, data, globals, width, height, keep);
     else side_by_side(&(Page){d, data, globals, width, height, keep}, pool);
-    bool ok = d->started;
-    const uint64_t flip = black ? 0 : ~UINT64_C(0);
-    size_t n = ((size_t)width + 7) / 8;
-    if (ok)
-        for (int y = 0; y < height; ++y, out += n) {
-            const uint64_t *p = row(d->page, y);
-            for (size_t i = 0; i < n; i += 8) {
-                uint64_t v = swapped(p[i >> 3] ^ flip);
-                memcpy(out + i, &v, n - i < 8 ? n - i : 8);
-            }
-        }
-    reset(&d->scrap.arena);
-    reset(&d->kept.arena);
-    reset(&d->local.arena);
-    mem_free(d);
+    const bool ok = d->started;
+    if (ok) pack_rows(d->page, ~UINT64_C(0), out);
+    close_decoder(d);
     return ok;
 }
 
-bool jbig2_shared(Bytes data, Bytes globals, int width, int height, Byte *out, Keepsake *keep, Pool *pool)
-{ return picture(data, globals, width, height, SEGMENTS, false, out, keep, pool); }
+// ---- Pages of any size ----
+// They have nothing but generic regions as wide as the page, one below the other. The rows are given out in pieces,
+// and only those stay that a template can reach.
+// An encoder may leave out the ones at the end of its data. Each pixel is then what its context makes most likely, and
+// once these ones have decided MOST_MADE pixels, no context changes its mind: rows that repeat go on like that.
+enum { REACH = 128 };
+#ifndef PIECE_ROWS
+#define PIECE_ROWS(words) ((1 << 16) / (words) + 4 * REACH)
+#define MOST_MADE (1 << 24)
+#endif
+
+typedef struct {
+    Decoder *d;
+    Bitmap b;                  // REACH rows from above, and then the next ones
+    int done, height;          // of the page: rows that are given out, and all
+    int64_t top, end;          // the region at work on the page
+    int rows;                  // rows of b that are complete
+    bool above;                // whether the REACH ones are more than white
+    Input s;
+    Buffer out;                // rows as bytes, so many of them
+    size_t held;
+    Keeper keep;
+    void *ctx;
+    bool ok;
+} Flow;
+
+// Looks for the next region. False behind the last one, or if there is something else, which f->ok tells.
+static bool next_region(Flow *f)
+{
+    Decoder *d = f->d;
+    Input *src = &d->source;
+    while (src->left) {
+        const Head h = head(src);
+        const int type = h.flags & 63;
+        const bool region = type == 38 || type == 39;
+        int64_t rows = -1;
+        size_t have = h.length;
+        if (type == 49 || type == 51) return false;
+        if (h.length == UINT32_MAX && region) have = unknown_size(*src, &rows);
+        const bool cut = have > src->left || (h.length == UINT32_MAX && rows < 0);
+        if (have > src->left) have = src->left;
+        Input s = {d, read_bytes(src, have), have, 0, cut};
+        if (rows >= 0) read_bytes(src, 4);
+        // The page is white before, so OR, XOR and REPLACE are the same.
+        f->ok = f->ok && (region || type > 43 || type < 4) && (type != 48 || (have > 16 && !(s.p[16] & 4)));
+        if (!f->ok) return false;
+        if (!region) continue;
+        const uint32_t w = get32(&s), tall = get32(&s), x = get32(&s);
+        const int64_t y = (int32_t)get32(&s);
+        const unsigned op = get8(&s) & 7;
+        f->ok = w == (unsigned)f->b.w && !x && y >= f->end && (!(op & 1) || op > 4);
+        f->top = y;
+        f->end = y + (rows >= 0 && rows < tall ? rows : tall);
+        f->s = s;
+        return f->ok;
+    }
+    return false;
+}
+
+static void pass_on(Flow *f)
+{
+    if (f->held) f->ok = f->ok && f->keep(f->ctx, (Bytes){f->out.data, f->held}, &f->out);
+    f->held = 0;
+}
+
+// Takes the rows that are complete out of the bitmap. If the region goes on, the last ones stay above the next.
+static void hand_out(Flow *f, bool goes_on)
+{
+    Bitmap b = f->b;
+    const size_t bytes = ((size_t)b.w + 7) / 8, row_size = (size_t)b.stride * sizeof *b.p;
+    const int most = b.h - REACH;
+    b.p = row(b, REACH);
+    b.h = f->rows - REACH;
+    f->rows = REACH;
+    if (b.h > 0) {
+        if (f->held + (size_t)b.h * bytes > (size_t)most * bytes) pass_on(f);
+        f->ok = f->ok && reserve(&f->out, (size_t)most * bytes, SIZE_MAX);
+        if (f->ok) pack_rows(b, ~UINT64_C(0), f->out.data + f->held);
+        f->held += (size_t)b.h * bytes;
+        f->done += b.h;
+    }
+    if (goes_on) memmove(row(b, -REACH), row(b, b.h - REACH), REACH * row_size);
+    f->above |= goes_on;
+    // Damage can leave one more behind them, half done.
+    memset(b.p, 0, (size_t)(b.h < most ? b.h + 1 : most) * row_size);
+}
+
+// The page down to a row where nothing is drawn.
+static void leave_white(Flow *f, int64_t end)
+{
+    const Bitmap b = f->b;
+    if (f->above) memset(b.p, 0, REACH * (size_t)b.stride * sizeof *b.p);
+    f->above = false;
+    while (f->ok && f->done < end && f->done < f->height) {
+        const int64_t left = (end < f->height ? end : f->height) - f->done;
+        f->rows = left < b.h - REACH ? REACH + (int)left : b.h;
+        hand_out(f, false);
+    }
+}
+
+// After how many rows the REACH ones from above repeat, or 0. The next one depends on as many of them as the template
+// reaches.
+static int period(Bitmap b, const Template *at)
+{
+    int reach = 2;
+    for (int i = 0; i < at->n; ++i)
+        if (reach < -at->y[i]) reach = -at->y[i];
+    for (int k = 1; k + reach < REACH; ++k)
+        if (!memcmp(b.p, row(b, k), (size_t)(REACH - k) * (size_t)b.stride * sizeof *b.p)) return k;
+    return 0;
+}
+
+// How many contexts there are in a region with so many rows. The first ones have less above them.
+static size_t contexts_of(const Template *at, bool tp, int64_t rows)
+{
+    const int bits = rows == 1 ? layout[at->t].shift : rows == 2 ? layout[at->t].shift2 : 0;
+    return bits && !tp && !memcmp(at, &nominal[at->t], sizeof *at) ? (size_t)1 << bits : (size_t)gb_size[at->t];
+}
+
+static void region_rows(Flow *f)
+{
+    Decoder *d = f->d;
+    Input *s = &f->s;
+    const unsigned flags = get8(s), t = flags >> 1 & 3;
+    const int64_t end = f->end < f->height ? f->end : f->height;
+    Changes line = {0};
+    Template at = {0};
+    Arithmetic r = {0};
+    State *cx = NULL;
+    unsigned ltp = 0;
+    int64_t made = 0;
+    int same = 0;
+    if (flags & 1) line = no_changes(d, f->b.w);
+    else {
+        at = adaptive(s, (int)t, t ? 1 : (flags & 16) ? 12 : 4);
+        r = arithmetic(s);
+        cx = contexts(d, &d->scrap, contexts_of(&at, flags & 8, f->end - f->top));
+    }
+    leave_white(f, f->top);
+    while (f->ok && f->done < end) {
+        Bitmap b = f->b;
+        if (end - f->done < b.h - REACH) b.h = REACH + (int)(end - f->done);
+        if (made >= MOST_MADE && !same) same = period(b, &at);
+        if (flags & 1) {
+            Bitmap next = b;
+            next.p = row(b, REACH);
+            next.h = b.h - REACH;
+            mmr_rows(s, &line, next, false, &f->rows);
+        } else if (same) {
+            for (uint64_t *p = row(b, REACH), *stop = row(b, b.h); p < stop; ++p) *p = p[-same * b.stride];
+            f->rows = b.h;
+        } else {
+            generic_rows(&r, cx, b, &at, flags & 8, NULL, REACH, &ltp, &f->rows);
+            if (r.past) made += (int64_t)b.w * (b.h - REACH);
+        }
+        const bool all = f->rows == b.h;
+        hand_out(f, all && f->done + b.h - REACH < end);
+        if (!all) break;
+    }
+}
+
+static bool open_flow(Flow *f, Bytes data, int width, int height)
+{
+    *f = (Flow){.d = mem_zero(1, sizeof *f->d), .b = {.w = width}, .height = height, .rows = REACH, .ok = true};
+    if (!f->d) return false;
+    f->d->source = (Input){f->d, data.data, data.len, 0, false};
+    f->d->space = 256u << 20;
+    f->d->work = INT64_C(4) << 30;
+    return width > 0 && height > 0;
+}
+
+bool jbig2_flows(Bytes data, int width, int height)
+{
+    jmp_buf here;
+    Flow f;
+    volatile int regions = 0;
+    bool ok = open_flow(&f, data, width, height);
+    if (ok) {
+        f.d->error = &here;
+        if (!setjmp(here))
+            while (next_region(&f)) ++regions;
+        ok = f.ok && regions;
+    }
+    if (f.d) close_decoder(f.d);
+    return ok;
+}
+
+// As in segments(), damage ends a region, not the page.
+static void flow(Flow *f)
+{
+    jmp_buf here;
+    Decoder *d = f->d;
+    d->error = &here;
+    if (!setjmp(here)) {
+        int rows = MAX_PIXELS / f->b.w - REACH;
+        if (rows > PIECE_ROWS(f->b.w / 64 + 1)) rows = PIECE_ROWS(f->b.w / 64 + 1);
+        if (rows > f->height) rows = f->height;
+        check(d, rows > 0);
+        f->b = bitmap(d, &d->local, f->b.w, REACH + rows);
+    } else f->ok = false;
+    while (f->ok && !d->stop) {
+        if (!setjmp(here)) {
+            d->lost = true;
+            if (!next_region(f)) break;
+            d->lost = false;
+            region_rows(f);
+        } else if (d->lost) break;
+        hand_out(f, false);
+        reset(&d->scrap.arena);
+        d->scrap.used = 0;
+    }
+    if (f->ok) leave_white(f, f->height);
+    pass_on(f);
+}
+
+bool jbig2_give(Bytes data, int width, int height, Keeper keep, void *ctx)
+{
+    Flow *f = mem_new(1, sizeof *f);
+    bool ok = f && open_flow(f, data, width, height);
+    if (ok) {
+        f->keep = keep;
+        f->ctx = ctx;
+        flow(f);
+        ok = f->ok;
+    }
+    if (f && f->d) close_decoder(f->d);
+    if (f) discard(&f->out);
+    mem_free(f);
+    return ok;
+}
+
+// The next rows of a fax. The first call makes room for them.
+static bool fax_rows(Input *s, Changes *c, Bitmap *b, bool aligned, int *count)
+{
+    jmp_buf here;
+    s->d->error = &here;
+    if (setjmp(here)) return false;
+    const size_t words = (size_t)b->stride * (size_t)b->h;
+    if (b->p) memset(b->p, 0, words * sizeof *b->p);
+    else {
+        b->p = array(s->d, words, uint64_t);
+        *c = no_changes(s->d, b->w);
+    }
+    mmr_rows(s, c, *b, aligned, count);
+    return *count == b->h;
+}
+
+#ifndef FAX_PIECE
+#define FAX_PIECE (4 << 20)  // bytes of the rows that are given out together
+#endif
+bool t6_give(Bytes data, int width, int height, bool aligned, bool black, Keeper keep, void *ctx)
+{
+    if (width <= 0 || height <= 0) return false;
+    const size_t bytes = ((size_t)width + 7) / 8, most = FAX_PIECE / bytes + 1;
+    Decoder *d = mem_zero(1, sizeof *d);
+    if (!d) return false;
+    // The work is bounded by the data, in which every step takes a bit.
+    d->space = 768u << 20;
+    d->work = INT64_MAX;
+    Input s = {.d = d, .p = data.data, .left = data.len};
+    Changes line = {0};
+    Bitmap strip = {.w = width, .h = most < (size_t)height ? (int)most : height, .stride = (width - 1) / 64 + 1};
+    Buffer out = {0};
+    bool ok = true;
+    for (int y = 0; ok && y < height; y += strip.h) {
+        if (strip.h > height - y) strip.h = height - y;
+        const size_t len = bytes * (size_t)strip.h;
+        int count = 0;
+        ok = fax_rows(&s, &line, &strip, aligned, &count) && reserve(&out, len, SIZE_MAX);
+        if (!ok) break;
+        pack_rows(strip, black ? 0 : ~UINT64_C(0), out.data);
+        ok = keep(ctx, (Bytes){out.data, len}, &out);
+    }
+    discard(&out);
+    close_decoder(d);
+    return ok;
+}
+
+static bool copy_rows(void *to, Bytes rows, Buffer *memory)
+{
+    Byte **at = to;
+    (void)memory;
+    memcpy(*at, rows.data, rows.len);
+    *at += rows.len;
+    return true;
+}
 
 bool t6_bitmap(Bytes data, int width, int height, bool aligned, bool black, Byte *out)
-{ return picture(data, (Bytes){0}, width, height, aligned ? PLAIN_BYTES : PLAIN, black, out, NULL, NULL); }
+{ return t6_give(data, width, height, aligned, black, copy_rows, &out); }

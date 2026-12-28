@@ -191,7 +191,10 @@ static bool pen_of(const fz_stroke_state *s, double scale, Pen *pen, Dash **dash
     if (!(period > 0 && s->dash_phase >= 0)) return false;
     Dash *d = *dash = mem_new(1, sizeof *d + (size_t)n * sizeof(double));
     if (!d) return false;
-    *d = (Dash){.n = n, .duty = n % 2 ? 0.5 : on / period, .period = n % 2 ? 2 * period : period};
+    *d = (Dash){.n = n,
+                .duty = n % 2 ? 0.5 : on / period,
+                .period = n % 2 ? 2 * period : period,
+                .lengths = (double *)(d + 1)};
     d->phase = fmod(s->dash_phase, d->period);
     for (int i = 0; i < n; ++i) d->lengths[i] = s->dash_list[i];
     pen->dash = d;
@@ -202,11 +205,16 @@ static bool pen_of(const fz_stroke_state *s, double scale, Pen *pen, Dash **dash
 // has to paint it, which it does better with a glyph far larger than any page.
 // On success *m keeps only the whole pixels, because some callers round it
 // down and others cut off the fraction.
+// The library asks nobody between the letters of a text, nor inside a Type 3 glyph.
+static void go_on(fz_context *ctx)
+{
+    if (mem_page_over()) fz_throw(ctx, FZ_ERROR_ABORT, "page given up");
+}
+
 static fz_glyph *picture(fz_context *ctx, fz_font *font, int gid, fz_matrix *m, const fz_matrix *user,
                          const fz_stroke_state *stroke, const fz_irect *scissor)
 {
-    double x = floor(m->e), y = floor(m->f);
-    if (!(fabs(x) < 1e6 && fabs(y) < 1e6 && fz_matrix_max_expansion(*m) < 1 << 15)) return NULL;
+    const double x = floor(m->e), y = floor(m->f);
     Matrix to = {m->a, m->b, m->c, m->d, m->e - x, m->f - y};
     Builder flat = {0};
     Dash *dash = NULL;
@@ -220,7 +228,14 @@ static fz_glyph *picture(fz_context *ctx, fz_font *font, int gid, fz_matrix *m, 
     {
         const double tolerance = 1. / 64;
         Path path = known_outline(ctx, font, gid);
-        bool ok = path.n > 0;
+        const Box window = {scissor->x0 - x, scissor->y0 - y, scissor->x1 - x, scissor->y1 - y};
+        // Miters reach out furthest from a corner, or square ends.
+        const double reach = stroke ? stroke->linewidth * fmax(2, stroke->miterlimit) / 2 : 0;
+        const double pad = stroke ? 1 + reach * fz_matrix_max_expansion(*user) : 0;
+        Box b = outline_box(path, to);
+        b = intersect((Box){b.x0 - pad, b.y0 - pad, b.x1 + pad, b.y1 + pad}, window);
+        const bool seen = path.n && nonempty(b);
+        bool ok = seen && fabs(x) < 1e6 && fabs(y) < 1e6 && fz_matrix_max_expansion(*m) < 1 << 15;
         if (ok && stroke) {
             Matrix pen_m = {user->a, user->b, user->c, user->d, 0, 0}, back;
             Pen pen;
@@ -235,13 +250,13 @@ static fz_glyph *picture(fz_context *ctx, fz_font *font, int gid, fz_matrix *m, 
             ok = ok && stroke_outline(&flat, view_path(&em), pen_m, pen, tolerance);
             clear_path(&em);
         } else if (ok) ok = flatten(&flat, path, to, tolerance);
-        Box b = {1e9, 1e9, -1e9, -1e9};
-        for (int i = 0; i < flat.n; ++i) {
-            Point p = flat.v[i].p;
-            b = (Box){fmin(b.x0, p.x), fmin(b.y0, p.y), fmax(b.x1, p.x), fmax(b.y1, p.y)};
-        }
-        b = intersect(b, (Box){scissor->x0 - x, scissor->y0 - y, scissor->x1 - x, scissor->y1 - y});
-        if (ok && nonempty(b)) {
+        b = intersect(outline_box(view_path(&flat), IDENTITY), window);
+        if (!seen || (ok && !nonempty(b))) {
+            // Without a picture the library would begin anew with the outline.
+            mask = fz_new_pixmap_with_bbox(ctx, NULL, (fz_irect){0, 0, 1, 1}, NULL, 1);
+            fz_clear_pixmap(ctx, mask);
+            m->e = m->f = 0;
+        } else if (ok) {
             fz_irect area = {(int)floor(b.x0), (int)floor(b.y0), (int)ceil(b.x1), (int)ceil(b.y1)};
             im.w = area.x1 - area.x0;
             im.h = area.y1 - area.y0;
@@ -259,6 +274,8 @@ static fz_glyph *picture(fz_context *ctx, fz_font *font, int gid, fz_matrix *m, 
                     Byte *row = mask->samples + (size_t)j * mask->stride;
                     for (int i = 0; i < im.w; ++i) row[i] = (Byte)(255 - from[3 * i]);
                 }
+                m->e = (float)x;
+                m->f = (float)y;
             }
         }
     }
@@ -275,10 +292,7 @@ static fz_glyph *picture(fz_context *ctx, fz_font *font, int gid, fz_matrix *m, 
         fz_report_error(ctx);
         return NULL;
     }
-    if (!mask) return NULL;
-    m->e = (float)x;
-    m->f = (float)y;
-    return fz_new_glyph_from_pixmap(ctx, mask);
+    return mask ? fz_new_glyph_from_pixmap(ctx, mask) : NULL;
 }
 
 STAND_IN float fz_subpixel_adjust(fz_context *ctx, fz_matrix *m, fz_matrix *within, unsigned char *qe,
@@ -300,6 +314,7 @@ STAND_IN fz_glyph *fz_render_glyph(fz_context *ctx, fz_font *font, int gid, fz_m
                                    const fz_irect *scissor, int alpha, int aa)
 {
     (void)alpha;
+    go_on(ctx);
     if (fz_font_ft_face(ctx, font)) return picture(ctx, font, gid, m, NULL, NULL, scissor);
     fz_matrix within;
     unsigned char qe, qf;
@@ -313,6 +328,7 @@ STAND_IN fz_glyph *fz_render_stroked_glyph(fz_context *ctx, fz_font *font, int g
                                            fz_colorspace *model, const fz_stroke_state *stroke, const fz_irect *scissor,
                                            int aa)
 {
+    go_on(ctx);
     if (fz_font_ft_face(ctx, font)) return picture(ctx, font, gid, m, &user, stroke, scissor);
     return fz_render_glyph(ctx, font, gid, m, model, scissor, 1, aa);
 }
@@ -720,19 +736,20 @@ static bool run_finer(fz_context *ctx, pdf_page *page, fz_device *dev, fz_matrix
     fz_var(enough);
     if (memory) {
         size_t used = atomic_load(&memory->used);
-        if (limit - used > MOST) memory->limit = used + MOST;
+        if (used < limit && limit - used > MOST) memory->limit = used + MOST;
         atomic_store(&memory->refused, false);
     }
     fz_try(ctx)
     {
         finer = &cookie;
         cookie.abort = late;
+        mem_tell(&cookie.abort);
         large = fz_new_pixmap(ctx, fz_device_rgb(ctx), n * w, n * h, NULL, 0);
         fz_clear_pixmap_with_value(ctx, large, 255);
         fine = fz_new_draw_device(ctx, fz_identity, large);
         fz_matrix enlarge = {(float)n, 0, 0, (float)n, -(float)n * area.x0, -(float)n * area.y0};
         run_parts(ctx, page, CONTENTS | ANNOTS | WIDGETS, fine, fz_concat(ctm, enlarge), usage, &cookie, NULL);
-        if (late && n > 1) fz_throw(ctx, FZ_ERROR_ABORT, "page takes too long");
+        if (cookie.abort) fz_throw(ctx, FZ_ERROR_ABORT, "page takes too long");
         fz_close_device(ctx, fine);
         small = n > 1 ? fz_new_pixmap(ctx, fz_device_rgb(ctx), w, h, NULL, 0) : fz_keep_pixmap(ctx, large);
         for (int y = 0; n > 1 && y < h; ++y) {
@@ -755,6 +772,7 @@ static bool run_finer(fz_context *ctx, pdf_page *page, fz_device *dev, fz_matrix
     }
     fz_always(ctx)
     {
+        mem_tell(NULL);
         finer = NULL;
         fz_drop_device(ctx, fine);
         fz_drop_pixmap(ctx, large);
@@ -787,14 +805,20 @@ STAND_IN void pdf_run_page_with_usage(fz_context *ctx, pdf_page *page, fz_device
     fz_try(ctx)
     {
         allow(plain_page ? 0 : 4);
+        mem_tell(&stop->abort);
         run_parts(ctx, page, ALL, dev, ctm, usage, stop, n < 2 ? NULL : stop);
-        if (n > 1 && stop->abort) {
+        if (n > 1 && stop->abort && !mem_page_over()) {
             stop->abort = 0;
             // The part drawn so far disappears under the whole.
             if (!run_finer(ctx, page, dev, ctm, usage, area, n)) (void)run_finer(ctx, page, dev, ctm, usage, area, 1);
         }
+        if (stop->abort) fz_throw(ctx, FZ_ERROR_ABORT, "page given up");
     }
-    fz_always(ctx) allow(0);
+    fz_always(ctx)
+    {
+        mem_tell(NULL);
+        allow(0);
+    }
     fz_catch(ctx) fz_rethrow(ctx);
 }
 STAND_IN void pdf_run_page(fz_context *ctx, pdf_page *page, fz_device *dev, fz_matrix ctm, fz_cookie *cookie)
@@ -830,6 +854,7 @@ STAND_IN void pdf_run_annot(fz_context *ctx, pdf_annot *annot, fz_device *dev, f
 STAND_IN void pdf_run_glyph(fz_context *ctx, pdf_document *doc, pdf_obj *resources, fz_buffer *program, fz_device *dev,
                             fz_matrix ctm, void *state, fz_default_colorspaces *defaults, void *fill, void *stroke)
 {
+    go_on(ctx);
     Watch w = {0};
     pdf_processor *proc = pdf_new_run_processor(ctx, doc, dev, ctm, -1, "View", state, defaults, NULL, fill, stroke);
     fz_try(ctx)
@@ -879,11 +904,10 @@ static bool keep_glyph(void *arg, unsigned id, unsigned gid)
     return true;
 }
 
-// How a font calls a glyph, and which character that is.
+// A glyph and the character that its name says it is.
 typedef struct {
-    Bytes name;
     int character;
-    enum { LISTED, CODED, TWIN, VARIANT, NONE } how;
+    enum { LISTED, CODED, VARIANT } how;
     unsigned gid;
 } Called;
 
@@ -896,18 +920,37 @@ typedef struct {
     size_t first, last;
     double down, x, y;
 } Tall;
-// A program as it came out of its stream. Several fonts can share it.
+// The encoding that is built into a program.
+typedef struct {
+    const char *const *base;  // one that everybody knows
+    Bytes name[256];          // in a Type 1 program
+    uint16_t glyph[256];      // in a compact font
+    bool expert;              // the Expert encoding
+    bool strange;
+} Built_in;
+// A font program and what is read from it. Several fonts can share it.
 typedef struct Unpacked {
     struct Unpacked *next;
-    const Byte *place;  // of its dictionary
+    const Byte *place;  // of its dictionary, or its own if it is not in the file
     Bytes raw;
     Buffer data;
     const Shapes *shapes;  // our reading of it, or NULL
+    Charts charts;
+    // From when they are needed
+    Built_in *codes;
+    Buffer calls;  // the characters that its glyphs are called, in their order
+    bool called;
     enum { PACKED, OPEN, DAMAGED } state;
 } Unpacked;
+// Of 256 characters that follow each other
+typedef struct {
+    double *width;  // NULL where all have the usual one
+    Slot **slot;    // NULL where none has been shown
+} Row;
 struct Face {
     Face *next, *alike;  // all, and those in the same bin
     FontCache *owner;
+    Unpacked *source;
     const Shapes *shapes;  // our reading of the program, or NULL
     fz_font *font;         // that of the library, from when it is needed
     Bytes program;
@@ -915,7 +958,6 @@ struct Face {
     bool ready;
     bool cid, vertical, two_bytes, stretch, symbolic, nonsymbolic;
     bool named, differs;  // has a base encoding or /Differences
-    bool expert;          // its program has the Expert encoding
     bool local;           // has a name in GBK, and so has its text
     bool installed;       // comes from this machine, not from the file
     Map cmap, unicode;    // codes to characters, characters to Unicode
@@ -924,20 +966,16 @@ struct Face {
     Matrix font_matrix;
     Buffer to_gid;  // a map from characters to glyphs
     int id, limit;
-    const char *const *base;     // the encoding that /Differences start from
-    Bytes names[256], own[256];  // names in /Differences and in a Type 1 program
-    uint16_t codes[256];         // glyphs in the encoding of a compact font
+    const char *const *base;  // the encoding that /Differences start from
+    Bytes *names;             // of 256 codes in /Differences, or NULL
+    const Built_in *built_in;
     Charts charts;
-    Buffer calls;  // what the font calls its glyphs, once that was needed
-    bool called;
-    // By the high byte of the character, as few of 65536 are ever used: NULL
-    // where all have the usual width, or none has been shown.
-    double usual, *width[256];
-    Slot **slots[256];
+    double usual;      // width
+    Row first, *rows;  // by the high byte of the character. rows is NULL if none is beyond 255
     Tall *tall;  // metrics for vertical writing, the last entry is for all others
     size_t talls;
 };
-enum { THREADS = 32 };
+enum { THREADS = 32, BINS = 4096 };
 struct FontCache {
     fz_context *ctx;
     fz_alloc_context allocator;
@@ -945,9 +983,9 @@ struct FontCache {
     Arena outlines[THREADS];  // the first is the one of the owner
     Stamp *stamps[THREADS];
     Unpacked *unpacked;
-    Face *faces, *bin[256];  // by the last bits of the number of the object
+    Face *faces, *bin[BINS];  // by the last bits of the number of the object
     Installed *installed;
-    int count, maps;
+    int maps;
 };
 
 // The library has not much to do for most documents, so do not wake it early.
@@ -983,12 +1021,20 @@ static bool metric(Obj v, double *out)
 
 static double width(const Face *f, int code)
 {
-    const double *w = f->width[code >> 8];
+    const double *w = code < 256 ? f->first.width : f->rows ? f->rows[code >> 8].width : NULL;
     return w ? w[code & 255] : f->usual;
+}
+static Row *row_of(Face *f, size_t code)
+{
+    if (code < 256) return &f->first;
+    if (!f->rows) f->rows = mem_zero(256, sizeof *f->rows);
+    return f->rows ? f->rows + (code >> 8) : NULL;
 }
 static bool set_width(Face *f, size_t code, double v)
 {
-    double **w = f->width + (code >> 8);
+    Row *row = row_of(f, code);
+    if (!row) return false;
+    double **w = &row->width;
     if (!*w) {
         if (v == f->usual) return true;
         if (!(*w = mem_new(256, sizeof **w))) return false;
@@ -1104,11 +1150,15 @@ static bool tall_metrics(File *file, Obj d, Face *f)
 // length and every sfnt table checksum can be verified independently.
 static bool checked_font(File *f, Obj stream, Buffer *out)
 {
-    if (decode_stream(f, stream, out, 32u << 20)) return out->len != 0;
+    Payload s;
+    if (!stream_open(f, stream, &s)) return false;
+    const bool flate = stream_flate(&s);
+    s.enough = 64u << 20;
+    if (stream_take(f, &s, 0, out, s.enough)) return out->len != 0;
     size_t size;
     Bytes b = bytes(out);
-    if (out->len < 12 || !natural(get(f, stream, "Length1"), 32u << 20, &size) || size != out->len ||
-        !name(get(f, stream, "Filter"), "FlateDecode") || field(stream, "DecodeParms").kind || full(b, 0) != 0x10000)
+    if (!flate || out->len < 12 || !natural(get(f, stream, "Length1"), 32u << 20, &size) || size != out->len ||
+        full(b, 0) != 0x10000)
         return false;
     size_t tables = half(b, 4);
     if (tables > (size - 12) / 16 || tables > 256) return false;
@@ -1136,12 +1186,24 @@ static bool checked_font(File *f, Obj stream, Buffer *out)
     return required == 15;
 }
 
+// A number to another base as PostScript writes it: 8#101.
+static int based_number(Bytes b)
+{
+    char text[32], *end;
+    if (b.len >= sizeof text) return -1;
+    memcpy(text, b.data, b.len);
+    text[b.len] = 0;
+    const long base = strtol(text, &end, 10);
+    if (*end != '#' || base < 2 || base > 36) return -1;
+    const long v = strtol(end + 1, &end, (int)base);
+    return !*end && v >= 0 && v < 256 ? (int)v : -1;
+}
+
 // The encoding of a Type 1 program is an array that the clear part fills with
 // names, one instruction each, or the standard one.
-static void type1_encoding(Face *f)
+static void type1_encoding(Built_in *e, Bytes b)
 {
     static const char key[] = "/Encoding";
-    Bytes b = f->program;
     size_t i = 0;
     for (;; ++i) {
         const Byte *p = i + sizeof key < b.len ? memchr(b.data + i, '/', b.len - i - sizeof key) : NULL;
@@ -1153,76 +1215,79 @@ static void type1_encoding(Face *f)
     Lexer s = lexer(piece(b, i + sizeof key - 1, 65536));
     Obj v = token(&s);
     if (word(v, "StandardEncoding")) {
-        f->base = fz_glyph_name_from_adobe_standard;
+        e->base = fz_glyph_name_from_adobe_standard;
         return;
     }
     if (v.kind == ARRAY) {
-        for (int n = 0; n < 256 && (v = token(&s)).kind == NAME; ++n) f->own[n] = v.raw;
+        for (int n = 0; n < 256 && (v = token(&s)).kind == NAME; ++n) e->name[n] = v.raw;
+        return;
+    }
+    if (v.kind == KEYWORD) {
+        e->strange = true;
         return;
     }
     bool dup = false;
     int code = -1;
     for (int n = 0; n < 8192; ++n) {
         v = token(&s);
+        if (v.kind == KEYWORD && dup && code < 0 && (code = based_number(v.raw)) >= 0) continue;
         if (v.kind <= INVALID || word(v, "def") || word(v, "readonly")) return;
         if (dup && code < 0 && v.kind == NUMBER) {
             code = v.num >= 0 && v.num < 256 ? (int)v.num : -1;
             continue;
         }
-        if (dup && code < 0 && v.kind == KEYWORD && v.raw.len <= 6) {
-            // A number to another base, as in 8#101
-            int base = 0, value = 0;
-            size_t j = 0;
-            for (; j < v.raw.len && digit(v.raw.data[j]); ++j) base = 10 * base + v.raw.data[j] - '0';
-            for (++j; j < v.raw.len && digit(v.raw.data[j]); ++j) value = base * value + v.raw.data[j] - '0';
-            code = base > 1 && value < 256 ? value : -1;
-            continue;
-        }
-        if (dup && code >= 0 && v.kind == NAME) f->own[code] = v.raw;
+        if (dup && code >= 0 && v.kind == NAME) e->name[code] = v.raw;
         dup = word(v, "dup");
         code = -1;
     }
 }
 
-static bool cff_encoding(Face *f, Bytes c)
+static bool cff_encoding(Built_in *e, Bytes c)
 {
     Cff font;
     if (!cff_font(c, &font) || font.keyed) return false;
     if (!font.codes) {
-        f->base = fz_glyph_name_from_adobe_standard;
+        e->base = fz_glyph_name_from_adobe_standard;
         return true;
     }
-    if (font.codes == 1) return f->expert = true;
+    if (font.codes == 1) return e->expert = true;
     size_t at = font.codes;
     unsigned format = byte_at(c, at++), n = byte_at(c, at++), gid = 1;
     if ((format & 127) > 1) return false;
     for (unsigned i = 0; i < n; ++i) {
         unsigned code = byte_at(c, at++), left = format & 127 ? byte_at(c, at++) : 0;
         for (unsigned j = 0; j <= left && code + j < 256; ++j, ++gid)
-            if (gid < font.glyphs) f->codes[code + j] = (uint16_t)gid;
+            if (gid < font.glyphs) e->glyph[code + j] = (uint16_t)gid;
     }
     if (format & 128) {
         n = byte_at(c, at++);
         for (unsigned i = 0; i < n; ++i, at += 3) {
             Wanted w = {half(c, at + 1), 0};
             if (!cff_names(c, &font, wanted, &w)) return false;
-            f->codes[byte_at(c, at)] = (uint16_t)w.gid;
+            e->glyph[byte_at(c, at)] = (uint16_t)w.gid;
         }
     }
     return true;
 }
 
+// Read once for all fonts with this program. False if it has a strange one.
+static bool built_in(Face *f)
+{
+    Unpacked *u = f->source;
+    const Bytes b = f->program;
+    if (!u->codes) {
+        if (!(u->codes = mem_zero(1, sizeof *u->codes))) return false;
+        if (f->kind == TYPE1) type1_encoding(u->codes, b);
+        else u->codes->strange = !cff_encoding(u->codes, f->kind == OPENTYPE ? sfnt_table(b, "CFF ") : b);
+    }
+    f->built_in = u->codes;
+    if (u->codes->base) f->base = u->codes->base;
+    return !u->codes->strange;
+}
+
 // Open the embedded program. Its first bytes tell what it is, whichever key
 // it is stored under.
 enum { ABSENT, BROKEN, OPENED };
-static bool stands_in(Face *f, const Byte *data, int len)
-{
-    f->kind = SUBSTITUTE;
-    f->program = (Bytes){data, (size_t)len};
-    f->shapes = shapes_open(f->owner->outlines, f->program);
-    return f->shapes || library_font(f);
-}
-
 static Obj program_stream(File *file, Obj desc)
 {
     static const char *const keys[] = {"FontFile", "FontFile2", "FontFile3"};
@@ -1242,34 +1307,55 @@ static Program_kind program_kind(Bytes b)
     return tag >> 24 == 1 && b.len > 4 ? CFF : SUBSTITUTE;
 }
 
-static Unpacked *unpacked(FontCache *c, Obj stream)
+static Unpacked *unpacked(FontCache *c, const Byte *place)
 {
     Unpacked *u = c->unpacked;
-    while (u && u->place != stream.raw.data) u = u->next;
+    while (u && u->place != place) u = u->next;
     if (u || !(u = mem_zero(1, sizeof *u))) return u;
-    u->place = stream.raw.data;
+    u->place = place;
     u->next = c->unpacked;
     return c->unpacked = u;
 }
 
-static void read_shapes(Unpacked *u, Arena *arena)
+static void read_program(Unpacked *u, Bytes b, Arena *arena)
 {
-    if (program_kind(bytes(&u->data)) != SUBSTITUTE) u->shapes = shapes_open(arena, bytes(&u->data));
+    const Program_kind kind = program_kind(b);
+    u->state = OPEN;
+    if (kind != SUBSTITUTE) u->shapes = shapes_open(arena, b);
+    if (kind == TRUETYPE || kind == OPENTYPE) u->charts = charts(b, 0);
+}
+
+// A program that is not in the file.
+static bool other_program(Face *f, Bytes b)
+{
+    Unpacked *u = f->source = unpacked(f->owner, b.data);
+    if (!u) return false;
+    if (u->state == PACKED) read_program(u, b, f->owner->outlines);
+    f->program = b;
+    f->charts = u->charts;
+    return (f->shapes = u->shapes) != NULL;
+}
+
+static bool stands_in(Face *f, const Byte *data, int len)
+{
+    f->kind = SUBSTITUTE;
+    return other_program(f, (Bytes){data, (size_t)len}) || library_font(f);
 }
 
 static int program(Face *f, File *file, Obj desc)
 {
     const Obj stream = program_stream(file, desc);
     if (!stream.kind) return ABSENT;
-    Unpacked *u = unpacked(f->owner, stream);
+    Unpacked *u = f->source = unpacked(f->owner, stream.raw.data);
     if (!u) return BROKEN;
     if (u->state == PACKED) {
-        u->state = checked_font(file, stream, &u->data) ? OPEN : DAMAGED;
-        if (u->state == OPEN) read_shapes(u, f->owner->outlines);
+        if (checked_font(file, stream, &u->data)) read_program(u, bytes(&u->data), f->owner->outlines);
+        else u->state = DAMAGED;
     }
     if (u->state == DAMAGED || u->data.len > INT32_MAX) return BROKEN;
     f->program = bytes(&u->data);
     f->shapes = u->shapes;
+    f->charts = u->charts;
     const Program_kind kind = program_kind(f->program);
     if (kind != SUBSTITUTE) f->kind = kind;
     if (f->shapes) return OPENED;
@@ -1289,7 +1375,7 @@ static bool substitute(Face *f, Obj d, unsigned flags, bool described)
 {
     char text[128];
     Obj n = get(f->file, d, "BaseFont");
-    const char *given = n.kind == NAME ? plain_name(n.raw, text) : NULL;
+    const char *given = n.kind == NAME ? plain_name(n.raw, text) : n.kind ? NULL : "";
     if (!given) return false;
     // A name in an East Asian code goes with text in that code, whatever the
     // encoding says. The library knows some of them.
@@ -1310,14 +1396,12 @@ static bool substitute(Face *f, Obj d, unsigned flags, bool described)
         data = pdf_lookup_substitute_font(NULL, (flags & FIXED) != 0, (flags & SERIF) != 0, bold, italic, &len);
         f->stretch = true;
     }
-    if (!data) return false;
-    if (known != given && (!strcmp(known, "Symbol") || !strcmp(known, "ZapfDingbats"))) {
-        // These two have an encoding of their own.
-        f->symbolic = true;
-        f->nonsymbolic = false;
-        if (!cff_encoding(f, (Bytes){data, (size_t)len})) return false;
-    }
-    return stands_in(f, data, len);
+    if (!data || !stands_in(f, data, len)) return false;
+    if (known == given || (strcmp(known, "Symbol") && strcmp(known, "ZapfDingbats"))) return true;
+    // These two have an encoding of their own.
+    f->symbolic = true;
+    f->nonsymbolic = false;
+    return built_in(f);
 }
 
 // The font itself, if the file only names it or brings it damaged and it is installed
@@ -1331,10 +1415,8 @@ static bool installed(Face *f, Obj d)
     const char *known = pdf_clean_font_name(given);
     if (known != given && (!strcmp(known, given) || !strcmp(known, "Symbol") || !strcmp(known, "ZapfDingbats"))) return false;
     const Bytes b = installed_font(&f->owner->installed, given);
-    if (program_kind(b) != TRUETYPE || !(f->shapes = shapes_open(f->owner->outlines, b))) return false;
-    f->program = b;
+    if (program_kind(b) != TRUETYPE || !other_program(f, b)) return false;
     f->kind = TRUETYPE;
-    f->charts = charts(b, 0);
     return f->installed = f->stretch = true;
 }
 
@@ -1347,29 +1429,27 @@ static const char *const *known_encoding(Obj v)
                                           : NULL;
 }
 
+// What does not belong into an encoding counts for nothing. False if it cannot be read.
 static bool encoding(Face *f, File *file, Obj enc)
 {
-    Obj start = enc.kind == DICT ? get(file, enc, "BaseEncoding") : enc;
-    const char *const *base = known_encoding(start);
+    const char *const *base = known_encoding(enc.kind == DICT ? get(file, enc, "BaseEncoding") : enc);
     if (base) {
         f->base = base;
         f->named = true;
-    } else if (enc.kind && enc.kind != DICT && enc.kind != NAME && !word(enc, "null")) return false;
-    Obj changes = enc.kind == DICT ? get(file, enc, "Differences") : (Obj){0};
-    if (!changes.kind) return true;
-    if (changes.kind != ARRAY) return false;
-    f->differs = true;
-    Lexer s = elements(changes);
-    size_t i = 0;
-    for (int n = 0; n < 65536; ++n) {
-        Obj v = resolve(file, object(&s));
-        if (v.kind == END) return true;
-        if (v.kind == NUMBER) {
-            if (!natural(v, 65535, &i)) return false;
-        } else if (v.kind != NAME) return false;
-        else if (i < 256) f->names[i++] = v.raw;
     }
-    return false;
+    Obj changes = enc.kind == DICT ? get(file, enc, "Differences") : (Obj){0};
+    if (enc.kind == INVALID || changes.kind == INVALID) return false;
+    if (changes.kind != ARRAY) return true;
+    if (!(f->names = mem_zero(256, sizeof *f->names))) return false;
+    f->differs = true;
+    size_t i = 0;
+    Lexer s = elements(changes);
+    for (Obj v; (v = resolve(file, object(&s))).kind != END;) {
+        if (v.kind == INVALID) return false;
+        if (v.kind == NUMBER) i = v.num >= 0 && v.num < 256 ? (size_t)v.num : 256;
+        else if (v.kind == NAME && i < 256) f->names[i++] = v.raw;
+    }
+    return true;
 }
 
 // A map of codes in the file. Each that we read ourselves takes a quarter of
@@ -1415,8 +1495,8 @@ static bool collection(Face *f, Obj order)
     const Byte *data = fz_lookup_cjk_font(NULL, known[i].kind, &len, &which);
     const Bytes b = {data, (size_t)len};
     // The fonts of this collection differ only in the glyph that they have for a character.
-    if (data && (!which || sfnt_alike(b, which)) && (f->shapes = shapes_open(f->owner->outlines, b))) {
-        f->charts = charts(b, which);
+    if (data && (!which || sfnt_alike(b, which)) && other_program(f, b)) {
+        if (which) f->charts = charts(b, which);
         f->kind = SUBSTITUTE;
         return true;
     }
@@ -1450,12 +1530,39 @@ static Obj descendant(File *file, Obj d)
     return kin.kind == ARRAY ? resolve(file, item(kin, 0)) : kin;
 }
 
+// ISO 32000-1, 9.7.4.2. A compact font can have its own characters. They count
+// unless the font calls itself one of type 2, whose characters go through a map.
+static bool to_glyphs(Face *f, File *file, Obj c)
+{
+    const bool second = name(get(file, c, "Subtype"), "CIDFontType2");
+    const Obj given = get(file, c, "CIDToGIDMap");
+    const Bytes table = f->kind == OPENTYPE ? sfnt_table(f->program, "CFF ") : f->program;
+    Cff font = {0};
+    if ((f->kind == OPENTYPE || f->kind == CFF) && !cff_font(table, &font)) return false;
+    if (given.kind == DICT && (second || !font.keyed)) {
+        // One that cannot be read counts as none.
+        (void)decode_stream(file, given, &f->to_gid, 1u << 20);
+        if (f->to_gid.len < 2) discard(&f->to_gid);
+        return true;
+    }
+    // Our reading and that of the library take characters for a bare font, and count glyphs in this wrapping.
+    if (second || !font.keyed || f->kind != OPENTYPE) return true;
+    uint16_t *map = mem_zero(65536, sizeof *map);
+    bool ok = map && cff_names(table, &font, keep_glyph, map) && reserve(&f->to_gid, 2 * 65536, 1u << 20);
+    for (int i = 0; ok && i < 65536; ++i) {
+        f->to_gid.data[f->to_gid.len++] = (Byte)(map[i] >> 8);
+        f->to_gid.data[f->to_gid.len++] = (Byte)map[i];
+    }
+    mem_free(map);
+    return ok;
+}
+
 static bool composite(Face *f, File *file, Obj d)
 {
     Obj c = descendant(file, d);
     if (c.kind != DICT || !code_map(f, get(file, d, "Encoding"))) return false;
     f->cid = true;
-    Obj desc = get(file, c, "FontDescriptor"), to_gid = get(file, c, "CIDToGIDMap");
+    Obj desc = get(file, c, "FontDescriptor");
     int state = program(f, file, desc);
     if (state == ABSENT && collection(f, get(file, get(file, c, "CIDSystemInfo"), "Ordering"))) state = OPENED;
     else if (state != OPENED && f->two_bytes && installed(f, c)) {
@@ -1467,30 +1574,7 @@ static bool composite(Face *f, File *file, Obj d)
     }
     if (state == BROKEN || (state == ABSENT && !readable(f, d, c))) return false;
     if (f->kind == SUBSTITUTE) return widths(file, c, f) && (!f->vertical || tall_metrics(file, c, f));
-    if (to_gid.kind == DICT) {
-        if (!decode_stream(file, to_gid, &f->to_gid, 1u << 20) || f->to_gid.len < 2) return false;
-    } else if (to_gid.kind && !name(to_gid, "Identity") && !word(to_gid, "null")) return false;
-    else if (f->kind == OPENTYPE) {
-        // A bare compact font takes characters. In this wrapping the library
-        // counts glyphs, so go through the character set of the font.
-        Bytes table = sfnt_table(f->program, "CFF ");
-        Cff font;
-        if (!cff_font(table, &font)) return false;
-        if (font.keyed) {
-            uint16_t *map = mem_zero(65536, sizeof *map);
-            if (!map) return false;
-            bool ok = cff_names(table, &font, keep_glyph, map);
-            ok = ok && reserve(&f->to_gid, 2 * 65536, 1u << 20);
-            for (int i = 0; ok && i < 65536; ++i) {
-                f->to_gid.data[2 * i] = (Byte)(map[i] >> 8);
-                f->to_gid.data[2 * i + 1] = (Byte)map[i];
-                f->to_gid.len += 2;
-            }
-            mem_free(map);
-            if (!ok) return false;
-        }
-    }
-    return widths(file, c, f) && (!f->vertical || tall_metrics(file, c, f));
+    return to_glyphs(f, file, c) && widths(file, c, f) && (!f->vertical || tall_metrics(file, c, f));
 }
 
 // Old Chinese programs name a font in the coding of its text, which is GBK
@@ -1525,20 +1609,12 @@ static bool simple(Face *f, File *file, Obj d)
         f->base = fz_glyph_name_from_adobe_standard;
         return encoding(f, file, enc) && substitute(f, d, flags, desc.kind == DICT) && widths(file, d, f);
     }
-    const Bytes b = f->program;
-    switch (f->kind) {
-    case TYPE1: type1_encoding(f); break;
-    case CFF:
-        if (!cff_encoding(f, b)) return false;
-        break;
-    case OPENTYPE:
-        if (!cff_encoding(f, sfnt_table(b, "CFF "))) return false;
-        f->charts = charts(b, 0);
-        break;
-    case TRUETYPE: f->charts = charts(b, 0); break;
-    case SUBSTITUTE: break;
-    }
-    return encoding(f, file, enc) && widths(file, d, f);
+    if (f->kind != TRUETYPE && f->kind != SUBSTITUTE && !built_in(f)) return false;
+    if (!encoding(f, file, enc)) return false;
+    // ISO 32000-1, 9.6.6.4. Without an encoding the codes can also be those of the Macintosh.
+    if (f->kind == TRUETYPE && f->nonsymbolic && !f->base && (enc.kind || f->charts.unicode.text.len))
+        f->base = fz_glyph_name_from_adobe_standard;
+    return widths(file, d, f);
 }
 
 static bool load(Face *f, File *file, Obj d)
@@ -1558,9 +1634,9 @@ static bool load(Face *f, File *file, Obj d)
     if (name(type, "Type0")) return composite(f, file, d);
     if (!name(type, "Type3")) return simple(f, file, d);
     Obj procedures = get(file, d, "CharProcs"), enc = get(file, d, "Encoding");
-    if (procedures.kind != DICT || enc.kind != DICT || !encoding(f, file, enc) || !field(d, "Widths").kind ||
-        !field(d, "FontMatrix").kind || !read_matrix(get(file, d, "FontMatrix"), &f->font_matrix) ||
-        !widths(file, d, f))
+    if (!enc.kind) f->base = fz_glyph_name_from_adobe_standard;
+    if (procedures.kind != DICT || !encoding(f, file, enc) || !field(d, "FontMatrix").kind ||
+        !read_matrix(get(file, d, "FontMatrix"), &f->font_matrix) || !widths(file, d, f))
         return false;
     f->resources = get(file, d, "Resources");
     f->procedures = procedures;
@@ -1569,25 +1645,25 @@ static bool load(Face *f, File *file, Obj d)
 
 static Face *find_face(FontCache **cache, File *file, Obj key)
 {
+    static const Built_in nothing;
     FontCache *c = *cache;
     if (!c) {
         c = mem_zero(1, sizeof *c);
         if (!c) return NULL;
         *cache = c;
     }
-    Face **bin = c->bin + ((unsigned)key.id & 255);
+    Face **bin = c->bin + (unsigned)key.id % BINS;
     for (Face *f = *bin; f; f = f->alike)
         if (f->id == key.id) return f->ready ? f : NULL;
-    if (c->count >= 4096) return NULL;
     Face *f = mem_zero(1, sizeof *f);
     if (!f) return NULL;
-    ++c->count;
     f->owner = c;
     f->next = c->faces;
     c->faces = f;
     f->alike = *bin;
     *bin = f;
     f->id = key.id;
+    f->built_in = &nothing;
     f->ready = load(f, file, key);
     return f->ready ? f : NULL;
 }
@@ -1597,65 +1673,84 @@ Face *font_find(FontCache **cache, File *file, Obj key)
 
 Face *font_default(FontCache **cache, File *file) { return find_face(cache, file, (Obj){0}); }
 
-// The character that a name in a font stands for: Adobe Glyph List
-// Specification, section 2. What comes after a dot tells a variant from it.
-static bool call(void *arg, Bytes name, unsigned gid)
+// The character that a name stands for: Adobe Glyph List Specification, section 2. 0 if it is none, or more than one.
+static int character_of(const char *text)
 {
-    Called c = {name, 0, LISTED, gid};
-    const Byte *dot = name.len > 1 ? memchr(name.data + 1, '.', name.len - 1) : NULL;
-    size_t n = dot ? (size_t)(dot - name.data) : name.len;
-    char text[64];
-    if (n && n < sizeof text) {
-        memcpy(text, name.data, n);
-        text[n] = 0;
-        c.character = fz_unicode_from_glyph_name_strict(text);
-        const char *code = c.character > 0                      ? ""
-                           : !strncmp(text, "uni", 3) && n == 7 ? text + 3
-                           : *text == 'u' && n >= 5 && n <= 7   ? text + 1
-                                                                : "";
-        if (*code && strspn(code, "0123456789ABCDEF") == strlen(code)) {
-            c.character = (int)strtol(code, NULL, 16);
-            c.how = CODED;
-        }
-        if (dot) c.how = VARIANT;
-    }
-    return append(arg, &c, sizeof c, 4u << 20);
+    const int listed = fz_unicode_from_glyph_name_strict(text);
+    const size_t n = strlen(text);
+    const char *code = listed > 0                           ? ""
+                       : !strncmp(text, "uni", 3) && n == 7 ? text + 3
+                       : *text == 'u' && n >= 5 && n <= 7   ? text + 1
+                                                            : "";
+    if (!*code || strspn(code, "0123456789ABCDEF") != strlen(code)) return listed > 0 ? listed : 0;
+    return (int)strtol(code, NULL, 16);
 }
 
-// Two characters that look alike have one name in many fonts.
+// What comes after a dot in the name of a glyph tells a variant from the character itself.
+static bool call(void *arg, Bytes name, unsigned gid)
+{
+    const Byte *dot = name.len > 1 ? memchr(name.data + 1, '.', name.len - 1) : NULL;
+    const size_t n = dot ? (size_t)(dot - name.data) : name.len;
+    char text[64];
+    if (!n || n >= sizeof text) return true;
+    memcpy(text, name.data, n);
+    text[n] = 0;
+    Called c = {character_of(text), dot ? VARIANT : fz_unicode_from_glyph_name_strict(text) > 0 ? LISTED : CODED, gid};
+    return !c.character || append(arg, &c, sizeof c, 1u << 20);
+}
+
+static int in_order(const void *one, const void *other)
+{
+    const Called *a = one, *b = other;
+    if (a->character != b->character) return a->character < b->character ? -1 : 1;
+    if (a->how != b->how) return a->how < b->how ? -1 : 1;
+    return a->gid < b->gid ? -1 : a->gid > b->gid;
+}
+
+// The best glyph that the program calls this character, or NULL.
+static const Called *best_called(const Unpacked *u, int character)
+{
+    const Called *c = (const Called *)(const void *)u->calls.data;
+    size_t low = 0, high = u->calls.len / sizeof *c;
+    const size_t n = high;
+    while (low < high) {
+        const size_t middle = low + (high - low) / 2;
+        if (c[middle].character < character) low = middle + 1;
+        else high = middle;
+    }
+    return low < n && c[low].character == character ? c + low : NULL;
+}
+
+// Characters that look alike have one name in many fonts.
+static const uint16_t twins[][2] = {{0xa0, 0x20},     {0xad, 0x2d},   {0x2206, 0x394}, {0x2126, 0x3a9},
+                                    {0x2215, 0x2044}, {0x2c9, 0xaf},  {0x3bc, 0xb5},   {0x2219, 0xb7},
+                                    {0x21a, 0x162},   {0x21b, 0x163}, {0x22ef, 0x2026}};
 static int twin(int c)
 {
-    static const uint16_t pairs[][2] = {{0xa0, 0x20},     {0xad, 0x2d},   {0x2206, 0x394}, {0x2126, 0x3a9},
-                                        {0x2215, 0x2044}, {0x2c9, 0xaf},  {0x3bc, 0xb5},   {0x2219, 0xb7},
-                                        {0x21a, 0x162},   {0x21b, 0x163}, {0x22ef, 0x2026}};
-    for (size_t i = 0; i < sizeof pairs / sizeof *pairs; ++i)
-        if (c == pairs[i][0]) return pairs[i][1];
+    for (size_t i = 0; i < sizeof twins / sizeof *twins; ++i)
+        if (c == twins[i][0]) return twins[i][1];
     return c;
 }
 
 // The glyph of a character that the font may call something else.
-static int called(Face *f, const char *text, int character)
+static int called(Face *f, int character)
 {
-    if (!f->called) {
-        f->called = true;
-        if (!shapes_names(f->shapes, call, &f->calls)) f->calls.len = 0;
+    Unpacked *u = f->source;
+    if (!u->called) {
+        u->called = true;
+        if (!shapes_names(f->shapes, call, &u->calls)) u->calls.len = 0;
+        if (u->calls.len) qsort(u->calls.data, u->calls.len / sizeof(Called), sizeof(Called), in_order);
     }
-    const Called *c = (const Called *)(const void *)f->calls.data;
-    size_t len = text ? strlen(text) : 0;
-    unsigned gid = 0, best = NONE;
-    for (size_t n = f->calls.len / sizeof *c; n--; ++c) {
-        if (text && c->name.len == len && !memcmp(c->name.data, text, len)) return (int)c->gid;
-        if (c->character <= 0) continue;
-        unsigned how = c->character == character                                   ? c->how
-                       : c->how < VARIANT && twin(c->character) == twin(character) ? TWIN
-                                                                                   : NONE;
-        // A font with a map says itself what else there is.
-        if (how < best && (how <= CODED || !f->charts.unicode.text.len)) {
-            best = how;
-            gid = c->gid;
-        }
-    }
-    return (int)gid;
+    if (character <= 0) return 0;
+    const Called *own = best_called(u, character);
+    if (own && own->how != VARIANT) return (int)own->gid;
+    // A font with a map says itself what else there is.
+    if (f->charts.unicode.text.len) return 0;
+    const int base = twin(character);
+    const Called *other = base != character ? best_called(u, base) : NULL;
+    for (size_t i = 0; (!other || other->how == VARIANT) && i < sizeof twins / sizeof *twins; ++i)
+        if (twins[i][1] == base && twins[i][0] != character) other = best_called(u, twins[i][0]);
+    return (int)(other && other->how != VARIANT ? other->gid : own ? own->gid : 0);
 }
 
 static int by_name(Face *f, const char *text)
@@ -1665,17 +1760,17 @@ static int by_name(Face *f, const char *text)
     int gid = shapes_named(f->shapes, text);
     if (gid > 0) return gid;
     const int c = fz_unicode_from_glyph_name(text);
-    gid = called(f, text, c);
+    gid = called(f, c);
     if (gid <= 0) gid = chart(&f->charts.unicode, (uint32_t)twin(c));
     if (gid <= 0 && c > 0 && c < 256) gid = chart(&f->charts.unicode, (uint32_t)(SYMBOLS + c));
-    if (gid <= 0 && c > 0 && c < 256) gid = called(f, NULL, SYMBOLS + c);
+    if (gid <= 0 && c > 0 && c < 256) gid = called(f, SYMBOLS + c);
     return gid > 0 ? gid : 0;
 }
 
 static int by_character(Face *f, int c)
 {
     if (!f->shapes) return library_font(f) ? fz_encode_character(f->owner->ctx, f->font, c) : 0;
-    if (!f->charts.unicode.text.len) return called(f, NULL, c);
+    if (!f->charts.unicode.text.len) return called(f, c);
     int gid = chart(&f->charts.unicode, (uint32_t)c);
     return gid > 0 ? gid : 0;
 }
@@ -1687,13 +1782,29 @@ static bool unmarked(const char *text)
            !strcmp(text, "nonbreakingspace") || !strcmp(text, "uni00A0");
 }
 
+// MacRomanEncoding, with the characters that it leaves out: ISO 32000-1, table 115.
+static const char *roman_name(int code)
+{
+    static const struct {
+        Byte code;
+        char name[13];
+    } more[] = {{173, "notequal"},   {176, "infinity"}, {178, "lessequal"}, {179, "greaterequal"}, {182, "partialdiff"},
+                {183, "summation"},  {184, "product"},  {185, "pi"},        {186, "integral"},     {189, "Omega"},
+                {195, "radical"},    {197, "approxequal"}, {198, "Delta"},  {215, "lozenge"},      {240, "apple"}};
+    const char *known = fz_glyph_name_from_mac_roman[code];
+    for (size_t i = 0; !known && i < sizeof more / sizeof *more; ++i)
+        if (more[i].code == code) known = more[i].name;
+    return known;
+}
+
 static int roman_code(const char *text)
 {
+    enum { EURO = 219 };  // in the place of the currency sign
     for (int i = 0; i < 256; ++i) {
-        const char *s = fz_glyph_name_from_mac_roman[i];
+        const char *s = roman_name(i);
         if (s && !strcmp(s, text)) return i;
     }
-    return -1;
+    return strcmp(text, "Euro") ? -1 : EURO;
 }
 
 static int by_symbol(const Face *f, unsigned code)
@@ -1705,35 +1816,52 @@ static int by_symbol(const Face *f, unsigned code)
     return gid;
 }
 
-// ISO 32000-1, 9.6.6.4. The encoding counts if it is one of the two for text
-// or the font says that it is not a symbol font. Then a character is found by
-// its Unicode or its Macintosh code. Otherwise the codes are those of the font.
+// ISO 32000-1, 9.6.6.4. A name stands for a character or, in a font that has no
+// map of those, for a code of the Macintosh, or the font itself calls a glyph so.
+static int named_glyph(Face *f, const char *text)
+{
+    const Charts *m = &f->charts;
+    const bool coded = !m->unicode.text.len;
+    const int roman = roman_code(text), character = character_of(text);
+    int gid = -1;
+    if (coded && roman >= 0) gid = chart(&m->roman, (unsigned)roman);
+    if (!coded && character) gid = chart(&m->unicode, (unsigned)character);
+    if (gid <= 0 && f->shapes) gid = shapes_named(f->shapes, text);
+    if (gid > 0) return gid;
+    // From here on the names are not quite right, or the font lacks the character.
+    const int guess = fz_unicode_from_glyph_name(text);
+    if (guess > 0) gid = chart(&m->unicode, (unsigned)guess);
+    if (gid <= 0 && roman >= 0) gid = chart(&m->roman, (unsigned)roman);
+    if (gid <= 0) gid = by_name(f, text);
+    // A common subset naming convention uses the original glyph
+    // index in /gNNN, even when the post name table was omitted.
+    if (gid <= 0 && text[0] == 'g' && digit((Byte)text[1]) && strlen(text) <= 6) {
+        char *end;
+        long n = strtol(text + 1, &end, 10);
+        if (!*end && n < glyph_count(f)) gid = (int)n;
+    }
+    return gid;
+}
+
+// The encoding counts if it is one of the two for text or the font says that it is
+// not a symbol font. Otherwise the codes are those of the font.
 static int truetype_glyph(Face *f, int code, const char *text)
 {
     const Charts *m = &f->charts;
-    bool differs = f->names[code].len != 0;
-    int own = by_symbol(f, (unsigned)code), gid = -1;
+    const bool differs = f->names && f->names[code].len;
+    const int gid = text ? named_glyph(f, text) : -1, direct = chart(&m->unicode, (unsigned)code);
+    int own = by_symbol(f, (unsigned)code);
     if (own < 0) own = chart(&m->roman, (unsigned)code);
-    if (text) {
-        int unicode = fz_unicode_from_glyph_name_strict(text);
-        if (unicode <= 0) unicode = fz_unicode_from_glyph_name(text);
-        if (unicode > 0) gid = chart(&m->unicode, (uint32_t)unicode);
-        int roman = gid <= 0 && m->roman.text.len ? roman_code(text) : -1;
-        if (roman >= 0) gid = chart(&m->roman, (unsigned)roman);
-        if (gid <= 0) gid = by_name(f, text);
-        // A common subset naming convention uses the original glyph
-        // index in /gNNN, even when the post name table was omitted.
-        if (gid <= 0 && text[0] == 'g' && digit((Byte)text[1]) && strlen(text) <= 6) {
-            char *end;
-            long n = strtol(text + 1, &end, 10);
-            if (!*end && n < glyph_count(f)) gid = (int)n;
-        }
+    const bool text_font = f->nonsymbolic || (f->named && !differs) || !f->symbolic;
+    if (text_font && text) {
+        if (gid > 0) return gid;
+        // The font has no such character. Only a name that nobody knows may mean the code.
+        if (m->unicode.text.len && character_of(text)) return -1;
+        return direct > 0 ? direct : own;
     }
-    bool text_font = f->nonsymbolic || (f->named && !differs) || !f->symbolic;
-    if (text_font && text) return gid > 0 ? gid : own;
     if (own >= 0) return own;
     if (gid > 0) return gid;
-    if (m->unicode.text.len) return chart(&m->unicode, (unsigned)code);
+    if (m->unicode.text.len) return direct;
     return !m->any && code < glyph_count(f) ? code : -1;
 }
 
@@ -1742,8 +1870,12 @@ static int truetype_glyph(Face *f, int code, const char *text)
 static int simple_glyph(Face *f, int code, bool *blank)
 {
     char buffer[128];
-    const char *text = f->names[code].len ? plain_name(f->names[code], buffer) : f->base ? f->base[code] : NULL;
+    const bool given = f->names && f->names[code].len > 1;
+    const char *text = given ? plain_name(f->names[code], buffer) : NULL;
+    if (given && !text) text = "?";  // too long for the name of any glyph
+    if (!text && f->base) text = f->base[code];
     if (f->kind == TRUETYPE) {
+        if (!text && f->base == fz_glyph_name_from_mac_roman) text = roman_name(code);
         *blank = text ? unmarked(text) : code == 32 || code == 160;
         return truetype_glyph(f, code, text);
     }
@@ -1751,12 +1883,13 @@ static int simple_glyph(Face *f, int code, bool *blank)
     *blank = unmarked(text);
     // The encoding of the program holds for a code without a name, and for
     // a name that the program does not have.
-    if (!gid && f->own[code].len && (text = plain_name(f->own[code], buffer))) {
+    const Built_in *own = f->built_in;
+    if (!gid && own->name[code].len && (text = plain_name(own->name[code], buffer))) {
         gid = by_name(f, text);
         *blank = unmarked(text);
     }
-    if (!gid) gid = f->codes[code];
-    if (!gid && f->expert && !text) {
+    if (!gid) gid = own->glyph[code];
+    if (!gid && own->expert && !text) {
         // The small capitals and the old style digits are where the Macintosh
         // has them. The other characters are rare, and we do not know them.
         if (!digit((Byte)code) && (code < 'a' || code > 'z')) return -2;
@@ -1782,10 +1915,9 @@ static int composite_glyph(Face *f, int cid, bool *blank)
 static bool procedure(Face *f, int code, Glyph *glyph)
 {
     double way = 1000 * width(f, code);
-    if (isnan(way)) return false;
-    *glyph = (Glyph){.advance = way * f->font_matrix.a};
+    *glyph = (Glyph){.advance = isnan(way) ? 0 : way * f->font_matrix.a};
     char text[64];
-    Bytes known = f->names[code];
+    Bytes known = f->names ? f->names[code] : (Bytes){0};
     if (!known.len && f->base && f->base[code]) {
         int n = snprintf(text, sizeof text, "/%s", f->base[code]);
         known = (Bytes){(const Byte *)text, (size_t)n};
@@ -1793,13 +1925,21 @@ static bool procedure(Face *f, int code, Glyph *glyph)
     Obj v = known.len ? named_field(f->procedures, (Obj){.raw = known, .kind = NAME}) : (Obj){0};
     v = resolve(f->file, v);
     if (!v.kind || word(v, "null")) return true;
+    if (v.kind != DICT || !v.id) return false;
     Buffer data = {0};
-    bool ok = v.kind == DICT && v.id && decode_stream(f->file, v, &data, 1u << 20);
+    // One that is too long to look at is no mere outline.
+    const bool whole = decode_stream(f->file, v, &data, 1u << 20);
     Lexer words = lexer(bytes(&data));
-    if (ok && token(&words).kind && !type3_outline(bytes(&data), f->font_matrix, way, f->owner->outlines, glyph))
+    const Obj first = token(&words);
+    if (isnan(way) && first.kind == NUMBER) {
+        // The font does not say how wide its glyphs are, so each has to.
+        way = first.num;
+        glyph->advance = way * f->font_matrix.a;
+    }
+    if (!whole || (first.kind && !type3_outline(bytes(&data), f->font_matrix, way, f->owner->outlines, glyph)))
         glyph->procedure = v;
     discard(&data);
-    return ok;
+    return true;
 }
 
 // By the library: for a program or a glyph that we do not read ourselves.
@@ -1847,10 +1987,10 @@ static bool outline(Face *f, int code, int found, bool blank, int thread, Glyph 
     else if (f->stretch && way > 0 && own > (f->cid || f->installed ? way : 0))
         for (int i = 0; i < path.n; ++i) path.v[i].p.x *= way / own;
     // An embedded font shows its own glyph for a missing character, mostly
-    // a box. We leave that to the library for a space, for a font that stands
+    // a box. We leave that to the library for a font that stands
     // in for another, and for one of this machine whatever it shows.
     const bool missing = found < 0 || (f->installed && !found);
-    const bool other = f->installed ? path.n || !blank : path.n && (blank || f->kind == SUBSTITUTE);
+    const bool other = f->installed ? path.n || !blank : path.n && f->kind == SUBSTITUTE;
     ok = ok && found != -2 && !(missing && other) && freeze(&path, f->owner->outlines + thread, &glyph->path);
     clear_path(&path);
     if (!ok) return false;
@@ -1871,9 +2011,9 @@ Matrix font_space(const Face *f) { return f->font_matrix; }
 
 static Slot *slot_of(Face *f, int code)
 {
-    Slot ***part = f->slots + (code >> 8);
-    if (!*part && !(*part = mem_zero(256, sizeof **part))) return NULL;
-    Slot **s = *part + (code & 255);
+    Row *row = row_of(f, (size_t)code);
+    if (!row || (!row->slot && !(row->slot = mem_zero(256, sizeof *row->slot)))) return NULL;
+    Slot **s = row->slot + (code & 255);
     if (!*s && (*s = take(f->owner->outlines, 1, sizeof **s))) **s = (Slot){0};
     return *s;
 }
@@ -1998,7 +2138,7 @@ static void gather(const Coming *a, bool mapped)
             const Obj v = token(&s);
             if (v.kind == INVALID) break;
             if (v.kind == STRING && font < a->fonts && a->codes[font] && (a->kind[font] == MAPPED) == mapped &&
-                (!mapped || a->face[font]) && unquote(v, &text, 1u << 20))
+                (!mapped || a->face[font]) && unquote(v, &text, v.raw.len))
                 note_characters(a, font, bytes(&text));
         } else ++s.p;
     }
@@ -2012,10 +2152,9 @@ static bool coming_fonts(void *context, int task, int thread)
     if (thread >= THREADS) return true;
     for (int i; (i = atomic_fetch_add(&a->next, 1)) < a->programs;) {
         Unpacked *u = a->program[i];
-        if (flate(u->raw, &u->data, 32u << 20, NULL) && u->data.len) {
-            u->state = OPEN;
-            read_shapes(u, a->cache->outlines + thread);
-        } else discard(&u->data);
+        if (flate(u->raw, &u->data, 32u << 20, NULL) && u->data.len)
+            read_program(u, bytes(&u->data), a->cache->outlines + thread);
+        else discard(&u->data);
     }
     return true;
 }
@@ -2056,7 +2195,7 @@ static void ask_letters(Coming *a, Face *f, int font)
 
 bool font_known(const FontCache *c, Obj key)
 {
-    const Face *f = c ? c->bin[(unsigned)key.id & 255] : NULL;
+    const Face *f = c ? c->bin[(unsigned)key.id % BINS] : NULL;
     while (f && f->id != key.id) f = f->alike;
     return f;
 }
@@ -2080,9 +2219,12 @@ void fonts_ahead(FontCache **cache, File *file, const Selected *font, int count,
         if (font_known(c, d)) continue;
         const Obj stream = program_stream(file, get(file, composed ? descendant(file, d) : d, "FontDescriptor"));
         Payload packing;
-        Unpacked *u = stream.kind == DICT ? unpacked(c, stream) : NULL;
-        if (!u || u->state != PACKED || u->raw.data || !stream_open(file, stream, &packing) || !stream_flate(&packing))
+        Unpacked *u = stream.kind == DICT ? unpacked(c, stream.raw.data) : NULL;
+        if (!u || u->state != PACKED || u->raw.data || !stream_open(file, stream, &packing)) continue;
+        if (!stream_flate(&packing) || packing.own.data) {
+            stream_close(&packing);
             continue;
+        }
         u->raw = packing.data;
         int at = a.programs++;
         for (; at && a.program[at - 1]->raw.len < u->raw.len; --at) a.program[at] = a.program[at - 1];
@@ -2126,13 +2268,15 @@ void font_drop(FontCache *c)
         map_drop(&f->cmap, c->ctx);
         map_drop(&f->unicode, c->ctx);
         if (f->font) fz_drop_font(c->ctx, f->font);
-        discard(&f->calls);
         discard(&f->to_gid);
         mem_free(f->tall);
-        for (int i = 0; i < 256; ++i) {
-            mem_free(f->slots[i]);
-            mem_free(f->width[i]);
+        mem_free(f->names);
+        for (int i = -1; i < (f->rows ? 256 : 0); ++i) {
+            const Row *row = i < 0 ? &f->first : f->rows + i;
+            mem_free(row->slot);
+            mem_free(row->width);
         }
+        mem_free(f->rows);
         mem_free(f);
     }
     for (int i = 0; i < THREADS; ++i) {
@@ -2142,6 +2286,8 @@ void font_drop(FontCache *c)
     while (c->unpacked) {
         Unpacked *u = c->unpacked;
         c->unpacked = u->next;
+        mem_free(u->codes);
+        discard(&u->calls);
         discard(&u->data);
         mem_free(u);
     }

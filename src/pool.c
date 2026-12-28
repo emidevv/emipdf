@@ -54,6 +54,8 @@ struct Pool {
     int idle;
     Ticket *head[2], *tail[2];
     pthread_t owner;
+    double begun[3];  // the clocks when the page began
+    double patience;  // with it, in seconds
     Keepsake kept[KEEPSAKES];
     Worker w[MAX_THREADS - 1];
 };
@@ -105,7 +107,7 @@ static void help(Pool *p, int slot)
     while (!atomic_load_explicit(&p->failed, memory_order_relaxed)) {
         int i = atomic_fetch_add_explicit(&p->cursor, 1, memory_order_relaxed);
         if (i >= p->tasks) break;
-        if (!p->job(p->ctx, i, slot)) atomic_store_explicit(&p->failed, true, memory_order_relaxed);
+        if (!p->job(p->ctx, i, slot) || mem_page_over()) atomic_store_explicit(&p->failed, true, memory_order_relaxed);
         if (late && p->tasks - i > p->total && clock_ns() > late) {
             late = 0;
             atomic_fetch_or(&p->gate, ALL);
@@ -226,7 +228,7 @@ static void *first_main(void *arg)
 {
     Worker *w = arg;
     Pool *p = w->pool;
-    while (p->made < p->total - 1 && start(p->w + p->made, worker_main)) ++p->made;
+    while (p->made < p->total - 1 && !atomic_load(&p->stop) && start(p->w + p->made, worker_main)) ++p->made;
     return worker_main(arg);
 }
 
@@ -278,13 +280,15 @@ int pool_threads(const Pool *p) { return p ? p->total : 1; }
 bool parallel(Pool *p, int count, Job job, void *ctx)
 {
     if (count < 0 || count > 1000000000) return false;
-    if (count > 1 && p && !p->quiet && pthread_equal(p->owner, pthread_self()) && pause_brief(p)) {
-        bool ok = parallel(p, count, job, ctx);
-        return begin_brief(p) && ok;
+    if (count > 1 && p && !p->quiet && pthread_equal(p->owner, pthread_self()) && p->brief) {
+        const Streaming kind = pause_stream(p);
+        const bool ok = parallel(p, count, job, ctx);
+        resume_stream(p, kind);
+        return ok;
     }
     if (!p || p->total == 1 || count <= 1 || p->stream || p->busy || p->quiet) {
         for (int i = 0; i < count; ++i)
-            if (!job(ctx, i, 0)) return false;
+            if (!job(ctx, i, 0) || mem_page_over()) return false;
         return true;
     }
     p->busy = true;  // what a job asks for in its turn it does itself
@@ -297,6 +301,39 @@ bool parallel(Pool *p, int count, Job job, void *ctx)
     close_gate(p);
     p->busy = false;
     return !atomic_load(&p->failed);
+}
+
+// Processor time does not depend on what else the machine is doing, but the owner can also wait for the
+// others to do the work.
+static double spent(const Pool *p, int i)
+{
+    static const clockid_t clocks[] = {CLOCK_MONOTONIC, CLOCK_THREAD_CPUTIME_ID, CLOCK_PROCESS_CPUTIME_ID};
+    struct timespec t;
+    return clock_gettime(clocks[i], &t) ? 0 : t.tv_sec + t.tv_nsec * 1e-9 - p->begun[i];
+}
+
+void pool_begin_page(Pool *p)
+{
+    for (int i = 0; p && i < 3; ++i) p->begun[i] = 0, p->begun[i] = spent(p, i);
+    pool_patience(p, 0);
+}
+
+double pool_clock(const Pool *p) { return p ? spent(p, 0) : 0; }
+void pool_excuse(Pool *p, double seconds)
+{
+    if (p) p->begun[0] += seconds;
+}
+
+void pool_patience(Pool *p, double seconds)
+{
+    if (p) p->patience = seconds;
+}
+
+bool pool_weary(const Pool *p)
+{
+    if (!p || !pthread_equal(p->owner, pthread_self())) return false;
+    const double t = pool_clock(p) - p->patience;
+    return mem_page_over() || (t > 5 && (spent(p, 1) > 5 || (t > 8 && spent(p, 2) > 8)));
 }
 
 bool pool_mine(const Pool *p) { return p && pthread_equal(p->owner, pthread_self()) && !p->busy; }
@@ -320,12 +357,17 @@ static bool open_stream(Pool *p, bool brief)
 bool begin_stream(Pool *p) { return open_stream(p, false); }
 bool begin_brief(Pool *p) { return open_stream(p, true); }
 
-bool pause_brief(Pool *p)
+Streaming pause_stream(Pool *p)
 {
-    if (!p || !p->brief) return false;
-    p->brief = false;
+    if (!p || !p->stream) return NO_STREAM;
+    const Streaming kind = p->brief ? BRIEF_STREAM : LONG_STREAM;
     (void)finish_stream(p);  // which job failed is known to its ticket
-    return true;
+    return kind;
+}
+
+void resume_stream(Pool *p, Streaming kind)
+{
+    if (kind) (void)open_stream(p, kind == BRIEF_STREAM);
 }
 
 void submit(Pool *p, Ticket *t, Job job, void *ctx, int index, bool urgent)
@@ -361,6 +403,35 @@ bool receive_ticket(Pool *p, Ticket *t)
         pthread_mutex_unlock(&p->lock);
     }
     return t->valid;
+}
+
+typedef struct {
+    Job job;
+    void *ctx;
+    int count;
+    _Atomic int next;
+    _Atomic bool failed;
+} Gathering;
+
+static bool take_turns(void *arg, int index, int slot)
+{
+    Gathering *g = arg;
+    (void)index;
+    for (int i; !atomic_load(&g->failed) && (i = atomic_fetch_add(&g->next, 1)) < g->count;)
+        if (!g->job(g->ctx, i, slot) || mem_page_over()) atomic_store(&g->failed, true);
+    return true;
+}
+
+bool together(Pool *p, int count, Job job, void *ctx)
+{
+    if (!p || !p->stream || p->quiet || count < 2 || !pool_mine(p)) return parallel(p, count, job, ctx);
+    Gathering g = {.job = job, .ctx = ctx, .count = count};
+    Ticket ticket[MAX_THREADS];
+    const int helpers = p->total - 1 < count - 1 ? p->total - 1 : count - 1;
+    for (int i = 0; i < helpers; ++i) submit(p, ticket + i, take_turns, &g, i, true);
+    take_turns(&g, 0, 0);
+    for (int i = 0; i < helpers; ++i) receive_ticket(p, ticket + i);
+    return !atomic_load(&g.failed);
 }
 
 bool finish_stream(Pool *p)

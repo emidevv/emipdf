@@ -1782,7 +1782,7 @@ static bool decode(Bytes in, Output *o)
 // passes over a start that was none, and over a cut behind which none was found. So the parts
 // that follow each other from the first one on are right whatever was guessed, and the others
 // are left out: a wrong guess costs time, nothing else.
-enum { MAX_PARTS = FLATE_FRAGMENTS };
+enum { MAX_PARTS = 160 };
 #define NOWHERE SIZE_MAX
 typedef struct Part Part;
 struct Part {
@@ -1810,6 +1810,9 @@ typedef struct {
 } Spares;
 typedef struct {
     Bytes src;
+    const Passage *run;  // or short passages that one job reads whole, and how many
+    int passages;
+    bool joined;       // src is plain and goes on where that of the split before ended
     size_t step, end;  // in bits: from cut to cut, and behind the last block
     bool flushed;      // there is no last block and no checksum
     bool dense;        // the parts will need much of what they reserve
@@ -1817,10 +1820,12 @@ typedef struct {
     _Atomic size_t *start;  // where the reader behind a cut began, NOWHERE, or 0: not known yet
     _Atomic bool over;      // nobody needs the rest
     size_t room, most;      // symbols that a part reserves at first, and at most
+    _Atomic size_t *made;   // by all parts that became longer than that, or NULL if somebody takes them away
     Spares *spares;
 } Split;
 enum { RESERVED = 1 << 29 };  // by all parts together, which is 1 GB
 
+static bool is_whole(const Split *s) { return s->passages > 0; }
 static size_t cut_at(const Split *s, int k) { return 16 + (size_t)k * s->step; }
 
 // What four code lengths of three bits take of the code space, in 128ths.
@@ -2019,6 +2024,9 @@ static bool make_room(Part *p, size_t need, size_t most)
     p->cap = n;
     return true;
 }
+
+static Buffer memory_of(const Part *p)
+{ return p->raw ? (Buffer){(Byte *)p->raw, p->len, 2 * (p->cap + SLACK)} : (Buffer){0}; }
 
 static bool shares(const Part *p) { return p->lodger || p->host; }
 
@@ -2435,6 +2443,7 @@ typedef struct {
     Part *p;
     Bits b;
     size_t n, next, last_unk;
+    size_t told;  // how much of it is in made
     size_t meet;  // where the second half of the part began, or 0
     int ahead;    // the next cut that it may come to
     bool first, narrow, final;
@@ -2453,7 +2462,7 @@ static bool open_part(Reader *r, Part *p, bool known)
 {
     const Split *s = r->s;
     r->p = p;
-    r->n = 0;
+    r->n = r->told = 0;
     r->last_unk = HISTORY;
     r->first = p->from == cut_at(s, 0);
     p->compact = SIZE_MAX;
@@ -2487,10 +2496,16 @@ static bool begin_part(Reader *r, const Split *s, Part *p, int ahead, bool narro
 static Progress grow(Reader *r, size_t need)
 {
     Part *p = r->p;
+    const Split *s = r->s;
+    const size_t more = r->n - r->told;
     // There may be enough without the other half.
     if (shares(p)) return move_out(p->host ? p : p->lodger) ? DONE : FAILS;
-    if (p->cap >= r->s->most) return FULL;
-    return make_room(p, need > p->cap ? need : p->cap + 1, r->s->most) ? DONE : FAILS;
+    if (p->cap >= s->most) return FULL;
+    // A few kilobytes can hold gigabytes. All parts together get no more than one alone.
+    // If only wrong guesses were as long as that, the text is right when it is read in order.
+    if (s->made && atomic_fetch_add(s->made, more) + more > s->most) return FAILS;
+    r->told = r->n;
+    return make_room(p, need > p->cap ? need : p->cap + 1, s->most) ? DONE : FAILS;
 }
 
 // The rest of a block, in bytes.
@@ -3042,6 +3057,32 @@ static bool resolve_part(void *context, int index, int slot)
     return true;
 }
 
+// Text that needs no cuts, read by one job: passages with blanks between them, or a plain piece.
+static bool read_whole(void *context, int index, int slot)
+{
+    (void)slot;
+    Piece *q = (Piece *)context + index;
+    Part *p = &q->part;
+    const Split *s = q->split;
+    atomic_fetch_sub(&s->spares->waiting, 1);
+    p->from = cut_at(s, 0);
+    if (!reuse(s->spares, p) && !make_room(p, s->room, s->most)) return true;
+    Buffer out = memory_of(p);
+    const Passage plain = {s->src, false}, *v = s->run ? s->run : &plain;
+    bool ok = true;
+    for (int i = 0; i < s->passages && ok; ++i) {
+        const Bytes in = v[i].data;
+        ok = (!i || append(&out, " ", 1, s->most)) &&
+             (v[i].packed ? flate_append(in, &out, s->most, NULL) : append(&out, in.data, in.len, s->most));
+        mem_past(in.data, in.len);
+    }
+    p->raw = (uint16_t *)(void *)out.data;
+    p->cap = out.cap / 2 - SLACK;
+    p->len = out.len;
+    p->right = p->final = ok;
+    return true;
+}
+
 // How far a stream has been put together: where the last part ended, and what it ended with.
 typedef struct {
     size_t at;
@@ -3069,6 +3110,7 @@ static bool is_last(const Piece *q) { return q->part.final || (q->split->flushed
 static bool take_over(Chain *c, Piece *q)
 {
     const Part *p = &q->part;
+    if (is_whole(q->split)) return q->taken = q->resolved = true;
     if (p->from == NOWHERE || place_of(q->split, p->from) != place_of(q->split, c->at)) return false;
     memcpy(q->table + 256, c->history, HISTORY);
     if (p->right && !is_last(q)) next_history(p, q->table, c->history);
@@ -3094,42 +3136,38 @@ static bool verified(uint32_t adler, const Piece *last)
     return adler == ((uint32_t)z[0] << 24 | (uint32_t)z[1] << 16 | (uint32_t)z[2] << 8 | z[3]);
 }
 
-// Whether other threads can decode a stream while this one goes on.
-static bool can_send(Bytes src, size_t limit, Pool *pool)
+static bool can_split(Bytes src, size_t limit, Pool *pool)
 {
 #ifdef EMIPDF_NO_PARALLEL_FLATE
     return false;
 #endif
-    return src.len >= 8 && src.len < SIZE_MAX / 8 && limit >= 65536 && pool_threads(pool) >= 2 &&
+    return src.len >= (512u << 10) && src.len < SIZE_MAX / 8 && limit >= 65536 && pool_threads(pool) >= 2 &&
            (src.data[0] & 15) == 8 && src.data[0] <= 0x78 && !(src.data[1] & 32) &&
            (src.data[0] * 256 + src.data[1]) % 31 == 0;
 }
 
-enum { DIVISIBLE = 512 << 10 };
-static bool can_split(Bytes src, size_t limit, Pool *pool)
-{ return src.len >= DIVISIBLE && can_send(src, limit, pool); }
-
+// How many parts a stream is worth.
 static int splits(Bytes src, size_t limit, Pool *pool)
 {
-    if (src.len > (size_t)1 << 30 || !can_split(src, limit, pool)) return 0;
+    if (src.len > (size_t)1 << 30 || src.len > limit || !can_split(src, limit, pool)) return 0;
     int n = (int)(src.len / (256u << 10));
     if (n > 3 * pool_threads(pool)) n = 3 * pool_threads(pool);
     if (n > MAX_PARTS) n = MAX_PARTS;
     return n;
 }
 
-static void cut_up(Split *s, Bytes src, int cuts, _Atomic size_t *start, Spares *spares)
+static void cut_up(Split *s, _Atomic size_t *start, Spares *spares)
 {
-    s->src = src;
-    s->flushed = ends_flushed(src);
-    s->end = 8 * (s->flushed ? src.len : src.len - 4);
-    s->cuts = cuts;
-    s->step = (s->end - 16) / (size_t)cuts;
+    if (!is_whole(s)) {
+        s->flushed = ends_flushed(s->src);
+        s->end = 8 * (s->flushed ? s->src.len : s->src.len - 4);
+        s->step = (s->end - 16) / (size_t)s->cuts;
+    }
     s->start = start;
     s->spares = spares;
     atomic_init(&s->over, false);
     atomic_init(start, cut_at(s, 0));
-    for (int k = 1; k < cuts; ++k) atomic_init(start + k, 0);
+    for (int k = 1; k < s->cuts; ++k) atomic_init(start + k, 0);
 }
 
 // Reserve headroom for compressible text, reducing costly moves during parallel expansion.
@@ -3139,7 +3177,7 @@ static void text_room(Split *s, size_t limit, size_t share)
     s->dense = s->src.len <= (256u << 20);
     s->most = limit + OUT_MARGIN;
     s->room = s->step / 4;
-    if (s->dense && s->room < share) s->room = s->step < share ? s->step : share;
+    if (s->dense && !is_whole(s) && s->room < share) s->room = s->step < share ? s->step : share;
     if (s->room < HISTORY) s->room = HISTORY;
     if (s->room > s->most) s->room = s->most;
 }
@@ -3151,7 +3189,7 @@ struct FlateFlow {
     Pool *pool;
     Split *member;
     _Atomic size_t *starts;
-    int streams, taking, giving, coming, cut;  // members, and the next cut of the coming one
+    int members, room, taking, giving, coming, cut;  // splits, and the next cut of the coming one
     Chain chain;
     Piece *first, **open, **last, *spare;
     int held, window;  // sent and not given yet
@@ -3192,14 +3230,18 @@ static void send(FlateFlow *f, Piece *q)
 {
     q->sent = true;
     ++f->held;
-    submit(f->pool, &q->read, f->sliding ? read_binary : read_text, q, 0, q->rest != NULL);
+    submit(f->pool, &q->read,
+           is_whole(q->split) ? read_whole
+           : f->sliding       ? read_binary
+                              : read_text,
+           q, 0, q->rest != NULL);
 }
 
 // A piece for the next cut, or NULL if there is none, or it is far ahead.
 static Piece *next_piece(FlateFlow *f)
 {
     enum { FAR = 32 };
-    for (; f->coming < f->streams; ++f->coming, f->cut = 0) {
+    for (; f->coming < f->members; ++f->coming, f->cut = 0) {
         Split *s = f->member + f->coming;
         if (atomic_load(&s->over)) continue;
         while (f->cut < s->cuts && atomic_load(s->start + f->cut) == NOWHERE) ++f->cut;
@@ -3214,6 +3256,7 @@ static Piece *next_piece(FlateFlow *f)
 
 static void feed(FlateFlow *f)
 {
+    enum { CROWDED = 1 << 30 };
     // Nobody waits for a reader that found no beginning.
     for (Piece **link = f->open; *link;) {
         Piece *q = *link;
@@ -3222,7 +3265,8 @@ static void feed(FlateFlow *f)
     }
     Piece *q = *f->open;
     if (q && !q->sent && f->held <= f->window) send(f, q);
-    while (f->held < f->window && (q = next_piece(f))) send(f, q);
+    // Text can be much longer than most.
+    while (f->held < (mem_used() < CROWDED ? f->window : 2) && (q = next_piece(f))) send(f, q);
 }
 
 // Takes over the next piece. False if that is not possible.
@@ -3241,6 +3285,7 @@ static bool take_next(FlateFlow *f, Piece *q)
         q->rest = NULL;
     }
     f->open = &q->next;
+    if (q->resolved) return true;
     if (!f->sliding) q->part.dest = (Byte *)q->part.raw;
     // The part needed now is finished here: waiting for it, this thread
     // could pick up the long decoding of a later one.
@@ -3266,7 +3311,7 @@ static void follow(FlateFlow *f)
 static bool advance(FlateFlow *f, Part *p, bool *first)
 {
     *p = (Part){0};
-    while (!f->failed && f->giving < f->streams) {
+    while (!f->failed && f->giving < f->members) {
         feed(f);
         f->failed = !f->first;
         follow(f);
@@ -3275,13 +3320,13 @@ static bool advance(FlateFlow *f, Part *p, bool *first)
         if (!q->resolved) (void)receive_ticket(f->pool, &q->resolve);
         *p = q->part;
         q->part.raw = NULL;
-        *first = f->fresh;
+        *first = f->fresh && !q->split->joined;
         if (p->len) f->fresh = false;
         f->failed = p->len > f->limit - f->total;
         f->total += p->len;
-        f->adler = add_sum(f->adler, p);
+        if (!is_whole(q->split)) f->adler = add_sum(f->adler, p);
         if (is_last(q)) {
-            if (!verified(f->adler, q)) f->wrong = true;
+            if (!is_whole(q->split) && !verified(f->adler, q)) f->wrong = true;
             f->adler = 1;
             f->fresh = true;
             ++f->giving;
@@ -3297,38 +3342,72 @@ static bool advance(FlateFlow *f, Part *p, bool *first)
 
 typedef enum { TEXT_PARTS, FINE_PARTS, LENT_PARTS, BINARY_PARTS } Delivery;
 
-// Into how many parts each stream is cut. Returns their sum, or 0 if that is not possible.
-static int text_parts(const Bytes *input, int streams, size_t limit, Pool *pool, bool fine, int *sizes)
+// A job reads about so many packed bytes, or several times as many that are plain.
+enum { LOAD = 1 << 20, PLAIN = 4 };
+
+static size_t load_of(const Passage *v) { return v->packed ? v->data.len : v->data.len / PLAIN; }
+
+// Into how many parts a long passage is cut.
+static int text_cuts(size_t len, bool alone, bool fine, int threads)
 {
-    int n = 0;
-    for (int k = 0; k < streams; ++k) {
-        sizes[k] = splits(input[k], limit, pool);
-        if (sizes[k] && fine) {
-            // Smaller parts of a huge stream bound the text held at a time.
-            size_t all = 0;
-            for (int j = 0; j < streams; ++j) all += input[j].len;
-            int small = (int)(input[k].len >> 20);
-            int fair = 1 + (int)((double)(MAX_PARTS - streams) * (double)input[k].len / (double)all);
-            if (sizes[k] < small) sizes[k] = small;
-            if (sizes[k] > fair) sizes[k] = fair;
-        }
-        if (streams > 1) {
-            // Independent streams already supply parallel work. Avoid
-            // repeating dictionary setup for short pieces in each one.
-            int wanted = 1 + (int)(input[k].len >> 20);
-            if (sizes[k] > wanted) sizes[k] = wanted;
-            if (input[k].len < DIVISIBLE) sizes[k] = can_send(input[k], limit, pool);
-        }
-        if (!sizes[k] || sizes[k] > MAX_PARTS - n) return 0;
-        n += sizes[k];
+    // The parts that are read at a time have to fit into memory.
+    const size_t most = fine ? LOAD : ((size_t)96 << 20) / (size_t)threads;
+    size_t n = len / (256u << 10);
+    if (n > 3 * (size_t)threads) n = 3 * (size_t)threads;
+    if (n > MAX_PARTS) n = MAX_PARTS;
+    // Several passages already supply parallel work. Avoid repeating
+    // dictionary setup for short pieces in each one.
+    if (!alone && n > 1 + len / LOAD) n = 1 + len / LOAD;
+    return (int)(n > len / most ? n : len / most);
+}
+
+static Split *add_split(FlateFlow *f, Split split)
+{
+    if (f->members == f->room) {
+        const int room = f->room ? 2 * f->room : 16;
+        Split *v = mem_resize(f->member, (size_t)room, sizeof *v);
+        if (!v) return NULL;
+        f->member = v;
+        f->room = room;
     }
-    return n;
+    f->member[f->members] = split;
+    return f->member + f->members++;
+}
+
+// Long passages are cut, and short ones read together.
+static bool arrange(FlateFlow *f, const Passage *v, int n, bool fine)
+{
+    for (int i = 0; i < n;) {
+        const Bytes in = v[i].data;
+        if (v[i].packed && in.len >= (n > 1 ? LOAD : LOAD / 2) && can_split(in, f->limit, f->pool)) {
+            if (!add_split(f, (Split){.src = in, .cuts = text_cuts(in.len, n == 1, fine, pool_threads(f->pool))}))
+                return false;
+            ++i;
+            continue;
+        }
+        if (!v[i].packed && load_of(v + i) >= LOAD) {
+            for (size_t at = 0; at < in.len; at += LOAD * PLAIN) {
+                const Bytes src = {in.data + at, in.len - at < LOAD * PLAIN ? in.len - at : LOAD * PLAIN};
+                if (!add_split(f, (Split){.src = src, .passages = 1, .joined = at > 0, .cuts = 1, .step = 2 * src.len}))
+                    return false;
+            }
+            ++i;
+            continue;
+        }
+        Split *s = add_split(f, (Split){.run = v + i, .cuts = 1});
+        if (!s) return false;
+        for (size_t load = 0; i < n && load < LOAD && (!s->passages || load_of(v + i) < LOAD); ++i, ++s->passages) {
+            load += load_of(v + i);
+            s->step = 8 * load;
+        }
+    }
+    return true;
 }
 
 // Parts of a binary stream give a few MB each. How much that is of the input is not known for sure.
 static int binary_parts(Bytes in, size_t limit)
 {
-    enum { OUTPUT = 6 << 20, SHORT = 128 << 10, LONG = 2 << 20 };
+    enum { OUTPUT = 6 << 20, SHORT = 32 << 10, LONG = 2 << 20 };
     const double step = (double)OUTPUT * (double)in.len / (double)limit;
     const size_t bytes = step < SHORT ? SHORT : step > LONG ? LONG : (size_t)step;
     return in.len / bytes < 1u << 30 ? 1 + (int)(in.len / bytes) : 0;
@@ -3343,52 +3422,69 @@ static void binary_room(Split *s, size_t limit)
     s->most = 3 * s->room;
 }
 
-static FlateFlow *launch(const Bytes *input, int streams, size_t limit, Pool *pool, int *count, Delivery mode)
+static void drop_flow(FlateFlow *f)
 {
+    while (f->first) drop_piece(f, &f->first);
+    for (Piece *q; (q = f->spare);) {
+        f->spare = q->next;
+        mem_free(q);
+    }
+    for (int i = 0; i < 32; ++i) mem_free(f->spares.block[i]);
+    mem_free(f->starts);
+    mem_free(f->member);
+    mem_free(f);
+}
+
+static FlateFlow *launch(const Passage *input, int passages, size_t limit, Pool *pool, Delivery mode)
+{
+#ifdef EMIPDF_NO_PARALLEL_FLATE
+    return NULL;
+#endif
     const bool sliding = mode == BINARY_PARTS;
-    int n = 0, sizes[MAX_PARTS];
-    if (streams < 1 || streams > MAX_PARTS) return NULL;
-    if (!sliding) n = text_parts(input, streams, limit, pool, mode != TEXT_PARTS, sizes);
-    else if (can_split(*input, limit, pool)) n = sizes[0] = binary_parts(*input, limit);
-    if (!n) return NULL;
+    const int threads = pool_threads(pool);
+    FlateFlow *f = threads > 1 ? mem_zero(1, sizeof *f) : NULL;
+    if (!f) return NULL;
+    f->pool = pool;
+    f->limit = limit;
+    f->sliding = sliding;
+    f->adler = 1;
+    f->fresh = true;
+    f->chain.at = 16;
+    f->open = f->last = &f->first;
+    bool ok;
+    if (!sliding) ok = arrange(f, input, passages, mode != TEXT_PARTS);
+    else ok = can_split(input->data, limit, pool) &&
+              add_split(f, (Split){.src = input->data, .cuts = binary_parts(input->data, limit)});
+    int n = 0;
+    size_t load = 0;
+    for (int k = 0; k < passages; ++k) load += load_of(input + k);
+    for (int k = 0; k < f->members; ++k) n += f->member[k].cuts;
+    f->starts = n ? mem_zero((size_t)n, sizeof *f->starts) : NULL;
+    if (!ok || !f->starts || !begin_stream(pool)) {
+        drop_flow(f);
+        return NULL;
+    }
+    // Each member has its own dictionary, final bit and checksum. Only
+    // scheduling, the total expansion bound and output order are shared.
+    atomic_init(&f->spares.waiting, n);
+    _Atomic size_t *start = f->starts;
+    for (Split *s = f->member; s < f->member + f->members; start += s++->cuts) {
+        cut_up(s, start, &f->spares);
+        if (sliding) binary_room(s, limit);
+        else text_room(s, limit, RESERVED / (size_t)n);
+    }
     // A caller borrowing fragments for its own parallel jobs keeps
     // fewer decoders in flight. A reader consuming a stream of marks
-    // needs all the workers preparing the next fragments.
-    const bool small = sliding || mode == LENT_PARTS;
+    // needs all the workers preparing the next fragments. All of a text
+    // is read at once if half of our memory is enough for that.
 #ifdef WIDE
     enum { FEW = 7 };  // parts of a binary stream; each takes half as long as elsewhere
 #else
     enum { FEW = 8 };
 #endif
-    const int threads = pool_threads(pool), window = !small ? threads + threads / 2 : threads < FEW ? threads : FEW;
-    FlateFlow *f = mem_zero(1, sizeof *f);
-    if (!f) return NULL;
-    f->pool = pool;
-    f->limit = limit;
-    f->streams = streams;
-    f->sliding = sliding;
-    f->window = n > (small ? window : 4 * threads) ? window : n;
-    f->adler = 1;
-    f->fresh = true;
-    f->chain.at = 16;
-    f->open = f->last = &f->first;
-    f->member = mem_zero((size_t)streams, sizeof *f->member);
-    f->starts = mem_zero((size_t)n, sizeof *f->starts);
-    atomic_init(&f->spares.waiting, n);
-    if (!f->member || !f->starts || !begin_stream(pool)) {
-        mem_free(f->starts);
-        mem_free(f->member);
-        mem_free(f);
-        return NULL;
-    }
-    // Each member has its own dictionary, final bit and checksum. Only
-    // scheduling, the total expansion bound and output order are shared.
-    for (int k = 0, at = 0; k < streams; at += sizes[k++]) {
-        Split *s = f->member + k;
-        cut_up(s, input[k], sizes[k], f->starts + at, &f->spares);
-        if (sliding) binary_room(s, limit);
-        else text_room(s, limit, RESERVED / (size_t)n);
-    }
+    if (sliding || mode == LENT_PARTS) f->window = threads < FEW ? threads : FEW;
+    else f->window = n <= 4 * threads && load <= (160u << 20) ? n : threads + threads / 2;
+    if (f->window > MAX_PARTS) f->window = MAX_PARTS;
     // Keep the first wave in order to feed the interpreter. Start a few
     // tail blocks next. A slow expansion there would otherwise leave
     // little other work available while the interpreter waits for it.
@@ -3398,27 +3494,20 @@ static FlateFlow *launch(const Bytes *input, int streams, size_t limit, Pool *po
     const int ahead = size == n && n > 2 * threads ? (threads + 3) / 4 : 0;
     for (int i = 0; i < size; ++i)
         send(f, wave[i < threads ? i : i < threads + ahead ? n - 1 - (i - threads) : i - ahead]);
-    *count = n;
     return f;
 }
 
-FlateFlow *flate_start(const Bytes *input, int streams, size_t limit, Pool *pool, int *count)
-{ return launch(input, streams, limit, pool, count, TEXT_PARTS); }
+FlateFlow *flate_start(const Passage *input, int passages, size_t limit, Pool *pool)
+{ return launch(input, passages, limit, pool, TEXT_PARTS); }
 
-FlateFlow *flate_fine(const Bytes *input, int streams, size_t limit, Pool *pool, int *count)
-{ return launch(input, streams, limit, pool, count, FINE_PARTS); }
+FlateFlow *flate_fine(const Passage *input, int passages, size_t limit, Pool *pool)
+{ return launch(input, passages, limit, pool, FINE_PARTS); }
 
-FlateFlow *flate_lend(Bytes in, size_t limit, Pool *pool, int *count)
-{ return launch(&in, 1, limit, pool, count, LENT_PARTS); }
+FlateFlow *flate_lend(const Passage *input, int passages, size_t limit, Pool *pool)
+{ return launch(input, passages, limit, pool, LENT_PARTS); }
 
 FlateFlow *flate_window(Bytes in, size_t limit, Pool *pool)
-{
-    int count;
-    return launch(&in, 1, limit, pool, &count, BINARY_PARTS);
-}
-
-static Buffer memory_of(const Part *p)
-{ return p->raw ? (Buffer){(Byte *)p->raw, p->len, 2 * (p->cap + SLACK)} : (Buffer){0}; }
+{ return launch(&(Passage){in, true}, 1, limit, pool, BINARY_PARTS); }
 
 bool flate_next(FlateFlow *f, Buffer *dst, bool *first)
 {
@@ -3455,17 +3544,9 @@ void flate_recycle(FlateFlow *f, Buffer *b)
 bool flate_end(FlateFlow *f)
 {
     if (!f) return false;
-    for (int k = 0; k < f->streams; ++k) atomic_store(&f->member[k].over, true);
-    const bool ok = finish_stream(f->pool) && !f->failed && !f->wrong && f->giving == f->streams;
-    while (f->first) drop_piece(f, &f->first);
-    for (Piece *q; (q = f->spare);) {
-        f->spare = q->next;
-        mem_free(q);
-    }
-    for (int i = 0; i < 32; ++i) mem_free(f->spares.block[i]);
-    mem_free(f->starts);
-    mem_free(f->member);
-    mem_free(f);
+    for (int k = 0; k < f->members; ++k) atomic_store(&f->member[k].over, true);
+    const bool ok = finish_stream(f->pool) && !f->failed && !f->wrong && f->giving == f->members;
+    drop_flow(f);
     return ok;
 }
 
@@ -3476,9 +3557,10 @@ static bool parallel_decode(Bytes src, Buffer *out, size_t limit, Pool *pool)
     if (!n || before >= limit) return false;
     Piece *piece = mem_zero((size_t)n, sizeof *piece);
     if (!piece) return false;
-    _Atomic size_t start[MAX_PARTS];
-    Split s;
-    cut_up(&s, src, n, start, NULL);
+    _Atomic size_t start[MAX_PARTS], made;
+    atomic_init(&made, 0);
+    Split s = {.src = src, .cuts = n, .made = &made};
+    cut_up(&s, start, NULL);
     text_room(&s, limit - before, RESERVED / (size_t)n);
     for (int i = 0; i < n; ++i) {
         piece[i].split = &s;
@@ -3661,37 +3743,255 @@ void flate_steps(FlateStep *s, unsigned unit)
 }
 #endif
 
+// The bytes of a row from one to another, with so many for a pixel. Those in front of them are restored already.
+static void predict_part(Byte *row, const Byte *prior, size_t from, size_t till, size_t stride, int kind)
+{
+    // The first pixel has nothing to its left.
+    const size_t start = from >= stride ? from : stride < till ? stride : till;
+    if (kind == 2 && prior)
+        for (size_t i = from; i < till; ++i) row[i] += prior[i];
+    if (kind == 1 || (kind == 4 && !prior))
+        for (size_t i = start; i < till; ++i) row[i] += row[i - stride];
+    if (kind == 3 && !prior)
+        for (size_t i = start; i < till; ++i) row[i] = (Byte)(row[i] + (row[i - stride] >> 1));
+    if (kind < 3 || !prior) return;
+    for (size_t i = from; i < start; ++i) row[i] = (Byte)(row[i] + (kind == 3 ? prior[i] >> 1 : prior[i]));
+    if (kind == 3)
+        for (size_t i = start; i < till; ++i) row[i] = (Byte)(row[i] + ((row[i - stride] + prior[i]) >> 1));
+    else
+        for (size_t i = start; i < till; ++i) {
+            int a = row[i - stride], b = prior[i], c = prior[i - stride];
+            int pa = b - c, pb = a - c, pc = pa + pb;
+            if (pa < 0) pa = -pa;
+            if (pb < 0) pb = -pb;
+            if (pc < 0) pc = -pc;
+            row[i] = (Byte)(row[i] + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c));
+        }
+}
+
 bool predict_row(Byte *row, const Byte *prior, size_t len, int stride, int kind)
 {
-    if (stride < 1 || (size_t)stride > len || kind < 0 || kind > 4) return false;
-    if (!kind) return true;
-    size_t st = (size_t)stride;
-    if (kind == 2) {
-        if (prior)
-            for (size_t i = 0; i < len; ++i) row[i] += prior[i];
-        return true;
-    }
-    if (kind == 1 || (!prior && kind == 4)) {
-        for (size_t i = st; i < len; ++i) row[i] += row[i - st];
-        return true;
-    }
-    if (kind == 3) {
-        if (!prior) {
-            for (size_t i = st; i < len; ++i) row[i] = (Byte)(row[i] + (row[i - st] >> 1));
-        } else {
-            for (size_t i = 0; i < st; ++i) row[i] = (Byte)(row[i] + (prior[i] >> 1));
-            for (size_t i = st; i < len; ++i) row[i] = (Byte)(row[i] + ((row[i - st] + prior[i]) >> 1));
+    if (stride < 1 || kind < 0 || kind > 4) return false;
+    predict_part(row, prior, 0, len, (size_t)stride, kind);
+    return true;
+}
+
+#if (defined(__AVX2__) || defined(__aarch64__)) && !defined(EMIPDF_SCALAR)
+#define ABREAST
+typedef uint32_t Quads __attribute__((vector_size(16)));
+typedef Byte Sixteen __attribute__((vector_size(16)));
+#ifdef __AVX2__
+enum { SETS = 1 };
+static inline Sixteen apart(Sixteen a, Sixteen b)
+{ return (Sixteen)_mm_or_si128(_mm_subs_epu8((__m128i)a, (__m128i)b), _mm_subs_epu8((__m128i)b, (__m128i)a)); }
+static inline Sixteen twice(Sixteen a) { return (Sixteen)_mm_adds_epu8((__m128i)a, (__m128i)a); }
+static inline Sixteen within(Sixteen a, Sixteen b) { return (Sixteen)_mm_cmpeq_epi8(_mm_min_epu8((__m128i)a, (__m128i)b), (__m128i)a); }
+static inline Sixteen middle(Sixteen a, Sixteen b) { return (Sixteen)_mm_avg_epu8((__m128i)a, (__m128i)b) - ((a ^ b) & 1); }
+static inline Sixteen pick(Sixteen mask, Sixteen a, Sixteen b)
+{ return (Sixteen)_mm_blendv_epi8((__m128i)b, (__m128i)a, (__m128i)mask); }
+static inline Sixteen bytes_at(Sixteen v, Sixteen places) { return (Sixteen)_mm_shuffle_epi8((__m128i)v, (__m128i)places); }
+#else
+enum { SETS = 2 };  // each step waits longer for the one before, which leaves time for twice as many rows
+static inline Sixteen apart(Sixteen a, Sixteen b) { return vabdq_u8(a, b); }
+static inline Sixteen twice(Sixteen a) { return vqaddq_u8(a, a); }
+static inline Sixteen within(Sixteen a, Sixteen b) { return vcleq_u8(a, b); }
+static inline Sixteen middle(Sixteen a, Sixteen b) { return vhaddq_u8(a, b); }
+static inline Sixteen pick(Sixteen mask, Sixteen a, Sixteen b) { return vbslq_u8(mask, a, b); }
+static inline Sixteen bytes_at(Sixteen v, Sixteen places) { return vqtbl1q_u8(v, places); }
+#endif
+
+static inline uint32_t four_at(const Byte *p)
+{
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+// Four rows with a pixel of each, or up to four bytes of it.
+typedef struct {
+    Sixteen left, corner;            // what is to the left of the next pixels, and above that
+    Sixteen sub, up, average, best;  // which rows have these predictors
+} FourRows;
+
+// The next pixels from what is above them and what the predictors have left of them. For Paeth's in bytes: with
+// A = |b-c| and B = |a-c|, |a+b-2c| is A+B if a and b lie on the same side of c. Then a is nearest if A <= B, else b.
+// On different sides it is |A-B|: then a if 2A <= B, b if 2B <= A, else c.
+static inline __attribute__((always_inline)) Sixteen predict_pixels(FourRows *q, Sixteen b, Sixteen x)
+{
+    const Sixteen a = q->left, c = q->corner, A = apart(b, c), B = apart(a, c);
+    const Sixteen sides = within(a, c) ^ within(b, c);
+    const Sixteen near_a = pick(sides, within(twice(A), B), within(A, B)), near_c = sides & ~within(twice(B), A);
+    const Sixteen best = pick(near_a, x + a, pick(near_c, x + c, x + b));
+    const Sixteen other = x + ((a & q->sub) | (b & q->up) | (middle(a, b) & q->average));
+    q->corner = b;
+    return q->left = pick(q->best, best, other);
+}
+
+// Four pixels that lie side by side, each in four bytes. Small ones are read all at once, 16 bytes.
+static inline __attribute__((always_inline)) Quads load_pixels(const Byte *p, size_t stride)
+{
+    static const Byte spread[3][16] = {{0, 255, 255, 255, 1, 255, 255, 255, 2, 255, 255, 255, 3, 255, 255, 255},
+                                       {0, 1, 255, 255, 2, 3, 255, 255, 4, 5, 255, 255, 6, 7, 255, 255},
+                                       {0, 1, 2, 255, 3, 4, 5, 255, 6, 7, 8, 255, 9, 10, 11, 255}};
+    if (stride > 4) return (Quads){four_at(p), four_at(p + stride), four_at(p + 2 * stride), four_at(p + 3 * stride)};
+    Sixteen v, places;
+    memcpy(&v, p, 16);
+    if (stride == 4) return (Quads)v;
+    memcpy(&places, spread[stride - 1], 16);
+    return (Quads)bytes_at(v, places);
+}
+
+static inline __attribute__((always_inline)) void store_pixels(Byte *p, Quads v, size_t stride, size_t width)
+{
+    static const Byte tight[3][16] = {{0, 4, 8, 12}, {0, 1, 4, 5, 8, 9, 12, 13}, {0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14}};
+    Sixteen places;
+    if (stride > 4) {
+        for (int k = 0; k < 4; ++k, p += stride) {
+            const uint32_t one = v[k];
+            memcpy(p, &one, width);
         }
-        return true;
+        return;
     }
-    for (size_t i = 0; i < st; ++i) row[i] += prior[i];
-    for (size_t i = st; i < len; ++i) {
-        int a = row[i - st], b = prior[i], c = prior[i - st];
-        int pa = b - c, pb = a - c, pc = pa + pb;
-        if (pa < 0) pa = -pa;
-        if (pb < 0) pb = -pb;
-        if (pc < 0) pc = -pc;
-        row[i] = (Byte)(row[i] + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c));
+    if (stride < 4) {
+        memcpy(&places, tight[stride - 1], 16);
+        v = (Quads)bytes_at((Sixteen)v, places);
     }
+    memcpy(p, &v, 4 * stride);
+}
+
+// Exchanges rows and columns.
+static inline void turn(Quads v[4])
+{
+    const Quads a = __builtin_shufflevector(v[0], v[1], 0, 4, 1, 5), b = __builtin_shufflevector(v[0], v[1], 2, 6, 3, 7);
+    const Quads c = __builtin_shufflevector(v[2], v[3], 0, 4, 1, 5), d = __builtin_shufflevector(v[2], v[3], 2, 6, 3, 7);
+    v[0] = __builtin_shufflevector(a, c, 0, 1, 4, 5);
+    v[1] = __builtin_shufflevector(a, c, 2, 3, 6, 7);
+    v[2] = __builtin_shufflevector(b, d, 0, 1, 4, 5);
+    v[3] = __builtin_shufflevector(b, d, 2, 3, 6, 7);
+}
+
+// Each row is a pixel behind the one above, so all it needs is there from the step before. Goes from pixel t of
+// the first row to end, four at a time, and restores so many bytes of each.
+static inline __attribute__((always_inline)) void predict_steps(Byte *const *row, const Byte *kind, const Byte *prior, size_t t,
+                                                                size_t end, size_t stride, size_t width, int sets)
+{
+    FourRows rows[SETS];
+    for (int i = 0; i < sets; ++i) {
+        Quads left = {0}, corner = {0}, is[5] = {{0}};
+        for (int k = 0; k < 4; ++k) {
+            const int r = 4 * i + k;
+            const size_t before = (t - (size_t)r - 1) * stride;
+            left[k] = four_at(row[r] + before);
+            corner[k] = four_at((r ? row[r - 1] : prior) + before);
+            is[kind[r]][k] = ~0u;
+        }
+        rows[i] = (FourRows){(Sixteen)left, (Sixteen)corner, (Sixteen)is[1], (Sixteen)is[2], (Sixteen)is[3], (Sixteen)is[4]};
+    }
+    for (; t < end; t += 4) {
+        Quads x[4 * SETS], next = load_pixels(prior + t * stride, stride);
+        for (int r = 0; r < 4 * sets; ++r) x[r] = load_pixels(row[r] + (t - (size_t)r) * stride, stride);
+        for (int i = 0; i < sets; ++i) turn(x + 4 * i);
+        for (int k = 0; k < 4; ++k) {
+            Quads above = next;
+            next = __builtin_shufflevector(next, next, 1, 2, 3, 0);
+            for (int i = 0; i < sets; ++i) {
+                const Quads done = (Quads)rows[i].left, up = __builtin_shufflevector(above, done, 0, 4, 5, 6);
+                x[4 * i + k] = (Quads)predict_pixels(rows + i, (Sixteen)up, (Sixteen)x[4 * i + k]);
+                above = __builtin_shufflevector(done, done, 3, 3, 3, 3);
+            }
+        }
+        for (int i = 0; i < sets; ++i) turn(x + 4 * i);
+        for (int r = 0; r < 4 * sets; ++r) store_pixels(row[r] + (t - (size_t)r) * stride, x[r], stride, width);
+    }
+}
+
+// Restores four or eight rows at once.
+static inline __attribute__((always_inline)) void predict_group(Byte *first, size_t step, const Byte *prior, size_t len,
+                                                                size_t stride, int sets)
+{
+    const size_t rows = 4 * (size_t)sets, end = rows + (((len - 16) / stride - rows) & ~(size_t)3);
+    Byte *row[4 * SETS], kind[4 * SETS];
+    for (size_t r = 0; r < rows; ++r) {
+        row[r] = first + r * step + 1;
+        kind[r] = row[r][-1];
+        predict_part(row[r], r ? row[r - 1] : prior, 0, (rows - r) * stride, stride, kind[r]);
+    }
+#define STEPS(stride, width) predict_steps(row, kind, prior + at, rows, end, stride, width, sets)
+    for (size_t at = 0; at < stride; at += 4) {
+        const size_t width = stride - at;
+        if (stride == 1) STEPS(1, 1);
+        else if (stride == 2) STEPS(2, 2);
+        else if (stride == 3) STEPS(3, 3);
+        else if (stride == 4) STEPS(4, 4);
+        else if (width >= 4) STEPS(stride, 4);
+        else if (width == 3) STEPS(stride, 3);
+        else if (width == 2) STEPS(stride, 2);
+        else STEPS(stride, 1);
+        for (size_t r = 0; r < rows; ++r) row[r] += 4;
+    }
+#undef STEPS
+    for (size_t r = 0; r < rows; ++r) {
+        row[r] = first + r * step + 1;
+        predict_part(row[r], r ? row[r - 1] : prior, (end - r) * stride, len, stride, kind[r]);
+    }
+}
+
+// How many times four of the next rows are worth restoring at once. That takes as long as one row with the
+// last predictor, or three with others that look to the left.
+static int groups(const Byte *rows, size_t step, size_t count, size_t len, size_t stride)
+{
+    static const Byte effort[5] = {0, 1, 0, 1, 3};
+    int sets = 0;
+    for (size_t r = 0; sets < SETS && r + 4 <= count && len >= 16 && (len - 16) / stride >= r + 8; r += 4, ++sets)
+        if (effort[rows[r * step]] + effort[rows[(r + 1) * step]] + effort[rows[(r + 2) * step]] + effort[rows[(r + 3) * step]] < 3)
+            break;
+    return sets;
+}
+#endif
+
+bool predict_rows(Byte *rows, size_t step, size_t count, const Byte *prior, size_t len, int stride)
+{
+    const size_t pixel = (size_t)stride;
+    if (stride < 1 || pixel > len) return false;
+    for (size_t r = 0; r < count; ++r)
+        if (rows[r * step] > 4) return false;
+#define ABOVE(r) ((r) ? rows + ((r) - 1) * step + 1 : prior)
+    for (size_t r = 0; r < count;) {
+        int sets = 0;
+#ifdef ABREAST
+        // The last ones go together with some that are restored, which does not change those.
+        const size_t from = count - r < 4 && count > 4 ? count - 4 : r;
+        if (ABOVE(from)) sets = groups(rows + from * step, step, count - from, len, pixel);
+        if (sets > 1) predict_group(rows + from * step, step, ABOVE(from), len, pixel, SETS);
+        else if (sets) predict_group(rows + from * step, step, ABOVE(from), len, pixel, 1);
+        if (sets) r = from;
+#endif
+        if (!sets) predict_part(rows + r * step + 1, ABOVE(r), 0, len, pixel, rows[r * step]);
+        for (int k = 0; k < (sets ? 4 * sets : 1); ++k) rows[r++ * step] = 0;
+    }
+#undef ABOVE
+    return true;
+}
+
+bool predict_all(Buffer *b, size_t len, int stride)
+{
+    enum { AT_ONCE = 8 };
+    const size_t step = len + 1, count = b->len / step, rest = b->len % step;
+    const Byte *prior = NULL;
+    Byte *to = b->data;
+    for (size_t r = 0, n; r < count; r += n) {
+        Byte *rows = b->data + r * step;
+        n = count - r < AT_ONCE ? count - r : AT_ONCE;
+        if (!predict_rows(rows, step, n, prior, len, stride)) return false;
+        for (size_t i = 0; i < n; ++i, to += len) memmove(to, rows + i * step + 1, len);
+        prior = to - len;
+    }
+    const int kind = rest ? b->data[count * step] : 0;
+    // The last row can end early. What is shorter than a pixel can also be the end of a line.
+    if (rest > 1 && (rest > (size_t)stride || kind <= 4)) {
+        if (!predict_row(memmove(to, b->data + count * step + 1, rest - 1), prior, rest - 1, stride, kind)) return false;
+        to += rest - 1;
+    }
+    b->len = (size_t)(to - b->data);
     return true;
 }

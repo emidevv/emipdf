@@ -104,6 +104,113 @@ static bool alike(Encoding kind, size_t len, Pool *pool)
     return ok;
 }
 
+// The same for the other two: random runs, or random codes with the words that they mean.
+static bool random_text(bool runs, size_t len, bool early, Buffer *data, Buffer *text)
+{
+    static uint16_t before[4096], size[4096];
+    static Byte last[4096];
+    const unsigned often = 1 + below(12), clears = below(3) ? 0 : 1 + below(6000), near = 1 + below(3000);
+    unsigned next = 258, width = 9, old = 0;
+    uint64_t hold = 0;
+    int have = 0;
+    bool ok = true;
+    for (unsigned i = 0; i < 256; ++i) {
+        last[i] = (Byte)i;
+        size[i] = 1;
+    }
+    while (ok && runs && data->len < len) {
+        const unsigned c = below(256), n = c < 128 ? c + 1 : 257 - c, v = below(256);
+        Byte raw[130] = {(Byte)c};
+        memset(raw + 1, (int)v, n);
+        for (unsigned i = 1; c < 128 && i < n; ++i) raw[1 + i] = (Byte)(v + i * i);
+        ok = append(data, raw, c < 128 ? n + 1 : 2, SIZE_MAX) && (c == 128 || append(text, raw + 1, n, SIZE_MAX));
+        if (c == 128) data->len -= 2;
+    }
+    if (runs) return ok && append(data, "\200", 1, SIZE_MAX);
+    for (bool end = false; ok && !end;) {
+        end = data->len >= len;
+        unsigned code = below(often) && next > 258 ? next - 1 - below(next - 258 < near ? next - 258 : near) : below(256);
+        if (old && next < 4096 && !below(50)) code = next;
+        if ((clears && !below(clears)) || (next == 4096 && !below(clears ? 2 : 40000))) code = 256;
+        if (end) code = 257;
+        hold = hold << width | code;
+        for (have += (int)width; have >= 8; have -= 8) ok = append(data, &(Byte){(Byte)(hold >> (have - 8))}, 1, SIZE_MAX) && ok;
+        if (code == 256) {
+            next = 258;
+            width = 9;
+            old = 0;
+        }
+        if (code == 256 || code == 257) continue;
+        // The first byte of a new word that is used at once is the one of the word before.
+        unsigned first = code == next ? old - 1 : code;
+        while (first > 255) first = before[first];
+        if (old && next < 4096) {
+            before[next] = (uint16_t)(old - 1);
+            size[next] = (uint16_t)(size[old - 1] + 1);
+            last[next++] = (Byte)first;
+            if (width < 12 && next + early == 1u << width) ++width;
+        }
+        ok = ok && reserve(text, text->len + size[code], SIZE_MAX);
+        if (!ok) return false;
+        for (unsigned at = size[code], k = code; at; k = before[k]) text->data[text->len + --at] = last[k];
+        text->len += size[code];
+        old = code + 1;
+    }
+    return ok && append(data, &(Byte){(Byte)(hold << (8 - have))}, have > 0, SIZE_MAX);
+}
+
+// Whether the data are right to their end. The pieces have to be the text, or as much of it as they are.
+static bool read_pieces(Encoding kind, Bytes data, bool early, Pool *pool, const Buffer *text, size_t *size, bool *same)
+{
+    FilterFlow *f = filter_flow(kind, data, SIZE_MAX, early, pool);
+    Bytes chunk = {.len = 1};
+    Buffer memory = {0};
+    bool good = f != NULL;
+    *size = 0;
+    *same = true;
+    while (good && chunk.len) {
+        good = filter_next(f, &chunk, &memory);
+        *same = *same && (!good || !chunk.len ||
+                          (chunk.len <= text->len - *size && !memcmp(text->data + *size, chunk.data, chunk.len)));
+        *size += chunk.len;
+        filter_recycle(f, &memory);
+    }
+    filter_end(f);
+    ++cases;
+    return good;
+}
+
+// Read as a whole and in pieces, by one thread and by many, right, without the end and with a wrong byte.
+static bool in_pieces(bool runs, size_t len, Pool *pool)
+{
+    const Encoding kind = runs ? RUN_FILTER : LZW_FILTER;
+    const bool early = below(2);
+    Buffer data = {0}, text = {0};
+    const bool stream = begin_stream(pool);
+    bool ok = random_text(runs, len, early, &data, &text);
+    size_t size;
+    bool same;
+    for (int threads = 0; ok && threads < 2; ++threads) {
+        const Bytes most = {data.data, data.len - (runs ? 1 : 2)};
+        ok = read_pieces(kind, most, early, threads && stream ? pool : NULL, &text, &size, &same) == runs && same &&
+             (runs ? size == text.len : size + 8192 > text.len);
+    }
+    for (int damaged = 0; ok && damaged < 3; ++damaged) {
+        Buffer whole = {0};
+        if (damaged) data.data[below((unsigned)data.len)] ^= (Byte)(1 + below(255));
+        const bool valid = filter_decode(kind, bytes(&data), &whole, SIZE_MAX, early, NULL);
+        if (!damaged) ok = valid && whole.len == text.len && !memcmp(whole.data, text.data, text.len);
+        for (int threads = 0; ok && threads < 2; ++threads)
+            ok = read_pieces(kind, bytes(&data), early, threads && stream ? pool : NULL, &whole, &size, &same) == valid &&
+                 (!valid || (same && size == whole.len));
+        discard(&whole);
+    }
+    if (stream) (void)finish_stream(pool);
+    discard(&data);
+    discard(&text);
+    return ok;
+}
+
 int main(void)
 {
     Bytes invalid = {0};
@@ -119,6 +226,8 @@ int main(void)
     CHECK(match(A85_FILTER, STRING("!~>"), invalid, false));
     CHECK(match(A85_FILTER, STRING("!z"), invalid, false));
     CHECK(match(RUN_FILTER, STRING("\2abc\376Z\377A\200"), STRING("abcZZZAA"), false));
+    CHECK(match(RUN_FILTER, STRING("\2abc"), STRING("abc"), false));
+    CHECK(match(RUN_FILTER, STRING("\2abc\200\5x"), STRING("abc"), false));
     CHECK(match(RUN_FILTER, STRING("\377"), invalid, false));
     CHECK(match(RUN_FILTER, STRING("\015ab\200"), invalid, false));
     CHECK(match(RUN_FILTER, STRING("\200\0\015"), STRING(""), false));
@@ -152,6 +261,7 @@ int main(void)
     Pool *pool = pool_create();
     for (int i = 0; i < 4000; ++i) CHECK(alike(i % 2 ? HEX_FILTER : A85_FILTER, 1 + below(400), NULL));
     for (int i = 0; i < 60; ++i) CHECK(alike(i % 2 ? HEX_FILTER : A85_FILTER, 500000 + below(3000000), pool));
+    for (int i = 0; i < 40; ++i) CHECK(in_pieces(i % 4 == 0, 1000 + below(i % 3 ? 3000000 : 60000), pool));
     pool_drop(pool);
     CHECK(!mem_used());
     printf("%d lossless filter checks passed\n", cases);

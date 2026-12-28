@@ -43,14 +43,17 @@ def modes(work, binary):
 
 
 def reversals(work, binary):
-    # A long miter between two curves can move greatly when the curves
-    # are replaced by chords. A round or bevel join has no long spike.
-    code = "/G gs 12 w 10 M 80 40 m 60 40 20 40 10 40 c 30 46 50 50 80 70 c S"
-    for join, opacity in ((0, 1), (0, 0.5), (1, 0.5), (2, 0.5)):
-        pdf = document(f"{join} j " + code, resources=f"/ExtGState << /G << /CA {opacity} >> >>")
-        page = render(work, binary, pdf, 96)
-        assert bool(page) == (join != 0 or opacity == 1)
-    print("Sharp cubic stroke, alpha and join controls passed")
+    # Curves that turn back sharply, with the long spike of a miter or without it: an opacity takes its share of the same stroke.
+    def page(side, join, opacity):
+        code = f"/G gs {join} j 12 w 10 M 80 40 m {side} 30 46 50 50 80 70 c S"
+        return render(work, binary, document(code, resources=f"/ExtGState << /G << /CA {opacity} >> >>"), 96)
+
+    for join in (0, 1, 2):
+        for side in ("60 41 20 40.5 10 40 c", "60 40 20 40 10 40 c"):
+            full, half = page(side, join, 1), page(side, join, 0.5)
+            assert max(abs(2 * h - 255 - f) for f, h in zip(full[2], half[2])) < 3, (join, side)
+        assert page("60 40 20 40 10 40 c", join, 0.5) == page("10 40 l", join, 0.5) is not None
+    print("Six strokes with sharp turns, opaque and translucent, passed")
 
 
 def defaults(work, binary):

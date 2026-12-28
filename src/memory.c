@@ -11,7 +11,9 @@
 #include "memory.h"
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <string.h>
+#include <sys/resource.h>
 
 // Everything that is taken here, by the library as well, has to fit into this.
 // With the code, the stacks, the picture and the parts of the file in memory
@@ -160,6 +162,39 @@ static Allocation *changed(Allocation *a, size_t total, bool fresh)
 Budget *mem_budget(void) { return &native; }
 size_t mem_used(void) { return atomic_load_explicit(&native.used, memory_order_relaxed); }
 
+static atomic_bool over;
+static int *_Atomic told;
+bool mem_page_over(void) { return atomic_load_explicit(&over, memory_order_relaxed); }
+void mem_next_page(void) { atomic_store(&over, false); }
+
+static _Thread_local uintptr_t stack_end;  // as far as it may be used
+bool mem_stack_over(void) { return (uintptr_t)__builtin_frame_address(0) < stack_end; }
+void mem_stack_begins(void)
+{
+    enum { USUAL = 8 << 20 };
+    struct rlimit r;
+    const size_t room = getrlimit(RLIMIT_STACK, &r) || r.rlim_cur > USUAL ? USUAL : (size_t)r.rlim_cur;
+    stack_end = (uintptr_t)__builtin_frame_address(0) - room / 4 * 3;
+}
+
+static void tell(void)
+{
+    int *const flag = atomic_load(&told);
+    if (flag) *flag = 1;
+}
+
+void mem_end_page(void)
+{
+    atomic_store(&over, true);
+    tell();
+}
+
+void mem_tell(int *flag)
+{
+    atomic_store(&told, flag);
+    if (mem_page_over()) tell();
+}
+
 static bool charge(Budget *owner, size_t bytes, size_t limit)
 {
     size_t before = atomic_load_explicit(&owner->used, memory_order_relaxed);
@@ -203,7 +238,7 @@ static void *resize(Budget *owner, void *ptr, size_t bytes, size_t limit, bool f
 void *budget_resize(Budget *owner, void *ptr, size_t bytes)
 {
     if (!owner) owner = &native;
-    return resize(owner, ptr, bytes, owner->limit, false);
+    return resize(owner, ptr, bytes, owner == &native && mem_page_over() ? 0 : owner->limit, false);
 }
 
 // The library takes it well if a large block is refused, but some of its parts
@@ -217,6 +252,7 @@ void *mem_library(void *ptr, size_t bytes)
 {
     void *p = budget_resize(NULL, ptr, bytes);
     if (p || !bytes || bytes > SMALL_BLOCK) return p;
+    tell();
     p = resize(&native, ptr, bytes, MAX_BYTES + RESERVE, false);
     if (!p && last_words) last_words();
     return p;
@@ -290,13 +326,14 @@ void mem_past(const Byte *p, size_t len)
 void *mem_zero(size_t count, size_t size)
 {
     if (!size || !count || count > MAX_BYTES / size) return NULL;
-    return resize(&native, NULL, count * size, MAX_BYTES, true);
+    return resize(&native, NULL, count * size, mem_page_over() ? 0 : MAX_BYTES, true);
 }
 
 struct Block {
     Block *next;
     size_t pos, size;
-    void *adopted;
+    void (*drop)(void *);
+    void *kept;
     _Alignas(ALIGNMENT) Byte items[];
 };
 
@@ -312,7 +349,7 @@ void *take(Arena *a, size_t count, size_t size)
         if (!b) return NULL;
         b->size = cap;
         b->pos = 0;
-        b->adopted = NULL;
+        b->drop = NULL;
         b->next = a->head;
         a->head = b;
         a->held += cap;
@@ -322,13 +359,14 @@ void *take(Arena *a, size_t count, size_t size)
     return obj;
 }
 
-bool adopt(Arena *a, void *ptr)
+bool attach(Arena *a, void *ptr, void (*drop)(void *))
 {
     Block *b = mem_zero(1, sizeof *b);
     if (!b) return false;
     // Behind the head, which still has room.
     Block **at = a->head ? &a->head->next : &a->head;
-    b->adopted = ptr;
+    b->kept = ptr;
+    b->drop = drop;
     b->next = *at;
     *at = b;
     return true;
@@ -346,7 +384,7 @@ void reset(Arena *a)
     while (a->head) {
         Block *b = a->head;
         a->head = b->next;
-        mem_free(b->adopted);
+        if (b->drop) b->drop(b->kept);
         mem_free(b);
     }
     a->held = 0;

@@ -107,12 +107,12 @@ print(status, usage.ru_maxrss)
 """
 
 
-def draw(work, binary, codes, resources, pack=stream):
+def draw(work, binary, codes, resources, pack=stream, objects=OBJECTS):
     """The picture, and the memory that it took in MB."""
     path, prefix = Path(work) / "case.pdf", Path(work) / "out"
     image = prefix.with_name("out_p1.ppm")
     image.unlink(missing_ok=True)
-    path.write_bytes(document(codes, OBJECTS, resources, (SIDE, SIDE), pack=pack))
+    path.write_bytes(document(codes, objects, resources, (SIDE, SIDE), pack=pack))
     command = [sys.executable, "-S", "-c", METER, Path(binary).resolve(), path, str(SIDE), prefix, "1"]
     status, peak = map(int, subprocess.check_output(command).split())
     assert not status and image.exists(), "refused"
@@ -127,6 +127,21 @@ def stored(code):
 def halves(left, right):
     row = 3 * SIDE
     return b"".join(left[at : at + row // 2] + right[at + row // 2 : at + row] for at in range(0, SIDE * row, row))
+
+
+def comes_again(work, binary):
+    """A form with letters is drawn so often that the page is painted in parts, and once more in a later one."""
+    letters = "".join(f"BT /F 6 Tf {x} {y} Td (ab) Tj ET {x} {y + 7} 2 2 re f\n" for x in range(0, 100, 10) for y in range(0, 100, 10))
+    objects = OBJECTS + [stream(letters, FORM.replace("8 8", "100 100") + "/Resources << /Font << /F 8 0 R >> >>")]
+    pixel = "0 0 m " + "6.25 0 l 6.25 6.25 l 0 6.25 l 0 0 l " * 25 + "f"  # many times around it
+    paths = "".join(f"q .{i % 9 + 1} g 1 0 0 1 {100 + i % 64 * 6.25} {200 + i // 64 * 6.25} cm {pixel} Q\n" for i in range(900))
+    page = ".16 0 0 .16 0 0 cm\n", paths + "q 1 0 0 1 100 100 cm /Letters Do Q\n" + paths
+    often = "q 1 0 0 1 599 599 cm /Letters Do Q\n" * 5300  # in the pixel at the corner
+    once, more = (
+        draw(work, binary, [page[0] + before, page[1]], "/XObject << /Letters 12 0 R >>", objects=objects)[0]
+        for before in ("", often)
+    )
+    assert max(abs(a - b) for i, (a, b) in enumerate(zip(once, more)) if i // 3 != SIDE - 1) <= 2, "a form comes again"
 
 
 def main(binary):
@@ -155,6 +170,7 @@ def main(binary):
                     assert gap <= (4 if "F" in name else 2), (case, gap)
                     assert not long or peak < 1.3 * room + 40, (case, peak, room)
                     count += 1
+        comes_again(work, binary)
     print(f"{count} pages with a long run and other marks look like both")
 
 

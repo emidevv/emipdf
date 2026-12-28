@@ -109,6 +109,8 @@ static bool rows(void *arg, int y, int slot)
     return true;
 }
 
+static bool broken(double x) { return x != floor(x); }
+
 static bool integrate(Pool *pool, Stack s, const Placed *ops, int count, Sample *line)
 {
     int length = s.horizontal ? s.im->h : s.im->w;
@@ -129,7 +131,8 @@ static bool integrate(Pool *pool, Stack s, const Placed *ops, int count, Sample 
             return false;
         // Both interval ends must move in the same direction. If the
         // next strip covers part of this one, no later strip can hide
-        // any more of it. Equal intervals simply replace the old ink.
+        // any more of it. Equal intervals replace the old ink, unless
+        // pixels that they cover in part get darker with each.
         if (next.lo > previous.lo || next.hi > previous.hi) {
             if (direction < 0 || next.lo < previous.lo || next.hi < previous.hi) return false;
             direction = 1;
@@ -144,7 +147,9 @@ static bool integrate(Pool *pool, Stack s, const Placed *ops, int count, Sample 
 #ifndef EMIPDF_NO_RECT_STACK
             accumulate(line, previous, origin);
 #endif
-        }
+        } else if (!memcmp(&next.ink, &previous.ink, sizeof next.ink) &&
+                   (broken(next.lo) || broken(next.hi) || broken(s.left) || broken(s.right)))
+            return false;
         previous = next;
     }
 #ifdef EMIPDF_NO_RECT_STACK
@@ -238,6 +243,96 @@ bool rect_profile(Sample *line, int offset, int end, const RectRange *ranges, in
     mem_free(events);
     mem_free(tree);
     return true;
+}
+
+static bool same_range(const RectRange *a, const RectRange *b)
+{
+    return same_place(a->lo, b->lo) && same_place(a->hi, b->hi) &&
+           !memcmp(&a->ink->color, &b->ink->color, sizeof(Color));
+}
+
+int rect_passes(const RectRange *r, int count, bool whole, int *ends)
+{
+    int size = 4, passes = 0, start = 0;
+    while (size < 2 * count) size *= 2;
+    int *last = mem_new(size, sizeof *last);
+    if (!last) return 0;
+    memset(last, 0xff, size * sizeof *last);
+    for (int i = 0; i < count; ++i) {
+        if (whole && !broken(r[i].lo) && !broken(r[i].hi)) continue;
+        // Places are rounded, so that a small error does not tell them apart.
+        const double key[5] = {floor(r[i].lo * 4096 + .5), floor(r[i].hi * 4096 + .5), r[i].ink->color.r,
+                               r[i].ink->color.g, r[i].ink->color.b};
+        uint64_t h = 0;
+        for (int k = 0; k < 5; ++k) {
+            uint64_t bits;
+            memcpy(&bits, key + k, sizeof bits);
+            h = (h ^ bits) * UINT64_C(0x9e3779b97f4a7c15);
+            h ^= h >> 32;
+        }
+        int at = (int)(h & (size - 1));
+        for (; last[at] >= 0; at = (at + 1) & (size - 1)) {
+            const RectRange *q = r + last[at];
+            if (same_range(q, r + i)) break;
+        }
+        if (last[at] >= start) {
+            ends[passes++] = i;
+            start = i;
+        }
+        last[at] = i;
+    }
+    mem_free(last);
+    ends[passes++] = count;
+    return passes;
+}
+
+// How many passes from this one on paint the same.
+static int equal_passes(const RectRange *r, const int *ends, int pass, int passes)
+{
+    const int start = pass ? ends[pass - 1] : 0, n = ends[pass] - start;
+    int times = 1;
+    for (; pass + times < passes && ends[pass + times] - ends[pass + times - 1] == n; ++times)
+        for (int i = 0; i < n; ++i)
+            if (!same_range(r + start + i, r + ends[pass + times - 1] + i)) return times;
+    return times;
+}
+
+bool rect_overlay(Sample *lines, int offset, int end, const RectRange *ranges, const int *ends, int passes,
+                  const RectSide side[2], double lo, double hi)
+{
+    const size_t size = (size_t)(end - offset);
+    Sample *pass = mem_new(size, sizeof *pass);
+    if (!pass) return false;
+    memset(lines, 0, 3 * size * sizeof *lines);
+    bool ok = true;
+    for (int k = 0, times; ok && k < passes; k += times) {
+        const int start = k ? ends[k - 1] : 0;
+        double a = end, b = offset;
+        for (int i = start; i < ends[k]; ++i) {
+            a = fmin(a, ranges[i].lo);
+            b = fmax(b, ranges[i].hi);
+        }
+        times = equal_passes(ranges, ends, k, passes);
+        const int from = (int)fmax(floor(a), offset), to = (int)fmin(ceil(b), end);
+        if (from >= to) continue;
+        ok = rect_profile(pass, from, to, ranges + start, ends[k] - start);
+        for (int x = from; ok && x < to; ++x) {
+            const Sample p = pass[x - from];
+            if (!p.coverage) continue;
+            const double open = fmin(x + 1, hi) - fmax(x, lo);
+            for (int part = 0; part < 3; ++part) {
+                const RectSide s = part ? side[part - 1] : (RectSide){1, 1};
+                Sample *q = lines + part * size + (x - offset);
+                const double share = fmin(1, s.covered * p.coverage / (open * s.open)), rest = pow(1 - share, times);
+                if (!share) continue;
+                const double w = s.covered * (1 - rest) / share;
+                *q = (Sample){w * p.r + rest * q->r, w * p.g + rest * q->g, w * p.b + rest * q->b,
+                              w * p.coverage + rest * q->coverage};
+            }
+        }
+    }
+    mem_free(pass);
+    return ok;
 }
 
 // A nonlinear blend applied to a partially painted pixel doesn't in

@@ -174,20 +174,24 @@ static bool aes(bool back, const Byte *key, int size, Byte before[16], const Byt
 
 // ---- The key --------------------------------------------------------------
 
-// ISO 32000-2, algorithm 2.B, for the empty password. The version before it
-// is a plain SHA-256.
-static bool hash_salt(const Byte salt[8], bool hard, Byte out[32])
+// ISO 32000-2, algorithm 2.B, for the empty password. more: /U, if it is the owner's, else nothing. The version
+// before it is a plain SHA-256.
+static bool hash_salt(const Byte salt[8], Bytes more, bool hard, Byte out[32])
 {
-    Byte k[64], block[64 * 64], e[64 * 64];
+    Byte k[64], block[64 * (64 + 48)], e[sizeof block];
     fz_sha256 first;
     fz_sha256_init(&first);
     fz_sha256_update(&first, salt, 8);
+    fz_sha256_update(&first, more.data, more.len);
     fz_sha256_final(&first, k);
     size_t size = 32, used = 64;
     for (int i = 0; hard && (i < 64 || e[used - 1] > i - 32); ++i) {
         if (i > 1024) return false;
-        used = 64 * size;
-        for (int j = 0; j < 64; ++j) memcpy(block + j * size, k, size);
+        used = 0;
+        for (int j = 0; j < 64; ++j, used += size + more.len) {
+            memcpy(block + used, k, size);
+            memcpy(block + used + size, more.data, more.len);
+        }
         Byte iv[16];
         memcpy(iv, k + 16, 16);
         if (!aes(false, k, 16, iv, block, e, used)) return false;
@@ -242,83 +246,115 @@ static bool cipher(const Key *k, const char *which, int version, Cipher *out)
     if (name(method, "V2") && version == 4) *out = ARC4_DATA;
     else if (name(method, "AESV2") && version == 4) *out = AES_DATA;
     else if (name(method, "AESV3") && version == 5) *out = AES_LONG_DATA;
-    else return name(method, "None");
+    else return name(method, "None") || (filter.kind == DICT && !method.kind);
     return true;
 }
 
-// Algorithm 2.A. The rights are sealed with the key, so three letters in them
-// tell a right one. That saves the hash for the password, unless they are missing.
-static bool long_key(const Key *k, int revision, Lock *lock)
+// Algorithm 2.A for the password of the user or of the owner. The rights are sealed with the key, so three letters
+// in them tell a right one. That saves the hash for the password, unless they are missing.
+static bool long_key(const Key *k, int revision, bool owner, Lock *lock)
 {
-    Byte user[48], sealed[32], rights[16], test[32], hash[32], zero[16] = {0};
-    bool hard = revision == 6;
-    if ((revision != 5 && revision != 6) || !secret(k, "U", user, 48) || !secret(k, "UE", sealed, 32) ||
-        !hash_salt(user + 40, hard, hash) || !aes(true, hash, 32, zero, sealed, lock->key, 32))
+    Byte user[48], own[48], sealed[32], rights[16], test[32], hash[32], zero[16] = {0};
+    const Bytes more = {user, owner ? sizeof user : 0};
+    const bool hard = revision == 6;
+    lock->size = 32;
+    if ((revision != 5 && revision != 6) || !secret(k, "U", user, 48) || !secret(k, owner ? "O" : "U", own, 48) ||
+        !secret(k, owner ? "OE" : "UE", sealed, 32) || !hash_salt(own + 40, more, hard, hash) ||
+        !aes(true, hash, 32, zero, sealed, lock->key, 32))
         return false;
     memset(zero, 0, 16);
     if (secret(k, "Perms", rights, 16) && aes(true, lock->key, 32, zero, rights, test, 16) &&
         !memcmp(test + 9, "adb", 3))
         return true;
-    return hash_salt(user + 32, hard, test) && !memcmp(test, user, 32);
+    return hash_salt(own + 32, more, hard, test) && !memcmp(test, own, 32);
+}
+
+// It stands for the empty password.
+static const Byte padding[32] = {0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+                                 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A};
+
+// Algorithms 2 and 6 for a key of so many bytes. Whether it is the right one.
+static bool short_key(Lock *lock, int size, int revision, Bytes text, Bytes id, const Byte user[32])
+{
+    const Bytes none = {0};
+    Byte sum[16], test[32], used[16];
+    sum_md5(sum, text, none, none);
+    for (int i = 0; i < 50 && revision >= 3; ++i) sum_md5(sum, (Bytes){sum, (size_t)size}, none, none);
+    memcpy(lock->key, sum, (size_t)size);
+    lock->size = size;
+    if (revision == 2) {
+        arc4(lock->key, size, padding, test, 32);
+        return !memcmp(test, user, 32);
+    }
+    sum_md5(sum, (Bytes){padding, 32}, id, none);
+    for (int i = 0; i < 20; ++i) {
+        for (int j = 0; j < size; ++j) used[j] = (Byte)(lock->key[j] ^ i);
+        arc4(used, size, sum, test, 16);
+        memcpy(sum, test, 16);
+    }
+    return !memcmp(sum, user, 16);
+}
+
+// Algorithm 7 for an empty password of the owner: it opens that of the user, as this goes into the key.
+static void users_word(int size, int revision, const Byte owner[32], Byte out[32])
+{
+    const Bytes none = {0};
+    Byte key[16], used[16];
+    sum_md5(key, (Bytes){padding, 32}, none, none);
+    for (int i = 0; i < 50 && revision >= 3; ++i) sum_md5(key, (Bytes){key, 16}, none, none);
+    memcpy(out, owner, 32);
+    for (int i = revision >= 3 ? 19 : 0; i >= 0; --i) {
+        for (int j = 0; j < size; ++j) used[j] = (Byte)(key[j] ^ i);
+        arc4(used, size, out, out, 32);
+    }
+}
+
+// The length of a key in bytes, also if the file has that where it should have the bits. 0 if there is none.
+static int key_size(Obj v)
+{
+    const double size = v.num < 40 ? v.num : v.num / 8;
+    return size >= 5 && size <= 16 ? (int)size : 0;
 }
 
 bool lock_open(Lock *lock, Obj dict, Obj trailer, Obj (*see)(void *, Obj), void *from)
 {
-    static const Byte pad[32] = {0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E,
-                                 0x56, 0xFF, 0xFA, 0x01, 0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68,
-                                 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A};
     const Key k = {see, from, see(from, dict)};
     if (k.dict.kind != DICT || !name(entry(&k, "Filter"), "Standard")) return false;
     int version = (int)fmax(0, fmin(99, entry(&k, "V").num)), revision = (int)fmax(0, fmin(99, entry(&k, "R").num));
-    double bits = entry(&k, "Length").num, rights = entry(&k, "P").num;
+    const double rights = entry(&k, "P").num;
     bool metadata = !word(entry(&k, "EncryptMetadata"), "false");
-    if (version == 1 || version == 2) {
-        lock->strings = lock->streams = ARC4_DATA;
-        lock->size = version == 1 || revision < 3 || !bits ? 5 : (int)fmax(0, fmin(999, bits)) / 8;
-        if (lock->size < 5 || lock->size > 16) return false;
-    } else if (version == 4 || version == 5) {
-        lock->size = version == 4 ? 16 : 32;
-        if (!cipher(&k, "StrF", version, &lock->strings) || !cipher(&k, "StmF", version, &lock->streams)) return false;
-    } else return false;
+    if (version == 1 || version == 2) lock->strings = lock->streams = ARC4_DATA;
+    else if ((version != 4 && version != 5) || !cipher(&k, "StrF", version, &lock->strings) ||
+             !cipher(&k, "StmF", version, &lock->streams))
+        return false;
     // Then only attachments are encrypted, and their password is their own.
     if (lock->strings == OPEN_DATA && lock->streams == OPEN_DATA) return true;
-    if (version == 5) return long_key(&k, revision, lock);
-    Byte user[32], owner[32], sum[16], test[32], used[16];
+    // Some programs leave the password of the owner empty if only the user has one. So it is tried, too.
+    if (version == 5) return long_key(&k, revision, false, lock) || long_key(&k, revision, true, lock);
+    Byte user[32], owner[32];
     if (revision < 2 || revision > 4 || !secret(&k, "O", owner, 32) || !secret(&k, "U", user, 32) ||
         !(fabs(rights) <= 4294967296.))
         return false;
-    Buffer id = {0};
-    Obj ids = see(from, field(trailer, "ID"));
-    if (ids.kind == ARRAY && !unquote(see(from, item(ids, 0)), &id, 1024)) {
-        discard(&id);
-        return false;
-    }
+    Buffer id = {0}, text = {0};
+    const Obj ids = see(from, field(trailer, "ID"));
     uint32_t p = (uint32_t)(int64_t)rights;
     Byte tail[8] = {(Byte)p, (Byte)(p >> 8), (Byte)(p >> 16), (Byte)(p >> 24), 255, 255, 255, 255};
-    Buffer text = {0};
-    bool ok = append(&text, pad, 32, 4096) && append(&text, owner, 32, 4096) && append(&text, tail, 4, 4096) &&
-              append(&text, id.data, id.len, 4096) && (metadata || revision < 4 || append(&text, tail + 4, 4, 4096));
-    if (ok) {
-        const Bytes none = {0};
-        sum_md5(sum, bytes(&text), none, none);
-        for (int i = 0; i < 50 && revision >= 3; ++i) sum_md5(sum, (Bytes){sum, (size_t)lock->size}, none, none);
-        memcpy(lock->key, sum, (size_t)lock->size);
-        if (revision == 2) {
-            arc4(lock->key, lock->size, pad, test, 32);
-            ok = !memcmp(test, user, 32);
-        } else {
-            sum_md5(sum, (Bytes){pad, 32}, bytes(&id), none);
-            for (int i = 0; i < 20; ++i) {
-                for (int j = 0; j < lock->size; ++j) used[j] = (Byte)(lock->key[j] ^ i);
-                arc4(used, lock->size, sum, test, 16);
-                memcpy(sum, test, 16);
-            }
-            ok = !memcmp(sum, user, 16);
-        }
+    bool ok = (ids.kind != ARRAY || unquote(see(from, item(ids, 0)), &id, 1024)) && append(&text, padding, 32, 4096) &&
+              append(&text, owner, 32, 4096) && append(&text, tail, 4, 4096) && append(&text, id.data, id.len, 4096) &&
+              (metadata || revision < 4 || append(&text, tail + 4, 4, 4096));
+    // The password tells which length is right.
+    const Obj filter = named_field(entry(&k, "CF"), entry(&k, lock->streams ? "StmF" : "StrF"));
+    const int told = key_size(see(from, field(see(from, filter), "Length"))), said = key_size(entry(&k, "Length"));
+    const int size[] = {version == 4 ? told : 0, version > 1 ? said : 0, version == 4 ? 16 : 5, version == 4 ? 5 : 16};
+    bool found = false;
+    for (int i = 0; ok && !found && i < 8; ++i) {
+        if (!size[i % 4]) continue;
+        if (i >= 4) users_word(size[i % 4], revision, owner, text.data);
+        found = short_key(lock, size[i % 4], revision, bytes(&text), bytes(&id), user);
     }
     discard(&text);
     discard(&id);
-    return ok;
+    return found;
 }
 
 // ---- What it hides ---------------------------------------------------------

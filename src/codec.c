@@ -3,10 +3,9 @@
 #include "bilevel.h"
 #include "jbig2.h"
 #include "jpx.h"
-#include "filters.h"
-#include "flate.h"
 #include "func.h"
 #include "native_fitz.h"
+#include "tint.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,8 +18,7 @@
 enum {
     MAX_IMAGE_PIXELS = 32u << 20,
     MAX_PACKED_PIXELS = 512u << 20,  // of one bit
-    MAX_STREAM_BYTES = 128u << 20,
-    MAX_FILTER_CHAIN = 8
+    MAX_STREAM_BYTES = 128u << 20
 };
 
 // What is no number, like the difference of two infinite ones, becomes the lowest value.
@@ -30,9 +28,23 @@ static inline uint16_t to_u16(double x)
 { return (uint16_t)(!(x > 0) ? 0 : x >= 1 ? 65535 : (unsigned)(x * 65535.0 + 0.5)); }
 static inline Byte clamp_u8(int x) { return (Byte)(x < 0 ? 0 : x > 255 ? 255 : x); }
 
+_Atomic size_t copied_bytes;
+
+static void free_copies(SmallCopies *c)
+{
+    for (SmallCopy *v = c ? atomic_load(&c->first) : NULL, *next; v; v = next) {
+        next = v->next;
+        atomic_fetch_sub(&copied_bytes, v->bytes);
+        decoded_image_free(&v->img);
+        mem_free(v);
+    }
+    mem_free(c);
+}
+
 void decoded_image_free(DecodedImage *img)
 {
     if (!img) return;
+    free_copies(img->copies);
     mem_free(img->rgb);
     mem_free(img->rgb8);
     mem_free(img->alpha);
@@ -43,135 +55,16 @@ void decoded_image_free(DecodedImage *img)
 void decoded_mask_free(DecodedMask *mask)
 {
     if (!mask) return;
+    free_copies(mask->copies);
     mem_free(mask->alpha);
     mem_free(mask->bits);
     *mask = (DecodedMask){0};
-}
-
-static bool boolean_obj(Obj v, int fallback, int *out)
-{
-    if (!v.kind) *out = fallback;
-    else if (word(v, "false")) *out = 0;
-    else if (word(v, "true")) *out = 1;
-    else return false;
-    return true;
-}
-
-static bool param_nat(File *f, Obj dict, const char *key, size_t def, size_t max, size_t *v)
-{
-    Obj a = dict.kind ? get(f, dict, key) : (Obj){0};
-    if (!a.kind || word(a, "null")) {
-        *v = def;
-        return true;
-    }
-    return natural(a, max, v);
 }
 
 static Obj unwrap_single(File *f, Obj v)
 {
     if (v.kind == ARRAY && !item(v, 1).kind && item(v, 0).kind) return resolve(f, item(v, 0));
     return v;
-}
-
-// =========================================================================
-// 1. Predictors for ALL bit depths (1, 2, 4, 8, 16) — ISO 32000-1 §7.4.4.4
-// =========================================================================
-
-static bool apply_predictor(File *f, Obj parms, Buffer *out)
-{
-    if (!parms.kind || word(parms, "null")) return true;
-    if (parms.kind != DICT) return false;
-    size_t pred, colors, cols, bpc;
-    if (!param_nat(f, parms, "Predictor", 1, 15, &pred)) return false;
-    if (pred == 1) return true;
-    if ((pred != 2 && pred < 10) || !param_nat(f, parms, "Colors", 1, 32, &colors) || !colors ||
-        !param_nat(f, parms, "Columns", 1, 1u << 26, &cols) || !cols ||
-        !param_nat(f, parms, "BitsPerComponent", 8, 16, &bpc))
-        return false;
-    if (bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16) return false;
-    if (cols > (MAX_STREAM_BYTES * 8) / (colors * bpc)) return false;
-    size_t row = (cols * colors * bpc + 7) / 8;
-    if (!row) return false;
-
-    if (pred == 2) {
-        if (out->len % row != 0) return false;
-        size_t rows = out->len / row;
-        if (bpc == 8) {
-            for (size_t r = 0; r < rows; ++r) {
-                Byte *p = out->data + r * row;
-                for (size_t j = colors; j < row; ++j) p[j] = (Byte)(p[j] + p[j - colors]);
-            }
-        } else if (bpc == 16) {
-            for (size_t r = 0; r < rows; ++r) {
-                Byte *p = out->data + r * row;
-                for (size_t x = 1; x < cols; ++x) {
-                    for (size_t c = 0; c < colors; ++c) {
-                        size_t cur = (x * colors + c) * 2;
-                        size_t prv = ((x - 1) * colors + c) * 2;
-                        unsigned a = ((unsigned)p[prv] << 8) | p[prv + 1];
-                        unsigned b = ((unsigned)p[cur] << 8) | p[cur + 1];
-                        unsigned s = (a + b) & 0xFFFFu;
-                        p[cur] = (Byte)(s >> 8);
-                        p[cur + 1] = (Byte)(s & 0xFFu);
-                    }
-                }
-            }
-        } else {
-            unsigned mask = (1u << bpc) - 1u;
-            for (size_t r = 0; r < rows; ++r) {
-                Byte *p = out->data + r * row;
-                unsigned prev[32] = {0};
-                for (size_t x = 0; x < cols; ++x) {
-                    for (size_t c = 0; c < colors; ++c) {
-                        size_t bit = (x * colors + c) * bpc;
-                        size_t idx = bit >> 3;
-                        unsigned shift = (unsigned)(8 - bpc - (bit & 7));
-                        unsigned raw = (p[idx] >> shift) & mask;
-                        unsigned val = (raw + prev[c]) & mask;
-                        p[idx] = (Byte)((p[idx] & ~(mask << shift)) | (val << shift));
-                        prev[c] = val;
-                    }
-                }
-            }
-        }
-        return true;
-    }
-
-    // PNG predictors 10..15: byte-level with bpp = max(1, (colors * bpc + 7) / 8)
-    size_t step = row + 1;
-    if (out->len % step != 0) return false;
-    int bpp = (int)((colors * bpc + 7) / 8);
-    if (bpp < 1) bpp = 1;
-    size_t dst = 0;
-    for (size_t i = 0; i < out->len; i += step) {
-        int kind = out->data[i];
-        memmove(out->data + dst, out->data + i + 1, row);
-        if (!predict_row(out->data + dst, dst ? out->data + dst - row : NULL, row, bpp, kind)) return false;
-        dst += row;
-    }
-    out->len = dst;
-    return true;
-}
-
-static bool rle_decode_lenient(Bytes src, Buffer *out, size_t limit, Pool *pool)
-{
-    if (filter_decode(RUN_FILTER, src, out, limit, false, pool)) return true;
-    out->len = 0;
-    for (size_t i = 0; i < src.len;) {
-        unsigned c = src.data[i++];
-        if (c == 128) return true;
-        if (c < 128) {
-            size_t count = c + 1;
-            if (count > src.len - i || !append(out, src.data + i, count, limit)) return false;
-            i += count;
-        } else {
-            size_t count = 257 - c;
-            if (i == src.len || count > limit - out->len || !reserve(out, out->len + count, limit)) return false;
-            memset(out->data + out->len, src.data[i++], count);
-            out->len += count;
-        }
-    }
-    return true;
 }
 
 // =========================================================================
@@ -205,7 +98,8 @@ typedef struct {
     size_t len, pos;
     uint64_t bitbuf;
     int bitcnt;
-    bool hit_marker;
+    unsigned filled;         // bits that follow the end of the data
+    bool hit_marker, zeros;  // zeros: they are zeros and not ones
     Byte marker;
 } JpegBits;
 
@@ -215,29 +109,19 @@ static void jbits_init(JpegBits *b, const Byte *data, size_t len, size_t pos)
 static void jbits_fill_slow(JpegBits *b)
 {
     while (b->bitcnt <= 55) {
-        if (b->hit_marker || b->pos >= b->len) {
-            b->bitbuf |= (uint64_t)0xFFu << (56 - b->bitcnt);
-            b->bitcnt += 8;
-            continue;
-        }
-        Byte c = b->data[b->pos++];
-        if (c == 0xFF) {
+        bool ended = b->hit_marker || b->pos >= b->len;
+        Byte c = ended ? 0 : b->data[b->pos++];
+        if (!ended && c == 0xFF) {
             while (b->pos < b->len && b->data[b->pos] == 0xFF) ++b->pos;
-            if (b->pos >= b->len) {
-                b->hit_marker = true;
-                b->marker = 0xD9;
-                b->bitbuf |= (uint64_t)0xFFu << (56 - b->bitcnt);
-                b->bitcnt += 8;
-                continue;
-            }
-            Byte next = b->data[b->pos++];
+            const Byte next = b->pos < b->len ? b->data[b->pos++] : 0xD9;
             if (next != 0x00) {
-                b->hit_marker = true;
+                b->hit_marker = ended = true;
                 b->marker = next;
-                b->bitbuf |= (uint64_t)0xFFu << (56 - b->bitcnt);
-                b->bitcnt += 8;
-                continue;
             }
+        }
+        if (ended) {
+            b->filled += 8;
+            c = b->zeros ? 0 : 0xFF;
         }
         b->bitbuf |= (uint64_t)c << (56 - b->bitcnt);
         b->bitcnt += 8;
@@ -283,20 +167,6 @@ static int jbits_huff_slow(JpegBits *b, const JpegHuff *h)
         }
     }
     return -1;
-}
-
-static inline int jbits_huff(JpegBits *b, const JpegHuff *h)
-{
-    if (b->bitcnt < 16) jbits_fill(b);
-    unsigned peek = (unsigned)(b->bitbuf >> (64 - HUFF_FAST_BITS));
-    int32_t e = h->fast_raw[peek];
-    if (e) {
-        int len = e & 0xFF;
-        b->bitbuf <<= len;
-        b->bitcnt -= len;
-        return e >> 8;
-    }
-    return jbits_huff_slow(b, h);
 }
 
 static inline int jbits_extend(int v, int t)
@@ -375,7 +245,7 @@ static const Byte ZZ[64] = {0,  1,  8,  16, 9,  2,  3,  10, 17, 24, 32, 25, 18, 
 
 typedef struct {
     int w, h, nf, maxH, maxV, mcus_x, mcus_y;
-    bool progressive, has_sof, has_adobe;
+    bool progressive, has_sof, has_adobe, has_jfif;
     int adobe_transform, restart_interval;
     int cid[4], H[4], V[4], tq[4];
     int qt[4][64];
@@ -392,11 +262,25 @@ static void jpeg_free(JpegState *j)
     memset(j->coeffs, 0, sizeof j->coeffs);
 }
 
+// A segment of quantizers.
+static bool jpeg_read_quant(JpegState *j, const Byte *seg, size_t len)
+{
+    for (size_t p = 0; p < len;) {
+        const unsigned wide = seg[p] >> 4, t = seg[p] & 15;
+        if (t > 3 || wide > 1 || len - ++p < (wide ? 128u : 64u)) return false;
+        for (int k = 0; k < 64; ++k, p += 1 + wide)
+            j->qt[t][k] = j->qt_nat[t][ZZ[k]] = wide ? (int)u16be(seg + p) : seg[p];
+        j->qt_ok[t] = true;
+    }
+    return true;
+}
+
 static bool jpeg_consume_restart(JpegBits *br, int expected_rst)
 {
     // Discard remaining bits in current byte
     br->bitcnt = 0;
     br->bitbuf = 0;
+    br->filled = 0;
     if (br->hit_marker) {
         if (br->marker != (Byte)(0xD0 + (expected_rst & 7))) return false;
         br->hit_marker = false;
@@ -577,93 +461,6 @@ static inline bool jpeg_decode_block_skip_ac(JpegBits *br, const JpegHuff *hdc, 
         if (br->bitcnt < s) jbits_fill(br);
         br->bitbuf <<= s;
         br->bitcnt -= s;
-    }
-    return true;
-}
-
-static bool jpeg_decode_block_prog(JpegBits *br, const JpegHuff *hdc, const JpegHuff *hac, int *dc_pred, int *eobrun,
-                                   int Ss, int Se, int Ah, int Al, int16_t *blk)
-{
-    if (Ss == 0) {
-        if (Ah == 0) {
-            int t = jbits_huff(br, hdc);
-            if (t < 0 || t > 11) return false;
-            int diff = t ? jbits_extend(jbits_get(br, t), t) : 0;
-            (void)jpeg_add_dc(dc_pred, diff);
-            blk[0] = (int16_t)((unsigned)(*dc_pred) << Al);
-        } else {
-            unsigned bit = (unsigned)jbits_get(br, 1);
-            blk[0] = (int16_t)((uint16_t)blk[0] | (uint16_t)(bit << Al));
-        }
-        return true;
-    }
-    if (Ah == 0) {
-        if (*eobrun > 0) {
-            --(*eobrun);
-            return true;
-        }
-        for (int k = Ss; k <= Se;) {
-            int rs = jbits_huff(br, hac);
-            if (rs < 0) return false;
-            int r = rs >> 4, s = rs & 15;
-            if (s == 0) {
-                if (r == 15) {
-                    k += 16;
-                    continue;
-                }
-                *eobrun = (1 << r) + (r ? jbits_get(br, r) : 0) - 1;
-                break;
-            }
-            if (s > 10) return false;
-            k += r;
-            if (k > Se) return false;
-            int v = jbits_extend(jbits_get(br, s), s);
-            blk[k] = (int16_t)((unsigned)v << Al);
-            ++k;
-        }
-        return true;
-    }
-    // Progressive AC refinement (ITU-T T.81 Annex G.1.2.3)
-    int p1 = 1 << Al, m1 = -p1;
-    int k = Ss;
-    if (*eobrun > 0) {
-        for (; k <= Se; ++k) {
-            if (blk[k] != 0 && jbits_get(br, 1)) blk[k] = (int16_t)(blk[k] + (blk[k] > 0 ? p1 : m1));
-        }
-        --(*eobrun);
-        return true;
-    }
-    while (k <= Se) {
-        int rs = jbits_huff(br, hac);
-        if (rs < 0) return false;
-        int r = rs >> 4, s = rs & 15;
-        int val = 0;
-        if (s == 0) {
-            if (r < 15) {
-                *eobrun = (1 << r) + (r ? jbits_get(br, r) : 0);
-                for (; k <= Se; ++k) {
-                    if (blk[k] != 0 && jbits_get(br, 1)) blk[k] = (int16_t)(blk[k] + (blk[k] > 0 ? p1 : m1));
-                }
-                --(*eobrun);
-                return true;
-            }
-        } else if (s == 1) {
-            val = jbits_get(br, 1) ? p1 : m1;
-        } else return false;
-        while (k <= Se) {
-            if (blk[k] != 0) {
-                if (jbits_get(br, 1)) blk[k] = (int16_t)(blk[k] + (blk[k] > 0 ? p1 : m1));
-            } else {
-                if (r == 0) break;
-                --r;
-            }
-            ++k;
-        }
-        if (s == 1) {
-            if (k > Se) return false;
-            blk[k] = (int16_t)val;
-        }
-        ++k;
     }
     return true;
 }
@@ -1564,17 +1361,6 @@ static inline void jpeg_idct_block_scaled(int div, bool dc_only, const int16_t *
     }
 }
 
-static void jpeg_idct_block_scaled_zz(int div, const int16_t *in_zz, const int32_t *qt, Byte *dst, int stride)
-{
-    if (div == 8) {
-        idct_1x1_dc(in_zz[0], qt[0], dst);
-        return;
-    }
-    int16_t nat[64];
-    for (int k = 0; k < 64; ++k) nat[ZZ[k]] = in_zz[k];
-    jpeg_idct_block_scaled(div, false, nat, qt, dst, stride);
-}
-
 // =========================================================================
 // Vectorized Fancy Upsampling ([3/4, 1/4]) and YCbCr/YCCK Color Conversion
 // (AVX2 + AArch64 NEON twin + scalar fallback)
@@ -1974,6 +1760,10 @@ static inline void jpeg_emit_row(const JpegState *j, const JpegScaleGeom *g, int
         bool v2 = g->eff_v2[c];
         if (!h2 && !v2) {
             cp[c] = row_cur[c] + cx0;
+        } else if (h2 && j->w <= 4) {
+            // One or two samples of colour across are repeated, as other readers do, not mixed.
+            for (int x = cx0; x < cx1; ++x) up_buf[c][x - cx0] = row_cur[c][x >> 1];
+            cp[c] = up_buf[c];
         } else if (!h2 && v2) {
             upsample_h1v2_row(row_cur[c] + cx0, row_nbr[c] + cx0, vis_w, (y & 1) ? 2 : 1, up_buf[c]);
             cp[c] = up_buf[c];
@@ -2033,11 +1823,13 @@ static inline void jpeg_emit_row(const JpegState *j, const JpegScaleGeom *g, int
     }
 }
 
+// The mark of Adobe in the data counts more than /ColorTransform (ISO 32000-1, 7.4.8, table 13). Without both,
+// components with the names R, G and B are these colours, but not in a file of JFIF, which has no others than YCbCr.
 static inline int jpeg_do_transform(const JpegState *j, int color_transform)
 {
+    if (j->has_adobe) return j->nf >= 3 && j->adobe_transform;
     if (color_transform >= 0) return color_transform;
-    if (j->has_adobe) return (j->nf == 3 && j->adobe_transform == 1) || (j->nf == 4 && j->adobe_transform == 2);
-    if (j->nf == 3) return !(j->cid[0] == 'R' && j->cid[1] == 'G' && j->cid[2] == 'B');
+    if (j->nf == 3) return j->has_jfif || j->cid[0] != 'R' || j->cid[1] != 'G' || j->cid[2] != 'B';
     return 0;
 }
 
@@ -4233,699 +4025,415 @@ static bool prog_idct_block_row(void *arg, int by, int slot)
     for (int bx = bx0; bx < bx1; ++bx) {
         const int16_t *blk = j->coeffs[c] + ((size_t)by * (size_t)bw + (size_t)bx) * 64;
         Byte *dst = ij->plane + (size_t)(by * bs) * (size_t)pwc + (size_t)(bx * bs);
-        if (j->progressive) jpeg_idct_block_scaled_zz(cdiv, blk, qt, dst, pwc);
-        else jpeg_idct_block_scaled(cdiv, false, blk, qt, dst, pwc);
+        jpeg_idct_block_scaled(cdiv, false, blk, qt, dst, pwc);
     }
     return true;
 }
 
 enum { MAX_JPEG_SCANS = 256 };
 
-// Fast progressive JPEG decoder (ITU-T T.81 Annex G):
-//   - Pre-scans markers to snapshot per-scan DHT/DRI state and boundaries.
-//   - Keeps DC (blk[0]) and AC nonzero bitmasks (nz_mask[1..63]) in compact
-//     arrays so AC coefficients need no upfront zeroing and AC refinement
-//     skips zero coefficients via bitmasks instead of scanning 63 shorts.
-//   - Runs independent tracks (DC, and per-component AC) in parallel.
-//   - Fuses sparse-scatter IDCT, upsampling, color transform, and strip emit.
+// Progressive JPEG (ITU-T T.81, annex G). First all markers are read, then the scans. The first coefficients of the
+// blocks lie together. The others lie apart, and a mask for every block says which of them are not zero: so they need
+// no zeroing, and a scan that refines them finds them quickly. Scans that have nothing to do with each other are read
+// at the same time. Where the data of a scan end early, the rest stays as the scans before it have left it.
 typedef struct {
     size_t data_pos, next_pos;
-    bool next_eoi;
     int ns, sc[4], dc_idx[4], ac_idx[4];
     int Ss, Se, Ah, Al, dri;
 } ProgScan;
 
-static size_t prog_scan_end_pos(Bytes raw, const JpegBits *br, bool *hit_eoi)
-{
-    *hit_eoi = false;
-    if (br->hit_marker) {
-        if (br->marker == 0xD9) {
-            *hit_eoi = true;
-            return br->pos;
-        }
-        if (br->pos < 2) return SIZE_MAX;
-        size_t p = br->pos - 2;
-        while (p > 0 && raw.data[p] != 0xFF) --p;
-        return p;
-    }
-    size_t p = br->pos;
-    while (p < raw.len && raw.data[p] != 0xFF) ++p;
-    return p;
-}
+typedef struct {
+    const JpegState *j;
+    Bytes raw;
+    const JpegHuff *tables;
+    int16_t *dc[4], *ac[4];  // ac: nothing for a component of which only the means are seen
+    uint64_t *nz[4];
+} ProgCoefs;
 
-#define PROG_REFILL_NOW()                                                    \
-    do {                                                                     \
-        if (!br.hit_marker && end - p >= 4) {                                \
-            uint32_t w4_;                                                    \
-            memcpy(&w4_, p, 4);                                              \
-            if ((((~w4_) - 0x01010101u) & w4_ & 0x80808080u) == 0) {         \
-                bitbuf |= (uint64_t)__builtin_bswap32(w4_) << (32 - bitcnt); \
-                p += 4;                                                      \
-                bitcnt += 32;                                                \
-            } else {                                                         \
-                br.bitbuf = bitbuf;                                          \
-                br.bitcnt = bitcnt;                                          \
-                br.pos = (size_t)(p - br.data);                              \
-                jbits_fill_slow(&br);                                        \
-                bitbuf = br.bitbuf;                                          \
-                bitcnt = br.bitcnt;                                          \
-                p = br.data + br.pos;                                        \
-            }                                                                \
-        } else {                                                             \
-            br.bitbuf = bitbuf;                                              \
-            br.bitcnt = bitcnt;                                              \
-            br.pos = (size_t)(p - br.data);                                  \
-            jbits_fill_slow(&br);                                            \
-            bitbuf = br.bitbuf;                                              \
-            bitcnt = br.bitcnt;                                              \
-            p = br.data + br.pos;                                            \
-        }                                                                    \
+// A scan with the masks that it changes. Its units are blocks, or MCUs if it has several components.
+typedef struct {
+    const ProgCoefs *of;
+    const ProgScan *sc;
+    uint64_t *nz;
+    size_t *starts;  // of the restart intervals
+    int units, step, parts;
+} ProgRun;
+
+#define PROG_OPEN(in)              \
+    JpegBits br = *(in);           \
+    uint64_t bitbuf = br.bitbuf;   \
+    int bitcnt = br.bitcnt;        \
+    const Byte *p = br.data + br.pos, *const end = br.data + br.len
+#define PROG_SAVE() (br.bitbuf = bitbuf, br.bitcnt = bitcnt, br.pos = (size_t)(p - br.data))
+#define PROG_LOAD() (bitbuf = br.bitbuf, bitcnt = br.bitcnt, p = br.data + br.pos)
+#define PROG_ENDED() (br.filled > (unsigned)bitcnt)
+#define PROG_TAKE(n) (bitbuf <<= (n), bitcnt -= (n))
+#define PROG_REFILL()                                                    \
+    do {                                                                 \
+        uint32_t w4_ = UINT32_MAX;                                       \
+        if (!br.hit_marker && end - p >= 4) memcpy(&w4_, p, 4);          \
+        if ((((~w4_) - 0x01010101u) & w4_ & 0x80808080u) == 0) {         \
+            bitbuf |= (uint64_t)__builtin_bswap32(w4_) << (32 - bitcnt); \
+            p += 4;                                                      \
+            bitcnt += 32;                                                \
+        } else {                                                         \
+            PROG_SAVE();                                                 \
+            jbits_fill_slow(&br);                                        \
+            PROG_LOAD();                                                 \
+        }                                                                \
     } while (0)
 
-static bool prog_check_end(Bytes raw, const ProgScan *sc, const JpegBits *br)
-{
-    bool hit_eoi = false;
-    size_t ep = prog_scan_end_pos(raw, br, &hit_eoi);
-    if (hit_eoi) return sc->next_eoi && ep == sc->next_pos + 2;
-    return ep == sc->next_pos;
-}
+// The blocks of a component that is alone in its scan.
+static int prog_across(const JpegState *j, int c) { return ((j->w * j->H[c] + j->maxH - 1) / j->maxH + 7) / 8; }
+static int prog_down(const JpegState *j, int c) { return ((j->h * j->V[c] + j->maxV - 1) / j->maxV + 7) / 8; }
 
-static bool prog_finish_range(Bytes raw, const ProgScan *sc, JpegBits *br, bool is_last, int rst_idx, size_t expect_end)
+static bool prog_dc_units(const ProgRun *r, JpegBits *in, int lo, int hi)
 {
-    if (is_last) return prog_check_end(raw, sc, br);
-    return jpeg_consume_restart(br, rst_idx) && br->pos == expect_end;
-}
-
-static bool prog_run_dc_range(const JpegState *j, Bytes raw, const ProgScan *sc, const JpegHuff *hpool,
-                              int16_t *dc_arr[4], size_t start_pos, size_t expect_end, int unit_lo, int unit_hi,
-                              int rst_base, bool is_last)
-{
-    JpegBits br;
-    jbits_init(&br, raw.data, raw.len, start_pos);
-    uint64_t bitbuf = 0;
-    int bitcnt = 0;
-    const Byte *p = br.data + br.pos;
-    const Byte *end = br.data + br.len;
-    int dc_pred[4] = {0};
-    int dri = is_last && unit_lo == 0 ? sc->dri : 0;
-    int rst_todo = dri, rst_idx = rst_base;
-    int Al = sc->Al;
-
-    if (sc->ns == 1) {
-        int c = sc->sc[0];
-        int cw_px = (j->w * j->H[c] + j->maxH - 1) / j->maxH;
-        int nbx = (cw_px + 7) / 8;
-        const JpegHuff *hdc = sc->Ah == 0 ? &hpool[sc->dc_idx[0]] : NULL;
-        int16_t *dst_base = dc_arr[c];
-        int bw = j->bw[c];
-        int by = unit_lo / nbx, bx = unit_lo - by * nbx;
-        int16_t *row = dst_base + (size_t)by * (size_t)bw;
-        for (int u = unit_lo; u < unit_hi; ++u) {
-            int16_t *dst = row + bx;
-            if (sc->Ah == 0) {
-                if (bitcnt < 16) PROG_REFILL_NOW();
-                int32_t de = hdc->fast_dc[(unsigned)(bitbuf >> (64 - HUFF_FAST_BITS))];
-                int diff;
-                if (de) {
-                    int tag = (de >> 8) & 3;
-                    int len = de & 15;
-                    bitbuf <<= len;
-                    bitcnt -= len;
-                    if (tag == 2) {
-                        diff = de >> 16;
-                    } else {
-                        int t = (de >> 16) & 0xFF;
-                        if (bitcnt < t) PROG_REFILL_NOW();
-                        int v = (int)(bitbuf >> (64 - t));
-                        bitbuf <<= t;
-                        bitcnt -= t;
-                        diff = jbits_extend(v, t);
+    const JpegState *j = r->of->j;
+    const ProgScan *sc = r->sc;
+    const bool alone = sc->ns == 1;
+    const int across = alone ? prog_across(j, sc->sc[0]) : j->mcus_x, Al = sc->Al;
+    int y = lo / across, x = lo % across, pred[4] = {0};
+    PROG_OPEN(in);
+    for (int u = lo; u < hi && !PROG_ENDED(); ++u) {
+        for (int i = 0; i < sc->ns; ++i) {
+            const int c = sc->sc[i], wide = alone ? 1 : j->H[c], high = alone ? 1 : j->V[c];
+            const JpegHuff *hdc = sc->Ah ? NULL : &r->of->tables[sc->dc_idx[i]];
+            for (int vy = 0; vy < high; ++vy) {
+                int16_t *row = r->of->dc[c] + (size_t)(y * high + vy) * (size_t)j->bw[c] + (size_t)(x * wide);
+                for (int vx = 0; vx < wide; ++vx) {
+                    if (sc->Ah) {
+                        if (bitcnt == 0) PROG_REFILL();
+                        row[vx] = (int16_t)((uint16_t)row[vx] | (uint16_t)((unsigned)(bitbuf >> 63) << Al));
+                        PROG_TAKE(1);
+                        continue;
                     }
-                } else {
-                    br.bitbuf = bitbuf;
-                    br.bitcnt = bitcnt;
-                    br.pos = (size_t)(p - br.data);
-                    int t = jbits_huff_slow(&br, hdc);
-                    if (t < 0 || t > 11) return false;
-                    diff = t ? jbits_extend(jbits_get(&br, t), t) : 0;
-                    bitbuf = br.bitbuf;
-                    bitcnt = br.bitcnt;
-                    p = br.data + br.pos;
+                    if (bitcnt < 16) PROG_REFILL();
+                    const int32_t de = hdc->fast_dc[(unsigned)(bitbuf >> (64 - HUFF_FAST_BITS))];
+                    int diff = de >> 16;
+                    if (de) {
+                        PROG_TAKE(de & 15);
+                        if (((de >> 8) & 3) != 2) {
+                            const int t = diff & 0xFF;
+                            if (bitcnt < t) PROG_REFILL();
+                            diff = jbits_extend((int)(bitbuf >> (64 - t)), t);
+                            PROG_TAKE(t);
+                        }
+                    } else {
+                        PROG_SAVE();
+                        const int t = jbits_huff_slow(&br, hdc);
+                        if (t < 0 || t > 11) return false;
+                        diff = jbits_extend(jbits_get(&br, t), t);
+                        PROG_LOAD();
+                    }
+                    (void)jpeg_add_dc(&pred[c], diff);
+                    row[vx] = (int16_t)((unsigned)pred[c] << Al);
                 }
-                (void)jpeg_add_dc(&dc_pred[c], diff);
-                *dst = (int16_t)((unsigned)dc_pred[c] << Al);
-            } else {
-                if (bitcnt == 0) PROG_REFILL_NOW();
-                unsigned bit = (unsigned)(bitbuf >> 63);
-                bitbuf <<= 1;
-                --bitcnt;
-                *dst = (int16_t)((uint16_t)*dst | (uint16_t)(bit << Al));
-            }
-            if (++bx == nbx) {
-                bx = 0;
-                ++by;
-                row += bw;
-            }
-            if (dri && --rst_todo == 0 && u + 1 < unit_hi) {
-                br.bitbuf = bitbuf;
-                br.bitcnt = bitcnt;
-                br.pos = (size_t)(p - br.data);
-                if (!jpeg_consume_restart(&br, rst_idx++)) return false;
-                bitbuf = br.bitbuf;
-                bitcnt = br.bitcnt;
-                p = br.data + br.pos;
-                dc_pred[c] = 0;
-                rst_todo = dri;
             }
         }
-    } else {
-        const JpegHuff *hdcs[4] = {0};
-        if (sc->Ah == 0)
-            for (int i = 0; i < sc->ns; ++i) hdcs[i] = &hpool[sc->dc_idx[i]];
-        int mx_n = j->mcus_x;
-        int my = unit_lo / mx_n, mx = unit_lo - my * mx_n;
-        for (int u = unit_lo; u < unit_hi; ++u) {
-            for (int i = 0; i < sc->ns; ++i) {
-                int c = sc->sc[i];
-                const JpegHuff *hdc = hdcs[i];
-                int bw = j->bw[c];
-                for (int vy = 0; vy < j->V[c]; ++vy) {
-                    int16_t *row = dc_arr[c] + (size_t)(my * j->V[c] + vy) * (size_t)bw + (size_t)(mx * j->H[c]);
-                    for (int vx = 0; vx < j->H[c]; ++vx) {
-                        if (sc->Ah == 0) {
-                            if (bitcnt < 16) PROG_REFILL_NOW();
-                            int32_t de = hdc->fast_dc[(unsigned)(bitbuf >> (64 - HUFF_FAST_BITS))];
-                            int diff;
-                            if (de) {
-                                int tag = (de >> 8) & 3;
-                                int len = de & 15;
-                                bitbuf <<= len;
-                                bitcnt -= len;
-                                if (tag == 2) {
-                                    diff = de >> 16;
-                                } else {
-                                    int t = (de >> 16) & 0xFF;
-                                    if (bitcnt < t) PROG_REFILL_NOW();
-                                    int v = (int)(bitbuf >> (64 - t));
-                                    bitbuf <<= t;
-                                    bitcnt -= t;
-                                    diff = jbits_extend(v, t);
-                                }
-                            } else {
-                                br.bitbuf = bitbuf;
-                                br.bitcnt = bitcnt;
-                                br.pos = (size_t)(p - br.data);
-                                int t = jbits_huff_slow(&br, hdc);
-                                if (t < 0 || t > 11) return false;
-                                diff = t ? jbits_extend(jbits_get(&br, t), t) : 0;
-                                bitbuf = br.bitbuf;
-                                bitcnt = br.bitcnt;
-                                p = br.data + br.pos;
-                            }
-                            (void)jpeg_add_dc(&dc_pred[c], diff);
-                            row[vx] = (int16_t)((unsigned)dc_pred[c] << Al);
-                        } else {
-                            if (bitcnt == 0) PROG_REFILL_NOW();
-                            unsigned bit = (unsigned)(bitbuf >> 63);
-                            bitbuf <<= 1;
-                            --bitcnt;
-                            row[vx] = (int16_t)((uint16_t)row[vx] | (uint16_t)(bit << Al));
-                        }
-                    }
-                }
-            }
-            if (++mx == mx_n) {
-                mx = 0;
-                ++my;
-            }
-            if (dri && --rst_todo == 0 && u + 1 < unit_hi) {
-                br.bitbuf = bitbuf;
-                br.bitcnt = bitcnt;
-                br.pos = (size_t)(p - br.data);
-                if (!jpeg_consume_restart(&br, rst_idx++)) return false;
-                bitbuf = br.bitbuf;
-                bitcnt = br.bitcnt;
-                p = br.data + br.pos;
-                memset(dc_pred, 0, sizeof dc_pred);
-                rst_todo = dri;
-            }
+        if (++x == across) {
+            x = 0;
+            ++y;
         }
     }
-    br.bitbuf = bitbuf;
-    br.bitcnt = bitcnt;
-    br.pos = (size_t)(p - br.data);
-    return prog_finish_range(raw, sc, &br, is_last, rst_base, expect_end);
+    PROG_SAVE();
+    *in = br;
+    return true;
 }
 
-static bool prog_run_ac_first_range(const JpegState *j, Bytes raw, const ProgScan *sc, const JpegHuff *hac,
-                                    int16_t *ac_arr, uint64_t *nz_arr, size_t start_pos, size_t expect_end, int unit_lo,
-                                    int unit_hi, int rst_base, bool is_last)
+static bool prog_ac_units(const ProgRun *r, JpegBits *in, int lo, int hi)
 {
-    int c = sc->sc[0];
-    int cw_px = (j->w * j->H[c] + j->maxH - 1) / j->maxH;
-    int nbx = (cw_px + 7) / 8;
-    int bw = j->bw[c];
-    int Ss = sc->Ss, Se = sc->Se, Al = sc->Al;
-
-    JpegBits br;
-    jbits_init(&br, raw.data, raw.len, start_pos);
-    uint64_t bitbuf = 0;
-    int bitcnt = 0;
-    const Byte *p = br.data + br.pos;
-    const Byte *end = br.data + br.len;
-    int dri = is_last && unit_lo == 0 ? sc->dri : 0;
-    int eobrun = 0, rst_todo = dri, rst_idx = rst_base;
-
-    int by = unit_lo / nbx, bx = unit_lo - by * nbx;
-    size_t row_b = (size_t)by * (size_t)bw;
-    for (int u = unit_lo; u < unit_hi; ++u) {
-        if (eobrun > 0) {
-            if (!dri) {
-                int skip = unit_hi - u;
-                if (skip > eobrun) skip = eobrun;
-                eobrun -= skip;
-                u += skip;
-                if (u >= unit_hi) break;
-                by = u / nbx;
-                bx = u - by * nbx;
-                row_b = (size_t)by * (size_t)bw;
-                --u;
-                continue;
-            }
-            --eobrun;
-        } else {
-            size_t bidx = row_b + (size_t)bx;
-            int16_t *blk = ac_arr + bidx * 64;
-            uint64_t nz = nz_arr[bidx];
-            for (int k = Ss; k <= Se;) {
-                if (bitcnt < 16) PROG_REFILL_NOW();
-                unsigned peek = (unsigned)(bitbuf >> (64 - HUFF_FAST_BITS));
-                int32_t ae = hac->fast_ac[peek];
-                if (ae) {
-                    int tag = (ae >> 8) & 3;
-                    int len = ae & 15;
-                    bitbuf <<= len;
-                    bitcnt -= len;
-                    if (tag == 2) {
-                        k += (ae >> 4) & 15;
-                        if (k > Se) return false;
-                        int16_t nv = (int16_t)((unsigned)(ae >> 16) << Al);
-                        blk[k] = nv;
-                        if (nv) nz |= UINT64_C(1) << k;
-                        else nz &= ~(UINT64_C(1) << k);
-                        ++k;
-                        continue;
-                    }
-                    if (tag == 3) {
-                        k += 16;
-                        continue;
-                    }
-                    if (tag == 1) {
-                        int r = (hac->fast_raw[peek] >> 12) & 15;
-                        if (r) {
-                            if (bitcnt < r) PROG_REFILL_NOW();
-                            int ex = (int)(bitbuf >> (64 - r));
-                            bitbuf <<= r;
-                            bitcnt -= r;
-                            eobrun = (1 << r) + ex - 1;
-                        } else {
-                            eobrun = 0;
-                        }
-                        break;
-                    }
-                    int sym = (ae >> 16) & 0xFF;
-                    int r = sym >> 4, s = sym & 15;
-                    k += r;
-                    if (k > Se) return false;
-                    if (bitcnt < s) PROG_REFILL_NOW();
-                    int v = (int)(bitbuf >> (64 - s));
-                    bitbuf <<= s;
-                    bitcnt -= s;
-                    int16_t nv = (int16_t)((unsigned)jbits_extend(v, s) << Al);
-                    blk[k] = nv;
-                    if (nv) nz |= UINT64_C(1) << k;
-                    else nz &= ~(UINT64_C(1) << k);
-                    ++k;
-                    continue;
+    const JpegState *j = r->of->j;
+    const ProgScan *sc = r->sc;
+    const JpegHuff *hac = &r->of->tables[sc->ac_idx[0]];
+    const int c = sc->sc[0], across = prog_across(j, c), Ss = sc->Ss, Se = sc->Se, Al = sc->Al;
+    int y = lo / across, x = lo % across, run;  // run: so many blocks after this one have nothing
+    PROG_OPEN(in);
+    for (int u = lo; u < hi && !PROG_ENDED(); u += 1 + run) {
+        const size_t at = (size_t)y * (size_t)j->bw[c] + (size_t)x;
+        int16_t *blk = r->of->ac[c] + at * 64;
+        uint64_t nz = r->nz[at];
+        run = 0;
+        for (int k = Ss; k <= Se; ++k) {
+            if (bitcnt < 16) PROG_REFILL();
+            const unsigned peek = (unsigned)(bitbuf >> (64 - HUFF_FAST_BITS));
+            const int32_t ae = hac->fast_ac[peek];
+            int value = ae >> 16;
+            if (((ae >> 8) & 3) == 2) {
+                PROG_TAKE(ae & 15);
+                k += (ae >> 4) & 15;
+            } else {
+                int symbol = hac->fast_raw[peek] >> 8;
+                if (hac->fast_raw[peek]) {
+                    PROG_TAKE(hac->fast_raw[peek] & 0xFF);
+                } else {
+                    PROG_SAVE();
+                    symbol = jbits_huff_slow(&br, hac);
+                    PROG_LOAD();
                 }
-                br.bitbuf = bitbuf;
-                br.bitcnt = bitcnt;
-                br.pos = (size_t)(p - br.data);
-                int rs = jbits_huff_slow(&br, hac);
-                if (rs < 0) return false;
-                int r = rs >> 4, s = rs & 15;
-                if (s == 0) {
-                    if (r == 15) {
-                        bitbuf = br.bitbuf;
-                        bitcnt = br.bitcnt;
-                        p = br.data + br.pos;
-                        k += 16;
-                        continue;
-                    }
-                    eobrun = (1 << r) + (r ? jbits_get(&br, r) : 0) - 1;
-                    bitbuf = br.bitbuf;
-                    bitcnt = br.bitcnt;
-                    p = br.data + br.pos;
+                if (symbol < 0 || (symbol & 15) > 10) return false;
+                const int zeros = symbol >> 4, size = symbol & 15, bits = size ? size : zeros;
+                k += zeros;
+                if (symbol == 0xF0) continue;
+                if (bitcnt < bits) PROG_REFILL();
+                value = (int)(bitbuf >> 1 >> (63 - bits));
+                PROG_TAKE(bits);
+                if (!size) {
+                    run = (1 << zeros) + value - 1;
                     break;
                 }
-                if (s > 10) return false;
-                k += r;
-                if (k > Se) return false;
-                int v = jbits_extend(jbits_get(&br, s), s);
-                bitbuf = br.bitbuf;
-                bitcnt = br.bitcnt;
-                p = br.data + br.pos;
-                int16_t nv = (int16_t)((unsigned)v << Al);
-                blk[k] = nv;
-                if (nv) nz |= UINT64_C(1) << k;
-                else nz &= ~(UINT64_C(1) << k);
-                ++k;
+                value = jbits_extend(value, size);
             }
-            nz_arr[bidx] = nz;
+            if (k > Se) return false;
+            blk[k] = (int16_t)((unsigned)value << Al);
+            if (blk[k]) nz |= UINT64_C(1) << k;
+            else nz &= ~(UINT64_C(1) << k);
         }
-        if (++bx == nbx) {
-            bx = 0;
-            ++by;
-            row_b += (size_t)bw;
-        }
-        if (dri && --rst_todo == 0 && u + 1 < unit_hi) {
-            br.bitbuf = bitbuf;
-            br.bitcnt = bitcnt;
-            br.pos = (size_t)(p - br.data);
-            if (!jpeg_consume_restart(&br, rst_idx++)) return false;
-            bitbuf = br.bitbuf;
-            bitcnt = br.bitcnt;
-            p = br.data + br.pos;
-            eobrun = 0;
-            rst_todo = dri;
+        r->nz[at] = nz;
+        x += 1 + run;
+        if (x >= across) {
+            y += x / across;
+            x %= across;
         }
     }
-    br.bitbuf = bitbuf;
-    br.bitcnt = bitcnt;
-    br.pos = (size_t)(p - br.data);
-    return prog_finish_range(raw, sc, &br, is_last, rst_base, expect_end);
+    PROG_SAVE();
+    *in = br;
+    return true;
 }
 
-#define PROG_REFINE_NZ(kk_)                                                                  \
+static uint64_t prog_band(const ProgScan *sc)
+{ return sc->Ss ? ~UINT64_C(0) >> (63 - sc->Se) & ~UINT64_C(0) << sc->Ss : 0; }
+
+#define PROG_REFINE(kk_)                                                                     \
     do {                                                                                     \
-        if (bitcnt == 0) PROG_REFILL_NOW();                                                  \
+        if (bitcnt == 0) PROG_REFILL();                                                      \
         int16_t v_ = blk[(kk_)];                                                             \
         uint32_t mask_ = -(uint32_t)(bitbuf >> 63);                                          \
         int16_t nv_ = (int16_t)((uint32_t)(int)v_ + ((uint32_t)(v_ > 0 ? p1 : m1) & mask_)); \
         blk[(kk_)] = nv_;                                                                    \
         if (__builtin_expect(!nv_, 0)) nz &= ~(UINT64_C(1) << (kk_));                        \
-        bitbuf <<= 1;                                                                        \
-        --bitcnt;                                                                            \
+        PROG_TAKE(1);                                                                        \
     } while (0)
 
-static bool prog_run_ac_refine_range(const JpegState *j, Bytes raw, const ProgScan *sc, const JpegHuff *hac,
-                                     int16_t *ac_arr, uint64_t *nz_arr, size_t start_pos, size_t expect_end,
-                                     int unit_lo, int unit_hi, int rst_base, bool is_last)
+static bool prog_refine_units(const ProgRun *r, JpegBits *in, int lo, int hi)
 {
-    int c = sc->sc[0];
-    int cw_px = (j->w * j->H[c] + j->maxH - 1) / j->maxH;
-    int nbx = (cw_px + 7) / 8;
-    int bw = j->bw[c];
-    int Ss = sc->Ss, Se = sc->Se;
-    int p1 = 1 << sc->Al, m1 = -p1;
-    uint64_t band_mask = (Se == 63 ? ~UINT64_C(0) : ((UINT64_C(1) << (Se + 1)) - 1u)) & (~UINT64_C(0) << Ss);
-
-    JpegBits br;
-    jbits_init(&br, raw.data, raw.len, start_pos);
-    uint64_t bitbuf = 0;
-    int bitcnt = 0;
-    const Byte *p = br.data + br.pos;
-    const Byte *end = br.data + br.len;
-    int dri = is_last && unit_lo == 0 ? sc->dri : 0;
-    int eobrun = 0, rst_todo = dri, rst_idx = rst_base;
-
-    int by = unit_lo / nbx, bx = unit_lo - by * nbx;
-    size_t row_b = (size_t)by * (size_t)bw;
-    for (int u = unit_lo; u < unit_hi; ++u) {
-        size_t bidx = row_b + (size_t)bx;
-        uint64_t nz = nz_arr[bidx];
-        if (eobrun > 0) {
-            uint64_t m = nz & band_mask;
-            if (m) {
-                int16_t *blk = ac_arr + bidx * 64;
-                do {
-                    int kk = __builtin_ctzll(m);
-                    m &= m - 1;
-                    PROG_REFINE_NZ(kk);
-                } while (m);
-                nz_arr[bidx] = nz;
+    const JpegState *j = r->of->j;
+    const ProgScan *sc = r->sc;
+    const JpegHuff *hac = &r->of->tables[sc->ac_idx[0]];
+    const int c = sc->sc[0], across = prog_across(j, c), Se = sc->Se, p1 = 1 << sc->Al, m1 = -p1;
+    const uint64_t band = prog_band(sc);
+    int y = lo / across, x = lo % across, run = 0;  // run: so many blocks from here on have nothing new
+    PROG_OPEN(in);
+    for (int u = lo; u < hi && !PROG_ENDED(); ++u) {
+        const size_t at = (size_t)y * (size_t)j->bw[c] + (size_t)x;
+        int16_t *blk = r->of->ac[c] + at * 64;
+        uint64_t nz = r->nz[at];
+        int k = sc->Ss;
+        while (!run && k <= Se) {
+            if (bitcnt < 16) PROG_REFILL();
+            const int32_t re = hac->fast_raw[(unsigned)(bitbuf >> (64 - HUFF_FAST_BITS))];
+            int symbol = re >> 8;
+            if (re) {
+                PROG_TAKE(re & 0xFF);
+            } else {
+                PROG_SAVE();
+                symbol = jbits_huff_slow(&br, hac);
+                PROG_LOAD();
             }
-            --eobrun;
-        } else {
-            int16_t *blk = ac_arr + bidx * 64;
-            int k = Ss;
-            while (k <= Se) {
-                if (bitcnt < 16) PROG_REFILL_NOW();
-                int32_t re = hac->fast_raw[(unsigned)(bitbuf >> (64 - HUFF_FAST_BITS))];
-                int rs;
-                if (re) {
-                    int len = re & 0xFF;
-                    bitbuf <<= len;
-                    bitcnt -= len;
-                    rs = re >> 8;
-                } else {
-                    br.bitbuf = bitbuf;
-                    br.bitcnt = bitcnt;
-                    br.pos = (size_t)(p - br.data);
-                    rs = jbits_huff_slow(&br, hac);
-                    if (rs < 0) return false;
-                    bitbuf = br.bitbuf;
-                    bitcnt = br.bitcnt;
-                    p = br.data + br.pos;
-                }
-                int r = rs >> 4, s = rs & 15;
-                int val = 0;
-                if (s == 0) {
-                    if (r < 15) {
-                        if (r) {
-                            if (bitcnt < r) PROG_REFILL_NOW();
-                            eobrun = (1 << r) + (int)(bitbuf >> (64 - r));
-                            bitbuf <<= r;
-                            bitcnt -= r;
-                        } else {
-                            eobrun = 1;
-                        }
-                        uint64_t m = nz & band_mask & (~UINT64_C(0) << k);
-                        while (m) {
-                            int kk = __builtin_ctzll(m);
-                            m &= m - 1;
-                            PROG_REFINE_NZ(kk);
-                        }
-                        --eobrun;
-                        break;
-                    }
-                } else if (s == 1) {
-                    if (bitcnt == 0) PROG_REFILL_NOW();
-                    val = (bitbuf >> 63) ? p1 : m1;
-                    bitbuf <<= 1;
-                    --bitcnt;
-                } else {
-                    return false;
-                }
-                if (r > 0 && k + r <= Se && ((nz >> k) & ((UINT64_C(1) << (r + 1)) - 1u)) == 0) {
-                    k += r;
-                } else {
-                    for (int z = r; k <= Se; --z) {
-                        int run1 = __builtin_ctzll(~(nz >> k));
-                        int k_end = k + run1;
-                        if (k_end > Se + 1) k_end = Se + 1;
-                        for (int kk = k; kk < k_end; ++kk) PROG_REFINE_NZ(kk);
-                        k = k_end;
-                        if (k > Se || z == 0) break;
-                        ++k;
-                    }
-                }
-                if (s == 1) {
-                    if (k > Se) return false;
-                    blk[k] = (int16_t)val;
-                    nz |= UINT64_C(1) << k;
-                }
-                ++k;
+            if (symbol < 0 || (symbol & 15) > 1) return false;
+            const int zeros = symbol >> 4, fresh = symbol & 15, bits = fresh || zeros == 15 ? fresh : zeros;
+            if (bitcnt < bits) PROG_REFILL();
+            const int value = (int)(bitbuf >> 1 >> (63 - bits));
+            PROG_TAKE(bits);
+            if (!fresh && zeros < 15) {
+                run = (1 << zeros) + value;
+                break;
             }
-            nz_arr[bidx] = nz;
+            if (zeros > 0 && k + zeros <= Se && ((nz >> k) & ((UINT64_C(1) << (zeros + 1)) - 1u)) == 0) {
+                k += zeros;
+            } else {
+                for (int z = zeros; k <= Se; --z) {
+                    int k_end = k + __builtin_ctzll(~(nz >> k));
+                    if (k_end > Se + 1) k_end = Se + 1;
+                    for (; k < k_end; ++k) PROG_REFINE(k);
+                    if (k > Se || z == 0) break;
+                    ++k;
+                }
+            }
+            if (fresh) {
+                if (k > Se) return false;
+                blk[k] = (int16_t)(value ? p1 : m1);
+                nz |= UINT64_C(1) << k;
+            }
+            ++k;
         }
-        if (++bx == nbx) {
-            bx = 0;
-            ++by;
-            row_b += (size_t)bw;
+        if (run) {
+            --run;
+            for (uint64_t m = nz & band & ~UINT64_C(0) << k; m; m &= m - 1) PROG_REFINE(__builtin_ctzll(m));
         }
-        if (dri && --rst_todo == 0 && u + 1 < unit_hi) {
-            br.bitbuf = bitbuf;
-            br.bitcnt = bitcnt;
-            br.pos = (size_t)(p - br.data);
-            if (!jpeg_consume_restart(&br, rst_idx++)) return false;
-            bitbuf = br.bitbuf;
-            bitcnt = br.bitcnt;
-            p = br.data + br.pos;
-            eobrun = 0;
-            rst_todo = dri;
+        r->nz[at] = nz;
+        if (++x == across) {
+            x = 0;
+            ++y;
         }
     }
-    br.bitbuf = bitbuf;
-    br.bitcnt = bitcnt;
-    br.pos = (size_t)(p - br.data);
-    return prog_finish_range(raw, sc, &br, is_last, rst_base, expect_end);
+    PROG_SAVE();
+    *in = br;
+    return true;
 }
-#undef PROG_REFINE_NZ
-#undef PROG_REFILL_NOW
+#undef PROG_REFINE
+#undef PROG_REFILL
+#undef PROG_TAKE
+#undef PROG_ENDED
+#undef PROG_LOAD
+#undef PROG_SAVE
+#undef PROG_OPEN
 
-static int prog_scan_units(const JpegState *j, const ProgScan *sc)
+static bool prog_units(const ProgRun *r, JpegBits *in, int part)
 {
-    if (sc->ns > 1) return j->mcus_x * j->mcus_y;
-    int c = sc->sc[0];
-    int cw_px = (j->w * j->H[c] + j->maxH - 1) / j->maxH;
-    int ch_px = (j->h * j->V[c] + j->maxV - 1) / j->maxV;
-    return ((cw_px + 7) / 8) * ((ch_px + 7) / 8);
+    const int lo = part * r->step, hi = lo + r->step < r->units ? lo + r->step : r->units;
+    if (r->sc->Ss == 0) return prog_dc_units(r, in, lo, hi);
+    return r->sc->Ah == 0 ? prog_ac_units(r, in, lo, hi) : prog_refine_units(r, in, lo, hi);
 }
 
-typedef struct {
-    const JpegState *j;
-    Bytes raw;
-    const ProgScan *sc;
-    const JpegHuff *hpool;
-    int16_t **dc;
-    int16_t *ac;
-    uint64_t *nz;
-    const size_t *offsets;
-    int n_iv, total;
-} ProgRstJob;
+static JpegBits prog_bits(Bytes raw, size_t pos)
+{ return (JpegBits){.data = raw.data, .len = raw.len, .pos = pos, .zeros = true}; }
 
-static bool prog_rst_worker(void *arg, int iv, int slot)
+static bool prog_part(void *arg, int i, int slot)
 {
     (void)slot;
-    const ProgRstJob *rj = arg;
-    const ProgScan *sc = rj->sc;
-    int lo = iv * sc->dri;
-    int hi = lo + sc->dri;
-    if (hi > rj->total) hi = rj->total;
-    bool is_last = (iv == rj->n_iv - 1);
-    size_t start_pos = rj->offsets[iv];
-    size_t expect_end = is_last ? sc->next_pos : rj->offsets[iv + 1];
-    if (sc->Ss == 0)
-        return prog_run_dc_range(rj->j, rj->raw, sc, rj->hpool, rj->dc, start_pos, expect_end, lo, hi, iv, is_last);
-    const JpegHuff *hac = &rj->hpool[sc->ac_idx[0]];
-    return sc->Ah == 0 ? prog_run_ac_first_range(rj->j, rj->raw, sc, hac, rj->ac, rj->nz, start_pos, expect_end, lo, hi,
-                                                 iv, is_last)
-                       : prog_run_ac_refine_range(rj->j, rj->raw, sc, hac, rj->ac, rj->nz, start_pos, expect_end, lo,
-                                                  hi, iv, is_last);
+    const ProgRun *r = arg;
+    JpegBits br = prog_bits(r->of->raw, r->starts[i]);
+    return prog_units(r, &br, i) &&
+           (i + 1 == r->parts || (jpeg_consume_restart(&br, i) && br.pos == r->starts[i + 1]));
 }
 
-static bool prog_run_scan_one(const JpegState *j, Bytes raw, const ProgScan *sc, const JpegHuff *hpool, int16_t *dc[4],
-                              int16_t *ac[4], uint64_t *nz_use, Pool *rst_pool)
+// Where the restart intervals of a scan begin, if every one has its marker.
+static size_t *prog_starts(Bytes raw, const ProgScan *sc, int parts)
 {
-    int total = prog_scan_units(j, sc);
-    if (rst_pool && sc->dri > 0 && sc->next_pos > sc->data_pos && sc->next_pos - sc->data_pos >= CODEC_JPEG_PAR_MIN) {
-        int n_iv = (total + sc->dri - 1) / sc->dri;
-        if (n_iv >= 2 && n_iv <= 65536) {
-            size_t *offsets = mem_new((size_t)n_iv, sizeof *offsets);
-            if (offsets) {
-                offsets[0] = sc->data_pos;
-                int found = 1;
-                bool clean = true;
-                size_t q = sc->data_pos;
-                while (q < sc->next_pos) {
-                    const Byte *ff = memchr(raw.data + q, 0xFF, sc->next_pos - q);
-                    if (!ff) break;
-                    q = (size_t)(ff - raw.data) + 1;
-                    while (q < sc->next_pos && raw.data[q] == 0xFF) ++q;
-                    if (q >= sc->next_pos) break;
-                    Byte m = raw.data[q++];
-                    if (m == 0x00) continue;
-                    if (m >= 0xD0 && m <= 0xD7) {
-                        if (found >= n_iv || m != (Byte)(0xD0 + ((found - 1) & 7))) {
-                            clean = false;
-                            break;
-                        }
-                        offsets[found++] = q;
-                        continue;
-                    }
-                    clean = false;
-                    break;
-                }
-                if (clean && found == n_iv) {
-                    ProgRstJob rj = {.j = j,
-                                     .raw = raw,
-                                     .sc = sc,
-                                     .hpool = hpool,
-                                     .dc = dc,
-                                     .ac = sc->Ss > 0 ? ac[sc->sc[0]] : NULL,
-                                     .nz = nz_use,
-                                     .offsets = offsets,
-                                     .n_iv = n_iv,
-                                     .total = total};
-                    bool ok = parallel(rst_pool, n_iv, prog_rst_worker, &rj);
-                    mem_free(offsets);
-                    return ok;
-                }
-                mem_free(offsets);
-            }
+    size_t *starts = mem_new((size_t)parts, sizeof *starts), pos = sc->data_pos;
+    int found = 1;
+    if (!starts) return NULL;
+    starts[0] = pos;
+    while (pos < sc->next_pos) {
+        const Byte *ff = memchr(raw.data + pos, 0xFF, sc->next_pos - pos);
+        if (!ff) break;
+        pos = (size_t)(ff - raw.data) + 1;
+        while (pos < sc->next_pos && raw.data[pos] == 0xFF) ++pos;
+        if (pos >= sc->next_pos) break;
+        const Byte mark = raw.data[pos++];
+        if (!mark) continue;
+        if (found >= parts || mark != (Byte)(0xD0 + ((found - 1) & 7))) {
+            found = 0;
+            break;
         }
+        starts[found++] = pos;
     }
-    if (sc->Ss == 0) return prog_run_dc_range(j, raw, sc, hpool, dc, sc->data_pos, sc->next_pos, 0, total, 0, true);
-    const JpegHuff *hac = &hpool[sc->ac_idx[0]];
-    return sc->Ah == 0 ? prog_run_ac_first_range(j, raw, sc, hac, ac[sc->sc[0]], nz_use, sc->data_pos, sc->next_pos, 0,
-                                                 total, 0, true)
-                       : prog_run_ac_refine_range(j, raw, sc, hac, ac[sc->sc[0]], nz_use, sc->data_pos, sc->next_pos, 0,
-                                                  total, 0, true);
+    if (found == parts) return starts;
+    mem_free(starts);
+    return NULL;
 }
 
-typedef struct {
-    const JpegState *j;
-    Bytes raw;
-    const ProgScan *scans;
-    const JpegHuff *hpool;
-    int16_t *dc[4];
-    int16_t *ac[4];
-    const int *scan_ids;
-    const int *chain_next;
-    uint64_t **nz_slot;
-} ProgWaveJob;
-
-static bool prog_wave_worker(void *arg, int idx, int slot)
+static bool prog_run_scan(const ProgCoefs *of, const ProgScan *sc, uint64_t *nz, Pool *pool)
 {
-    (void)slot;
-    const ProgWaveJob *wj = arg;
-    for (int sid = wj->scan_ids[idx]; sid >= 0; sid = wj->chain_next[sid]) {
-        const ProgScan *sc = &wj->scans[sid];
-        if (!prog_run_scan_one(wj->j, wj->raw, sc, wj->hpool, (int16_t **)wj->dc, (int16_t **)wj->ac, wj->nz_slot[idx],
-                               NULL))
-            return false;
+    const JpegState *j = of->j;
+    ProgRun r = {.of = of, .sc = sc, .nz = nz};
+    r.units = sc->ns > 1 ? j->mcus_x * j->mcus_y : prog_across(j, sc->sc[0]) * prog_down(j, sc->sc[0]);
+    r.step = sc->dri ? sc->dri : r.units;
+    r.parts = (r.units + r.step - 1) / r.step;
+    if (pool && r.parts > 1 && r.parts <= 65536 && sc->next_pos - sc->data_pos >= CODEC_JPEG_PAR_MIN &&
+        (r.starts = prog_starts(of->raw, sc, r.parts))) {
+        const bool ok = parallel(pool, r.parts, prog_part, &r);
+        mem_free(r.starts);
+        return ok;
     }
+    JpegBits br = prog_bits(of->raw, sc->data_pos);
+    for (int i = 0; i < r.parts; ++i)
+        if ((i && !jpeg_consume_restart(&br, i - 1)) || !prog_units(&r, &br, i)) return false;
     return true;
 }
 
-static uint64_t prog_scan_band_mask(const ProgScan *sc)
+typedef struct {
+    const ProgCoefs *of;
+    const ProgScan *scans;
+    const int *first, *next;  // chains of scans: the first of each, and the one after each or -1
+    uint64_t **nz;
+} ProgWave;
+
+static bool prog_run_chain(void *arg, int i, int slot)
 {
-    if (sc->Ss == 0) return 0;
-    return (sc->Se == 63 ? ~UINT64_C(0) : ((UINT64_C(1) << (sc->Se + 1)) - 1u)) & (~UINT64_C(0) << sc->Ss);
+    (void)slot;
+    const ProgWave *w = arg;
+    for (int s = w->first[i]; s >= 0; s = w->next[s])
+        if (!prog_run_scan(w->of, &w->scans[s], w->nz[i], NULL)) return false;
+    return true;
 }
 
-static unsigned prog_scan_dc_mask(const ProgScan *sc)
+static bool prog_conflict(const ProgScan *a, const ProgScan *b)
 {
-    if (sc->Ss != 0) return 0;
-    unsigned m = 0;
-    for (int i = 0; i < sc->ns; ++i) m |= 1u << sc->sc[i];
-    return m;
+    unsigned means[2] = {0};
+    if (a->Ss && b->Ss) return a->sc[0] == b->sc[0] && (prog_band(a) & prog_band(b)) != 0;
+    if (a->Ss || b->Ss) return false;
+    for (int i = 0; i < a->ns; ++i) means[0] |= 1u << a->sc[i];
+    for (int i = 0; i < b->ns; ++i) means[1] |= 1u << b->sc[i];
+    return (means[0] & means[1]) != 0;
 }
 
-static bool prog_scans_conflict(const ProgScan *a, const ProgScan *b)
+// Reads the scans that wait for no other at the same time, and returns how many. Those of one component have a copy of
+// its masks each, but for small ones, which follow the first.
+static int prog_run_wave(const ProgCoefs *of, const ProgScan *scans, int n, bool *done, Pool *pool)
 {
-    if (a->Ss == 0 && b->Ss == 0) return (prog_scan_dc_mask(a) & prog_scan_dc_mask(b)) != 0;
-    if (a->Ss > 0 && b->Ss > 0 && a->sc[0] == b->sc[0]) return (prog_scan_band_mask(a) & prog_scan_band_mask(b)) != 0;
-    return false;
+    const JpegState *j = of->j;
+    int first[MAX_JPEG_SCANS], next[MAX_JPEG_SCANS], tail[4] = {-1, -1, -1, -1}, chains = 0, count = 0;
+    uint64_t *nz[MAX_JPEG_SCANS] = {0};
+    bool ok = true, begun[4] = {0};
+    for (int i = 0; i < n; ++i) {
+        const int c = scans[i].Ss ? scans[i].sc[0] : -1;
+        bool waits = done[i];
+        next[i] = -1;
+        for (int k = 0; k < i && !waits; ++k) waits = !done[k] && prog_conflict(&scans[k], &scans[i]);
+        if (waits) continue;
+        if (c >= 0 && tail[c] >= 0 && scans[i].next_pos - scans[i].data_pos < 8192) {
+            next[tail[c]] = i;
+            tail[c] = i;
+            continue;
+        }
+        if (c >= 0 && tail[c] < 0) tail[c] = i;
+        first[chains++] = i;
+    }
+    for (int i = 0; ok && i < chains; ++i) {
+        const ProgScan *sc = &scans[first[i]];
+        const int c = sc->sc[0];
+        const size_t blocks = (size_t)j->bw[c] * (size_t)j->bh[c];
+        if (!sc->Ss) continue;
+        nz[i] = of->nz[c];
+        if (!begun[c]) {
+            begun[c] = true;
+            continue;
+        }
+        nz[i] = sc->Ah ? mem_new(blocks, sizeof **nz) : mem_zero(blocks, sizeof **nz);
+        if (!nz[i]) ok = false;
+        else if (sc->Ah) memcpy(nz[i], of->nz[c], blocks * sizeof **nz);
+    }
+    ProgWave wave = {.of = of, .scans = scans, .first = first, .next = next, .nz = nz};
+    if (ok && chains == 1 && next[first[0]] < 0) ok = prog_run_scan(of, &scans[first[0]], nz[0], pool);
+    else if (ok) ok = parallel(pool, chains, prog_run_chain, &wave);
+    for (int i = 0; i < chains; ++i) {
+        const ProgScan *sc = &scans[first[i]];
+        uint64_t *all = of->nz[sc->sc[0]];
+        for (int s = first[i]; s >= 0; s = next[s], ++count) done[s] = true;
+        if (!nz[i] || nz[i] == all) continue;
+        const size_t blocks = (size_t)j->bw[sc->sc[0]] * (size_t)j->bh[sc->sc[0]];
+        const uint64_t band = prog_band(sc);
+        for (size_t b = 0; ok && b < blocks; ++b) all[b] = (all[b] & ~band) | (nz[i][b] & band);
+        mem_free(nz[i]);
+    }
+    return ok ? count : 0;
 }
 
 typedef struct {
-    const JpegState *j;
+    const ProgCoefs *of;
     const JpegScaleGeom *g;
-    int16_t *dc[4];
-    int16_t *ac[4];
-    uint64_t *nz[4];
     int transform, strips;
     Byte *out;
     JpegStripFn strip;
@@ -4936,7 +4444,7 @@ static bool prog_draw_strip(void *arg, int i, int slot)
 {
     (void)slot;
     const ProgDrawJob *pj = arg;
-    const JpegState *j = pj->j;
+    const JpegState *j = pj->of->j;
     const JpegScaleGeom *g = pj->g;
     int span = g->my_hi - g->my_lo;
     int lo = g->my_lo + span * i / pj->strips;
@@ -4970,22 +4478,23 @@ static bool prog_draw_strip(void *arg, int i, int slot)
             int hc = j->H[c], vc = j->V[c], bw = j->bw[c];
             int bs = g->bs[c], cdiv = g->comp_div[c], pwc = g->pw[c];
             const int32_t *qt = j->qt_nat[j->tq[c]];
-            const int16_t *dc_c = pj->dc[c];
-            const int16_t *ac_c = pj->ac[c];
-            const uint64_t *nz_c = pj->nz[c];
+            const int16_t *dc_c = pj->of->dc[c];
+            const int16_t *ac_c = pj->of->ac[c];
+            const uint64_t *nz_c = pj->of->nz[c];
             for (int vy = 0; vy < vc; ++vy) {
                 int by = my * vc + vy;
                 size_t row_b = (size_t)by * (size_t)bw;
                 Byte *dst_row = dest[c] + (size_t)(vy * bs) * (size_t)pwc;
                 int bx0 = g->mx_lo * hc, bx1 = g->mx_hi * hc;
-                for (int bx = bx0; bx < bx1; ++bx) {
+                for (int bx = bx0; cdiv == 8 && bx < bx1; ++bx) idct_1x1_dc(dc_c[row_b + (size_t)bx], qt[0], dst_row + bx);
+                for (int bx = bx0; cdiv < 8 && bx < bx1; ++bx) {
                     size_t bidx = row_b + (size_t)bx;
                     int16_t dcv = dc_c[bidx];
                     uint64_t m = nz_c[bidx];
                     if (cdiv == 2) m &= JPEG_MASK_4X4;
                     else if (cdiv == 4) m &= JPEG_MASK_2X2;
                     Byte *dst = dst_row + (size_t)(bx * bs);
-                    if (!m || cdiv == 8) {
+                    if (!m) {
                         jpeg_idct_block_scaled(cdiv, true, &dcv, qt, dst, pwc);
                     } else {
                         const int16_t *src = ac_c + bidx * 64;
@@ -5021,384 +4530,186 @@ static bool prog_draw_strip(void *arg, int i, int slot)
     return ok;
 }
 
-static bool prog_hpool_push(JpegHuff **hpool, int *n, int *cap, const JpegHuff *src, int *out_idx)
+static bool prog_draw(const ProgCoefs *of, const JpegScaleGeom *g, int transform, Byte *out, JpegStripFn on_strip,
+                      JpegMergeFn on_merge, int max_slots, void *sink_ctx, Pool *pool)
 {
-    if (*n >= *cap) {
-        int ncap = *cap ? *cap * 2 : 16;
-        JpegHuff *np = mem_new((size_t)ncap, sizeof *np);
-        if (!np) return false;
-        if (*hpool) {
-            memcpy(np, *hpool, (size_t)(*n) * sizeof *np);
-            mem_free(*hpool);
-        }
-        *hpool = np;
-        *cap = ncap;
+    const int span = g->my_hi - g->my_lo;
+    int strips = 1;
+    if (span <= 0) return true;
+    if (pool && (!on_strip || (on_merge && max_slots >= 2))) {
+        strips = on_strip ? max_slots : pool_threads(pool) * 2;
+        if (on_strip && strips > pool_threads(pool)) strips = pool_threads(pool);
+        if (strips > 64) strips = 64;
+        if (strips > span) strips = span;
     }
-    (*hpool)[*n] = *src;
-    *out_idx = (*n)++;
+    ProgDrawJob draw = {
+        .of = of, .g = g, .transform = transform, .strips = strips, .out = out, .strip = on_strip, .ctx = sink_ctx};
+    if (!parallel(strips > 1 ? pool : NULL, strips, prog_draw_strip, &draw)) return false;
+    for (int i = 0; on_strip && on_merge && i < strips; ++i) {
+        int y0 = (g->my_lo + span * i / strips) * g->mcu_h, y1 = (g->my_lo + span * (i + 1) / strips) * g->mcu_h;
+        if (y0 < g->clip_y0) y0 = g->clip_y0;
+        if (y1 > g->clip_y1) y1 = g->clip_y1;
+        if (y0 < y1 && !on_merge(sink_ctx, i, y0, y1 - y0)) return false;
+    }
     return true;
 }
 
-static bool jpeg_decode_progressive(const JpegState *j_in, const JpegScaleGeom *g, Bytes raw, size_t first_sos_pos,
-                                    int color_transform, Byte *out, JpegStripFn on_strip, JpegMergeFn on_merge,
-                                    int max_slots, void *sink_ctx, Pool *pool, bool *attempted)
+static bool prog_keep_table(JpegHuff **tables, int *n, int *room, const JpegHuff *table, int *at)
 {
-    *attempted = false;
-    JpegState jp = *j_in;
-    ProgScan scans[MAX_JPEG_SCANS];
-    int n_scans = 0;
-    JpegHuff *hpool = NULL;
-    int nh = 0, hcap = 0, in_use = 0;  // tables from in_use on are not of any scan yet
-    int cur_dc[4] = {-1, -1, -1, -1}, cur_ac[4] = {-1, -1, -1, -1};
-    bool parse_ok = true;
-
-    for (int t = 0; parse_ok && t < 4; ++t) {
-        if (jp.dc[t].present) parse_ok = prog_hpool_push(&hpool, &nh, &hcap, &jp.dc[t], &cur_dc[t]);
-        if (parse_ok && jp.ac[t].present) parse_ok = prog_hpool_push(&hpool, &nh, &hcap, &jp.ac[t], &cur_ac[t]);
+    if (*n >= *room) {
+        const int wanted = *room ? 2 * *room : 16;
+        JpegHuff *more = mem_resize(*tables, (size_t)wanted, sizeof **tables);
+        if (!more) return false;
+        *tables = more;
+        *room = wanted;
     }
+    (*tables)[*n] = *table;
+    *at = (*n)++;
+    return true;
+}
 
-    size_t pos = first_sos_pos;
-    while (parse_ok && pos < raw.len) {
-        if (raw.data[pos] != 0xFF) {
-            parse_ok = false;
-            break;
-        }
+// Finds all scans, each with the tables that count for it. None if a segment is not as it should be.
+static int prog_read_scans(JpegState *j, Bytes raw, size_t pos, ProgScan *scans, JpegHuff **tables)
+{
+    int n = 0, kept = 0, room = 0, in_use = 0;  // tables from in_use on are not of any scan yet
+    int dc[4] = {-1, -1, -1, -1}, ac[4] = {-1, -1, -1, -1};
+    for (int t = 0; t < 4; ++t)
+        if ((j->dc[t].present && !prog_keep_table(tables, &kept, &room, &j->dc[t], &dc[t])) ||
+            (j->ac[t].present && !prog_keep_table(tables, &kept, &room, &j->ac[t], &ac[t])))
+            return 0;
+    while (pos < raw.len) {
+        if (raw.data[pos] != 0xFF) return 0;
         while (pos < raw.len && raw.data[pos] == 0xFF) ++pos;
-        if (pos >= raw.len) {
-            parse_ok = false;
-            break;
-        }
-        Byte marker = raw.data[pos++];
+        if (pos >= raw.len) return 0;
+        const Byte marker = raw.data[pos++];
         if (marker == 0xD9) break;
         if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
-        if (pos + 2 > raw.len) {
-            parse_ok = false;
-            break;
-        }
-        unsigned seg_len = u16be(raw.data + pos);
-        if (seg_len < 2 || pos + seg_len > raw.len) {
-            parse_ok = false;
-            break;
-        }
+        if (pos + 2 > raw.len) return 0;
+        const unsigned size = u16be(raw.data + pos);
+        if (size < 2 || size > raw.len - pos) return 0;
         const Byte *seg = raw.data + pos + 2;
-        size_t slen = seg_len - 2;
-        pos += seg_len;
-
+        const size_t len = size - 2;
+        pos += size;
         if (marker == 0xDB) {
-            size_t p = 0;
-            while (p < slen) {
-                unsigned pq = seg[p] >> 4, tq = seg[p] & 15;
-                ++p;
-                if (tq > 3 || pq > 1) {
-                    parse_ok = false;
-                    break;
-                }
-                size_t need = pq ? 128 : 64;
-                if (p + need > slen) {
-                    parse_ok = false;
-                    break;
-                }
-                for (int k = 0; k < 64; ++k) {
-                    int qv = pq ? (int)u16be(seg + p + 2 * k) : (int)seg[p + k];
-                    jp.qt[tq][k] = qv;
-                    jp.qt_nat[tq][ZZ[k]] = (int32_t)qv;
-                }
-                jp.qt_ok[tq] = true;
-                p += need;
-            }
+            if (!jpeg_read_quant(j, seg, len)) return 0;
         } else if (marker == 0xC4) {
-            size_t p = 0;
-            while (p < slen) {
-                if (p + 17 > slen) {
-                    parse_ok = false;
-                    break;
-                }
-                unsigned tc = seg[p] >> 4, th = seg[p] & 15;
-                const Byte *bits = seg + p + 1;
-                p += 17;
+            JpegHuff table;
+            for (size_t p = 0; p < len;) {
+                const unsigned kind = seg[p] >> 4, which = seg[p] & 15;
                 int total = 0;
-                for (int i = 0; i < 16; ++i) total += bits[i];
-                if (tc > 1 || th > 3 || p + (size_t)total > slen) {
-                    parse_ok = false;
-                    break;
-                }
-                JpegHuff tmp;
-                if (!jhuff_build(&tmp, bits, seg + p, total)) {
-                    parse_ok = false;
-                    break;
-                }
-                int *cur = tc ? &cur_ac[th] : &cur_dc[th];
-                if (*cur >= in_use) hpool[*cur] = tmp;
-                else if (!prog_hpool_push(&hpool, &nh, &hcap, &tmp, cur)) {
-                    parse_ok = false;
-                    break;
-                }
-                p += (size_t)total;
+                if (len - p < 17 || kind > 1 || which > 3) return 0;
+                for (int i = 1; i <= 16; ++i) total += seg[p + i];
+                if ((size_t)total > len - p - 17 || !jhuff_build(&table, seg + p + 1, seg + p + 17, total)) return 0;
+                int *at = kind ? &ac[which] : &dc[which];
+                if (*at >= in_use) (*tables)[*at] = table;
+                else if (!prog_keep_table(tables, &kept, &room, &table, at)) return 0;
+                p += 17 + (size_t)total;
             }
         } else if (marker == 0xDD) {
-            if (slen != 2) {
-                parse_ok = false;
-                break;
-            }
-            jp.restart_interval = (int)u16be(seg);
+            if (len != 2) return 0;
+            j->restart_interval = (int)u16be(seg);
         } else if (marker == 0xDA) {
-            if (slen < 4 || n_scans >= MAX_JPEG_SCANS) {
-                parse_ok = false;
-                break;
-            }
-            int ns = seg[0];
-            if (ns < 1 || ns > jp.nf || slen != (size_t)(4 + 2 * ns)) {
-                parse_ok = false;
-                break;
-            }
-            ProgScan *sc = &scans[n_scans];
-            *sc = (ProgScan){.data_pos = pos, .ns = ns, .dri = jp.restart_interval};
+            const int ns = len ? seg[0] : 0;
+            if (n >= MAX_JPEG_SCANS || ns < 1 || ns > j->nf || len != (size_t)(4 + 2 * ns)) return 0;
+            const Byte *band = seg + 1 + 2 * ns;
+            ProgScan *sc = &scans[n++];
+            *sc = (ProgScan){.data_pos = pos, .next_pos = raw.len, .ns = ns, .dri = j->restart_interval,
+                             .Ss = band[0], .Se = band[1], .Ah = band[2] >> 4, .Al = band[2] & 15};
+            if (sc->Ss > sc->Se || sc->Se > 63 || (sc->Ss ? ns > 1 : sc->Se > 0) || sc->Al > 13 ||
+                (sc->Ah && sc->Ah != sc->Al + 1))
+                return 0;
             for (int i = 0; i < ns; ++i) {
-                int id = seg[1 + 2 * i], found = -1;
-                for (int c = 0; c < jp.nf; ++c)
-                    if (jp.cid[c] == id) {
-                        found = c;
-                        break;
-                    }
-                if (found < 0) {
-                    parse_ok = false;
-                    break;
-                }
-                int td = seg[2 + 2 * i] >> 4, ta = seg[2 + 2 * i] & 15;
-                if (td > 3 || ta > 3) {
-                    parse_ok = false;
-                    break;
-                }
-                sc->sc[i] = found;
-                sc->dc_idx[i] = cur_dc[td];
-                sc->ac_idx[i] = cur_ac[ta];
+                const int id = seg[1 + 2 * i], td = seg[2 + 2 * i] >> 4, ta = seg[2 + 2 * i] & 15;
+                while (sc->sc[i] < j->nf && j->cid[sc->sc[i]] != id) ++sc->sc[i];
+                if (sc->sc[i] == j->nf || td > 3 || ta > 3) return 0;
+                sc->dc_idx[i] = dc[td];
+                sc->ac_idx[i] = ac[ta];
+                if (sc->Ss ? ac[ta] < 0 : !sc->Ah && dc[td] < 0) return 0;
             }
-            if (!parse_ok) break;
-            sc->Ss = seg[1 + 2 * ns];
-            sc->Se = seg[2 + 2 * ns];
-            sc->Ah = seg[3 + 2 * ns] >> 4;
-            sc->Al = seg[3 + 2 * ns] & 15;
-            if (sc->Ss > sc->Se || sc->Se > 63 || sc->Ah > 13 || sc->Al > 13) {
-                parse_ok = false;
-                break;
-            }
-            if (sc->Ss == 0 && sc->Se != 0) {
-                parse_ok = false;
-                break;
-            }
-            if (sc->Ss > 0 && ns != 1) {
-                parse_ok = false;
-                break;
-            }
-            for (int i = 0; i < ns; ++i) {
-                if ((sc->Ss == 0 && sc->Ah == 0 && sc->dc_idx[i] < 0) || (sc->Se > 0 && sc->ac_idx[i] < 0)) {
-                    parse_ok = false;
-                    break;
-                }
-            }
-            if (!parse_ok) break;
-
-            // Locate next non-stuffed, non-restart marker ending this scan.
-            size_t q = pos;
-            size_t next_pos = raw.len;
-            bool next_eoi = false;
-            while (q < raw.len) {
-                const Byte *ff = memchr(raw.data + q, 0xFF, raw.len - q);
+            // The data end at the next marker, but for those of restart intervals.
+            for (size_t p = pos; p < raw.len;) {
+                const Byte *ff = memchr(raw.data + p, 0xFF, raw.len - p);
                 if (!ff) break;
-                q = (size_t)(ff - raw.data) + 1;
-                while (q < raw.len && raw.data[q] == 0xFF) ++q;
-                if (q >= raw.len) break;
-                Byte m = raw.data[q++];
-                if (m == 0x00 || m == 0x01 || (m >= 0xD0 && m <= 0xD7)) continue;
-                next_pos = q - 2;
-                next_eoi = (m == 0xD9);
+                p = (size_t)(ff - raw.data) + 1;
+                while (p < raw.len && raw.data[p] == 0xFF) ++p;
+                if (p >= raw.len) break;
+                const Byte mark = raw.data[p++];
+                if (mark <= 0x01 || (mark >= 0xD0 && mark <= 0xD7)) continue;
+                sc->next_pos = p - 2;
                 break;
             }
-            sc->next_pos = next_pos;
-            sc->next_eoi = next_eoi;
-            ++n_scans;
-            in_use = nh;
-            pos = next_pos;
-            if (next_eoi) break;
-        } else if (marker == 0xCC || (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4)) {
-            parse_ok = false;
-            break;
+            in_use = kept;
+            pos = sc->next_pos;
+        } else if (marker >= 0xC0 && marker <= 0xCF) {
+            return 0;
         }
     }
+    return n;
+}
 
-    if (!parse_ok || n_scans == 0) {
-        mem_free(hpool);
-        return false;
+// Whether the scans tell the coefficients of a component to the last bit, at least those that change slowly.
+static bool prog_exact(const ProgScan *scans, int n, int c)
+{
+    int missing = 0x3E;
+    for (int i = 0; i < n; ++i) {
+        const int band = 0x3E & (int)prog_band(&scans[i]);
+        if (scans[i].Ss && scans[i].sc[0] == c) missing = scans[i].Al ? missing | band : missing & ~band;
     }
-    for (int c = 0; c < jp.nf; ++c)
-        if (!jp.qt_ok[jp.tq[c]]) {
-            mem_free(hpool);
-            return false;
-        }
+    return !missing;
+}
 
-    size_t total_blks = 0, comp_blks[4] = {0};
-    for (int c = 0; c < jp.nf; ++c) {
-        comp_blks[c] = (size_t)jp.bw[c] * (size_t)jp.bh[c];
-        total_blks += comp_blks[c];
+static bool jpeg_decode_progressive(const JpegState *head, const JpegScaleGeom *g, Bytes raw, size_t pos,
+                                    int color_transform, bool *begun, Byte *out, JpegStripFn on_strip,
+                                    JpegMergeFn on_merge, int max_slots, void *sink_ctx, Pool *pool)
+{
+    enum { FULL = 3 << 20, MEANS = 1 << 27 };  // blocks of components that are seen in full, and all
+    JpegState j = *head;
+    ProgScan scans[MAX_JPEG_SCANS];
+    JpegHuff *tables = NULL;
+    ProgCoefs p = {.j = &j, .raw = raw};
+    const int found = prog_read_scans(&j, raw, pos, scans, &tables);
+    size_t blocks = 0, full = 0;
+    bool ok = found > 0;
+    for (int c = 0; c < j.nf; ++c) {
+        const size_t n = (size_t)j.bw[c] * (size_t)j.bh[c];
+        blocks += n;
+        if (g->comp_div[c] < 8) full += n;
+        // The library estimates what is missing from the means of the blocks around (K.8).
+        ok &= j.qt_ok[j.tq[c]] && (g->comp_div[c] == 8 || prog_exact(scans, found, c));
     }
-    int16_t *dc_buf = mem_zero(total_blks, sizeof(int16_t));
-    uint64_t *nz_buf = mem_zero(total_blks, sizeof(uint64_t));
-    int16_t *ac_buf = mem_new(total_blks * 64, sizeof(int16_t));
-    int16_t *dc[4] = {0}, *ac[4] = {0};
-    uint64_t *nz[4] = {0};
-    bool ok = dc_buf && nz_buf && ac_buf;
+    ok &= full <= FULL && blocks <= MEANS;
+    p.tables = tables;
+    int16_t *dc = ok ? mem_zero(blocks, sizeof *dc) : NULL, *ac = ok && full ? mem_new(full * 64, sizeof *ac) : NULL;
+    uint64_t *nz = ok && full ? mem_zero(full, sizeof *nz) : NULL;
+    ok = dc && (!full || (ac && nz));
     if (ok) {
-        size_t off = 0;
-        for (int c = 0; c < jp.nf; ++c) {
-            dc[c] = dc_buf + off;
-            nz[c] = nz_buf + off;
-            ac[c] = ac_buf + off * 64;
-            off += comp_blks[c];
+        blocks = full = 0;
+        for (int c = 0; c < j.nf; ++c) {
+            const size_t n = (size_t)j.bw[c] * (size_t)j.bh[c];
+            p.dc[c] = dc + blocks;
+            blocks += n;
+            if (g->comp_div[c] == 8) continue;
+            p.ac[c] = ac + full * 64;
+            p.nz[c] = nz + full;
+            full += n;
         }
+        int n = 0;
+        for (int i = 0; i < found; ++i)
+            if (!scans[i].Ss || p.ac[scans[i].sc[0]]) scans[n++] = scans[i];
+        if (!pool || pool_threads(pool) < 2 || !codec_jpeg_large(raw.len, g->sw, g->sh, j.nf)) pool = NULL;
+        bool done[MAX_JPEG_SCANS] = {0};
+        for (int i = 0, now = 1; ok && i < n; i += now) {
+            ok = pool ? (now = prog_run_wave(&p, scans, n, done, pool)) > 0
+                      : prog_run_scan(&p, &scans[i], scans[i].Ss ? p.nz[scans[i].sc[0]] : NULL, NULL);
+        }
+        if (ok && begun) *begun = true;
+        ok = ok && prog_draw(&p, g, jpeg_do_transform(&j, color_transform), out, on_strip, on_merge, max_slots,
+                             sink_ctx, pool);
     }
-
-    if (ok) {
-        Pool *use_pool = codec_jpeg_large(raw.len, g->sw, g->sh, jp.nf) ? pool : NULL;
-        if (!use_pool || pool_threads(use_pool) < 2) {
-            for (int i = 0; ok && i < n_scans; ++i) {
-                uint64_t *nz_use = scans[i].Ss > 0 ? nz[scans[i].sc[0]] : NULL;
-                ok = prog_run_scan_one(&jp, raw, &scans[i], hpool, dc, ac, nz_use, NULL);
-            }
-        } else {
-            bool done_scan[MAX_JPEG_SCANS] = {0};
-            int rem = n_scans;
-            while (ok && rem > 0) {
-                int wave[MAX_JPEG_SCANS], chain_next[MAX_JPEG_SCANS];
-                uint64_t *nz_slot[MAX_JPEG_SCANS] = {0};
-                bool nz_owned[MAX_JPEG_SCANS] = {0};
-                int nw = 0, n_done_wave = 0;
-                int comp_tail[4] = {-1, -1, -1, -1};
-                for (int i = 0; i < n_scans; ++i) chain_next[i] = -1;
-                for (int i = 0; i < n_scans; ++i) {
-                    if (done_scan[i]) continue;
-                    bool blocked = false;
-                    for (int p = 0; p < i; ++p) {
-                        if (!done_scan[p] && prog_scans_conflict(&scans[p], &scans[i])) {
-                            blocked = true;
-                            break;
-                        }
-                    }
-                    if (blocked) continue;
-                    // Chain tiny same-component disjoint bands onto the primary slot to avoid nz_tmp.
-                    if (scans[i].Ss > 0 && comp_tail[scans[i].sc[0]] >= 0 &&
-                        scans[i].next_pos - scans[i].data_pos < 8192) {
-                        chain_next[comp_tail[scans[i].sc[0]]] = i;
-                        comp_tail[scans[i].sc[0]] = i;
-                        ++n_done_wave;
-                        continue;
-                    }
-                    if (scans[i].Ss > 0 && comp_tail[scans[i].sc[0]] < 0) comp_tail[scans[i].sc[0]] = i;
-                    wave[nw++] = i;
-                    ++n_done_wave;
-                }
-                if (nw == 0) {
-                    ok = false;
-                    break;
-                }
-                if (nw == 1 && chain_next[wave[0]] < 0) {
-                    const ProgScan *sc = &scans[wave[0]];
-                    uint64_t *nz_use = sc->Ss > 0 ? nz[sc->sc[0]] : NULL;
-                    ok = prog_run_scan_one(&jp, raw, sc, hpool, dc, ac, nz_use, use_pool);
-                } else {
-                    bool comp_primary_taken[4] = {0};
-                    for (int k = 0; ok && k < nw; ++k) {
-                        const ProgScan *sc = &scans[wave[k]];
-                        if (sc->Ss == 0) continue;
-                        int c = sc->sc[0];
-                        if (!comp_primary_taken[c]) {
-                            comp_primary_taken[c] = true;
-                            nz_slot[k] = nz[c];
-                        } else {
-                            uint64_t *tmp = sc->Ah == 0 ? mem_zero(comp_blks[c], sizeof(uint64_t))
-                                                        : mem_new(comp_blks[c], sizeof(uint64_t));
-                            if (!tmp) {
-                                ok = false;
-                                break;
-                            }
-                            if (sc->Ah > 0) memcpy(tmp, nz[c], comp_blks[c] * sizeof(uint64_t));
-                            nz_slot[k] = tmp;
-                            nz_owned[k] = true;
-                        }
-                    }
-                    if (ok) {
-                        ProgWaveJob wj = {.j = &jp,
-                                          .raw = raw,
-                                          .scans = scans,
-                                          .hpool = hpool,
-                                          .scan_ids = wave,
-                                          .chain_next = chain_next,
-                                          .nz_slot = nz_slot};
-                        for (int c = 0; c < jp.nf; ++c) {
-                            wj.dc[c] = dc[c];
-                            wj.ac[c] = ac[c];
-                        }
-                        ok = parallel(use_pool, nw, prog_wave_worker, &wj);
-                    }
-                    for (int k = 0; k < nw; ++k) {
-                        if (!nz_owned[k]) continue;
-                        if (ok) {
-                            const ProgScan *sc = &scans[wave[k]];
-                            int c = sc->sc[0];
-                            uint64_t bm = prog_scan_band_mask(sc);
-                            uint64_t *dst = nz[c], *src = nz_slot[k];
-                            size_t nb = comp_blks[c];
-                            for (size_t b = 0; b < nb; ++b) dst[b] = (dst[b] & ~bm) | (src[b] & bm);
-                        }
-                        mem_free(nz_slot[k]);
-                    }
-                }
-                for (int k = 0; k < nw; ++k)
-                    for (int sid = wave[k]; sid >= 0; sid = chain_next[sid]) done_scan[sid] = true;
-                rem -= n_done_wave;
-            }
-        }
-        if (ok) {
-            *attempted = true;
-            int span = g->my_hi - g->my_lo;
-            if (span > 0) {
-                int strips = 1;
-                Pool *emit_pool = NULL;
-                if (use_pool && pool_threads(use_pool) >= 2 && (!on_strip || (on_merge && max_slots >= 2))) {
-                    emit_pool = use_pool;
-                    strips = on_strip ? max_slots : pool_threads(use_pool) * 2;
-                    if (on_strip && strips > pool_threads(use_pool)) strips = pool_threads(use_pool);
-                    if (strips > 64) strips = 64;
-                    if (strips > span) strips = span;
-                }
-                ProgDrawJob dj = {.j = &jp,
-                                  .g = g,
-                                  .transform = jpeg_do_transform(&jp, color_transform),
-                                  .strips = strips,
-                                  .out = out,
-                                  .strip = on_strip,
-                                  .ctx = sink_ctx};
-                for (int c = 0; c < jp.nf; ++c) {
-                    dj.dc[c] = dc[c];
-                    dj.ac[c] = ac[c];
-                    dj.nz[c] = nz[c];
-                }
-                ok = parallel(emit_pool, strips, prog_draw_strip, &dj);
-                for (int i = 0; ok && on_strip && on_merge && i < strips; ++i) {
-                    int my0 = g->my_lo + span * i / strips;
-                    int my1 = g->my_lo + span * (i + 1) / strips;
-                    int y0 = my0 * g->mcu_h, y1 = my1 * g->mcu_h;
-                    if (y0 < g->clip_y0) y0 = g->clip_y0;
-                    if (y1 > g->clip_y1) y1 = g->clip_y1;
-                    if (y0 < y1) ok = on_merge(sink_ctx, i, y0, y1 - y0);
-                }
-            }
-        }
-    }
-
-    mem_free(dc_buf);
-    mem_free(nz_buf);
-    mem_free(ac_buf);
-    mem_free(hpool);
+    mem_free(dc);
+    mem_free(ac);
+    mem_free(nz);
+    mem_free(tables);
     return ok;
 }
 
@@ -5411,7 +4722,6 @@ static bool jpeg_decode_standard_ex(Bytes raw, int expect_w, int expect_h, int e
     uint64_t npix = (uint64_t)expect_w * (uint64_t)expect_h;
     if (expect_w <= 0 || expect_h <= 0 || expect_w > 65535 || expect_h > 65535) return false;
     if (!on_strip && npix > (32u << 20)) return false;
-    if (on_strip && npix > (1ULL << 30)) return false;
 
     JpegState j = {0};
     JpegScaleGeom g = {0};
@@ -5448,27 +4758,7 @@ static bool jpeg_decode_standard_ex(Bytes raw, int expect_w, int expect_h, int e
         pos += seg_len;
 
         if (marker == 0xDB) {  // DQT
-            size_t p = 0;
-            while (p < slen) {
-                unsigned pq = seg[p] >> 4, tq = seg[p] & 15;
-                ++p;
-                if (tq > 3 || pq > 1) {
-                    ok = false;
-                    break;
-                }
-                size_t need = pq ? 128 : 64;
-                if (p + need > slen) {
-                    ok = false;
-                    break;
-                }
-                for (int k = 0; k < 64; ++k) {
-                    int qv = pq ? (int)u16be(seg + p + 2 * k) : (int)seg[p + k];
-                    j.qt[tq][k] = qv;
-                    j.qt_nat[tq][ZZ[k]] = (int32_t)qv;
-                }
-                j.qt_ok[tq] = true;
-                p += need;
-            }
+            ok = jpeg_read_quant(&j, seg, slen);
         } else if (marker == 0xC4) {  // DHT
             size_t p = 0;
             while (p < slen) {
@@ -5497,6 +4787,8 @@ static bool jpeg_decode_standard_ex(Bytes raw, int expect_w, int expect_h, int e
                 break;
             }
             j.restart_interval = (int)u16be(seg);
+        } else if (marker == 0xE0) {  // APP0
+            if (slen >= 5 && !memcmp(seg, "JFIF", 5)) j.has_jfif = true;
         } else if (marker == 0xEE) {  // APP14
             if (slen >= 12 && !memcmp(seg, "Adobe", 5)) {
                 j.has_adobe = true;
@@ -5550,13 +4842,8 @@ static bool jpeg_decode_standard_ex(Bytes raw, int expect_w, int expect_h, int e
                 j.bh[c] = j.mcus_y * j.V[c];
                 total_blocks += (uint64_t)j.bw[c] * (uint64_t)j.bh[c];
             }
-            // Bound image dimensions against stream size: every 8x8 DC block
-            // requires >= 1 bit, and progressive coefficient planes <= 128 MiB.
+            // Bound image dimensions against stream size: every 8x8 DC block requires >= 1 bit.
             if (total_blocks > (uint64_t)raw.len * 8u + 1024u) {
-                ok = false;
-                break;
-            }
-            if (j.progressive && total_blocks > (1u << 20)) {
                 ok = false;
                 break;
             }
@@ -5567,19 +4854,13 @@ static bool jpeg_decode_standard_ex(Bytes raw, int expect_w, int expect_h, int e
                 ok = false;
                 break;
             }
-            if (j.progressive && scans == 0) {
-                bool attempted = false;
-                bool pok = jpeg_decode_progressive(&j, &g, raw, marker_pos, color_transform, out, on_strip, on_merge,
-                                                   on_strip ? max_slots : CODEC_JPEG_MAX_SLOTS, sink_ctx, pool,
-                                                   &attempted);
-                if (attempted) {
-                    ok = pok;
-                    if (ok) {
-                        ++scans;
-                        streamed_done = true;
-                    }
-                    break;
-                }
+            if (j.progressive) {
+                ok = jpeg_decode_progressive(&j, &g, raw, marker_pos, color_transform, opts ? opts->begun : NULL, out,
+                                             on_strip, on_merge, on_strip ? max_slots : CODEC_JPEG_MAX_SLOTS, sink_ctx,
+                                             pool);
+                scans = 1;
+                streamed_done = true;
+                break;
             }
             int ns = seg[0];
             if (ns < 1 || ns > j.nf || slen != (size_t)(4 + 2 * ns)) {
@@ -5610,24 +4891,12 @@ static bool jpeg_decode_standard_ex(Bytes raw, int expect_w, int expect_h, int e
             if (!ok) break;
             int Ss = seg[1 + 2 * ns], Se = seg[2 + 2 * ns];
             int Ah = seg[3 + 2 * ns] >> 4, Al = seg[3 + 2 * ns] & 15;
-            if (Ss > Se || Se > 63 || Ah > 13 || Al > 13) {
-                ok = false;
-                break;
-            }
-            if (!j.progressive && (Ss != 0 || Se != 63 || Ah != 0 || Al != 0)) {
-                ok = false;
-                break;
-            }
-            if (j.progressive && Ss == 0 && Se != 0) {
-                ok = false;
-                break;
-            }
-            if (j.progressive && Ss > 0 && ns != 1) {
+            if (Ss != 0 || Se != 63 || Ah != 0 || Al != 0) {
                 ok = false;
                 break;
             }
             for (int i = 0; i < ns; ++i) {
-                if ((Ss == 0 && Ah == 0 && !j.dc[td[i]].present) || (Se > 0 && !j.ac[ta[i]].present)) {
+                if (!j.dc[td[i]].present || !j.ac[ta[i]].present) {
                     ok = false;
                     break;
                 }
@@ -5635,7 +4904,7 @@ static bool jpeg_decode_standard_ex(Bytes raw, int expect_w, int expect_h, int e
             if (!ok) break;
 
             // Fast streaming/parallel paths for single-scan baseline JPEGs
-            if (!j.progressive && ns == j.nf && scans == 0) {
+            if (ns == j.nf && scans == 0) {
                 bool dup = false;
                 for (int i = 0; i < ns; ++i)
                     for (int k = i + 1; k < ns; ++k)
@@ -5861,7 +5130,7 @@ static bool jpeg_decode_standard_ex(Bytes raw, int expect_w, int expect_h, int e
                 }
             }
 
-            // Lazy allocate full coefficient planes for progressive or multi-scan JPEGs
+            // Lazy allocate full coefficient planes for multi-scan JPEGs
             // Bounded to <= 128 MiB total coefficient storage
             {
                 uint64_t coeff_blks = 0;
@@ -5882,7 +5151,6 @@ static bool jpeg_decode_standard_ex(Bytes raw, int expect_w, int expect_h, int e
             JpegBits br;
             jbits_init(&br, raw.data, raw.len, pos);
             int dc_pred[4] = {0};
-            int eobrun = 0;
             int rst_todo = j.restart_interval;
             int rst_idx = 0;
 
@@ -5895,15 +5163,11 @@ static bool jpeg_decode_standard_ex(Bytes raw, int expect_w, int expect_h, int e
                 for (int by = 0; ok && by < nby; ++by) {
                     for (int bx = 0; ok && bx < nbx; ++bx) {
                         int16_t *blk = j.coeffs[c] + ((size_t)by * (size_t)j.bw[c] + (size_t)bx) * 64;
-                        ok = j.progressive
-                                 ? jpeg_decode_block_prog(&br, &j.dc[td[0]], &j.ac[ta[0]], &dc_pred[c], &eobrun, Ss, Se,
-                                                          Ah, Al, blk)
-                                 : jpeg_decode_block_seq_nat(&br, &j.dc[td[0]], &j.ac[ta[0]], &dc_pred[c], blk, NULL);
+                        ok = jpeg_decode_block_seq_nat(&br, &j.dc[td[0]], &j.ac[ta[0]], &dc_pred[c], blk, NULL);
                         ++done;
                         if (ok && j.restart_interval && --rst_todo == 0 && done < total_blks) {
                             ok = jpeg_consume_restart(&br, rst_idx++);
                             dc_pred[c] = 0;
-                            eobrun = 0;
                             rst_todo = j.restart_interval;
                         }
                     }
@@ -5918,11 +5182,8 @@ static bool jpeg_decode_standard_ex(Bytes raw, int expect_w, int expect_h, int e
                                 for (int vx = 0; ok && vx < j.H[c]; ++vx) {
                                     int bx = mx * j.H[c] + vx, by = my * j.V[c] + vy;
                                     int16_t *blk = j.coeffs[c] + ((size_t)by * (size_t)j.bw[c] + (size_t)bx) * 64;
-                                    ok = j.progressive
-                                             ? jpeg_decode_block_prog(&br, &j.dc[td[i]], &j.ac[ta[i]], &dc_pred[c],
-                                                                      &eobrun, Ss, Se, Ah, Al, blk)
-                                             : jpeg_decode_block_seq_nat(&br, &j.dc[td[i]], &j.ac[ta[i]], &dc_pred[c],
-                                                                         blk, NULL);
+                                    ok = jpeg_decode_block_seq_nat(&br, &j.dc[td[i]], &j.ac[ta[i]], &dc_pred[c], blk,
+                                                                   NULL);
                                 }
                             }
                         }
@@ -5930,7 +5191,6 @@ static bool jpeg_decode_standard_ex(Bytes raw, int expect_w, int expect_h, int e
                         if (ok && j.restart_interval && --rst_todo == 0 && done < total_mcus) {
                             ok = jpeg_consume_restart(&br, rst_idx++);
                             memset(dc_pred, 0, sizeof dc_pred);
-                            eobrun = 0;
                             rst_todo = j.restart_interval;
                         }
                     }
@@ -5971,7 +5231,7 @@ static bool jpeg_decode_standard_ex(Bytes raw, int expect_w, int expect_h, int e
             return false;
         }
 
-    // Progressive / multi-scan: parallel scaled IDCT per component + parallel emit
+    // Multi-scan: parallel scaled IDCT per component + parallel emit
     Pool *use_pool = codec_jpeg_large(raw.len, g.sw, g.sh, j.nf) ? pool : NULL;
     Byte *planes[4] = {0};
     for (int c = 0; ok && c < j.nf; ++c) {
@@ -6007,7 +5267,8 @@ static bool jpeg_decode_standard(Bytes raw, int expect_w, int expect_h, int expe
 
 typedef struct {
     bool jpeg;
-    int transform, k, eol, align, cols, rows, end, black;
+    int transform;
+    Fax fax;
 } CodecOpts;
 
 // Reuse one private Fitz codec context (reset on exception, cleaned at exit)
@@ -6223,7 +5484,9 @@ static bool fitz_dct_or_fax(CodecOpts o, Bytes in, Byte *out, size_t count)
     {
         source = fz_open_memory(ctx, in.data, in.len);
         if (o.jpeg) stream = fz_open_dctd(ctx, source, o.transform, 0, 0, NULL);
-        else stream = fz_open_faxd(ctx, source, o.k, o.eol, o.align, o.cols, o.rows, o.end, o.black);
+        else
+            stream = fz_open_faxd(ctx, source, o.fax.k, o.fax.eol, o.fax.align, o.fax.cols, o.fax.rows, o.fax.end,
+                                  o.fax.black);
         size_t got = fz_read(ctx, stream, out, count);
         if (o.jpeg) {
             Byte extra;
@@ -6320,9 +5583,7 @@ static bool decode_jpeg(Bytes raw, int w, int h, int n, int color_transform, Byt
 bool codec_jpeg_streamable(Bytes raw, int expect_w, int expect_h, int expect_n)
 {
     if (raw.len < 4 || raw.data[0] != 0xFF || raw.data[1] != 0xD8) return false;
-    if (expect_w <= 0 || expect_h <= 0 || expect_w > 65535 || expect_h > 65535 ||
-        (uint64_t)expect_w * (uint64_t)expect_h > (1ULL << 30))
-        return false;
+    if (expect_w <= 0 || expect_h <= 0 || expect_w > 65535 || expect_h > 65535) return false;
 
     bool has_sof = false, progressive = false;
     bool qt_ok[4] = {0}, dc_ok[4] = {0}, ac_ok[4] = {0};
@@ -6396,7 +5657,6 @@ bool codec_jpeg_streamable(Bytes raw, int expect_w, int expect_h, int expect_n)
             total_blocks = 0;
             for (int c = 0; c < nf; ++c) total_blocks += (uint64_t)(mcus_x * H[c]) * (uint64_t)(mcus_y * V[c]);
             if (total_blocks > (uint64_t)raw.len * 8u + 1024u) return false;
-            if (progressive && total_blocks > (1u << 20)) return false;
             has_sof = true;
         } else if (marker == 0xDA) {
             if (!has_sof || slen < 4) return false;
@@ -6436,11 +5696,11 @@ bool codec_decode_jpeg_stream(Bytes raw, int w, int h, int n, int color_transfor
 {
     if (!on_strip || w <= 0 || h <= 0 || (n != 1 && n != 3 && n != 4) || !raw.len || raw.len > MAX_STREAM_BYTES)
         return false;
-    if (codec_jpeg_streamable(raw, w, h, n))
-        return jpeg_decode_standard_ex(raw, w, h, n, color_transform, opts, NULL, on_strip, on_merge, max_slots, ctx,
-                                       pool);
-    // Fitz fallback only supports scale_div == 1 and <= 32 MP
-    if (opts && opts->scale_div > 1) return false;
+    if (codec_jpeg_streamable(raw, w, h, n) &&
+        jpeg_decode_standard_ex(raw, w, h, n, color_transform, opts, NULL, on_strip, on_merge, max_slots, ctx, pool))
+        return true;
+    // Fitz fallback only supports scale_div == 1 and <= 32 MP, and nothing may have been painted yet
+    if (opts && (opts->scale_div > 1 || (opts->begun && *opts->begun))) return false;
     if ((uint64_t)w * (uint64_t)h > (32u << 20)) return false;
     if (!jpeg_frame_check(raw, w, h, n, 8)) return false;
     size_t bytes = (size_t)w * (size_t)h * (size_t)n;
@@ -6453,244 +5713,73 @@ bool codec_decode_jpeg_stream(Bytes raw, int w, int h, int n, int color_transfor
     return ok;
 }
 
-static bool decode_dct_bytes(Bytes raw, Obj args, int w, int h, int n, int bits, Buffer *out, Pool *pool)
+static bool decode_dct_bytes(File *f, Bytes raw, Obj args, int w, int h, int n, int bits, Buffer *out)
 {
-    if (bits != 8 || (n != 1 && n != 3 && n != 4) || !raw.len || raw.len > MAX_STREAM_BYTES) return false;
-    int ct = -1;
-    if (args.kind && !word(args, "null")) {
-        if (args.kind != DICT) return false;
-        Obj cto = field(args, "ColorTransform");
-        if (cto.kind && !word(cto, "null")) {
-            if (cto.kind != NUMBER || !(cto.num == 0 || cto.num == 1)) return false;
-            ct = (int)cto.num;
-        }
-    }
+    int transform;
+    if (bits != 8 || (n != 1 && n != 3 && n != 4) || !raw.len || raw.len > MAX_STREAM_BYTES ||
+        !jpeg_transform(f, args, &transform))
+        return false;
     size_t bytes = (size_t)w * (size_t)h * (size_t)n;
     if (!reserve(out, bytes, bytes)) return false;
-    if (!decode_jpeg(raw, w, h, n, ct, out->data, pool)) return false;
+    if (!decode_jpeg(raw, w, h, n, transform, out->data, file_pool(f))) return false;
     out->len = bytes;
+    return true;
+}
+
+// Whether a picture has the size that its filter speaks of.
+static bool fax_fits(File *f, Obj args, int w, int h, Fax *fax)
+{ return fax_open(f, args, fax) && fax->cols == w && (!fax->rows || fax->rows == h); }
+
+static bool group_4(const Fax *fax) { return fax->k < 0 && !fax->eol; }
+
+bool codec_group_4(File *f, Obj args, int w, int h, bool *aligned, bool *black)
+{
+    Fax fax;
+    if (!fax_fits(f, args, w, h, &fax) || !group_4(&fax)) return false;
+    *aligned = fax.align;
+    *black = fax.black;
     return true;
 }
 
 static bool decode_fax_bytes(File *f, Bytes raw, Obj args, int w, int h, int n, int bits, Buffer *out)
 {
-    if (n != 1 || bits != 1 || !raw.len || raw.len > MAX_STREAM_BYTES) return false;
-    if (args.kind && !word(args, "null") && args.kind != DICT) return false;
-    Obj k = args.kind == DICT ? get(f, args, "K") : (Obj){0};
-    Obj cols = args.kind == DICT ? get(f, args, "Columns") : (Obj){0};
-    Obj rows = args.kind == DICT ? get(f, args, "Rows") : (Obj){0};
-    Obj dmg = args.kind == DICT ? get(f, args, "DamagedRowsBeforeError") : (Obj){0};
-    CodecOpts o = {.jpeg = false, .cols = w};
-    if ((cols.kind && !word(cols, "null") ? cols.num != w : w != 1728) ||
-        (rows.kind && !word(rows, "null") && (rows.kind != NUMBER || (rows.num && rows.num != h))) ||
-        (k.kind && !word(k, "null") && (k.kind != NUMBER || !k.integer || fabs(k.num) > 1000000)) ||
-        (dmg.kind && dmg.num) || !boolean_obj(args.kind == DICT ? get(f, args, "EndOfLine") : (Obj){0}, 0, &o.eol) ||
-        !boolean_obj(args.kind == DICT ? get(f, args, "EncodedByteAlign") : (Obj){0}, 0, &o.align) ||
-        !boolean_obj(args.kind == DICT ? get(f, args, "EndOfBlock") : (Obj){0}, 1, &o.end) ||
-        !boolean_obj(args.kind == DICT ? get(f, args, "BlackIs1") : (Obj){0}, 0, &o.black))
-        return false;
-    o.k = k.kind == NUMBER ? (int)k.num : 0;
-    o.rows = rows.kind == NUMBER ? (int)rows.num : 0;
+    Fax fax;
+    if (n != 1 || bits != 1 || !raw.len || raw.len > MAX_STREAM_BYTES || !fax_fits(f, args, w, h, &fax)) return false;
     size_t stride = ((size_t)w + 7) / 8;
     size_t bytes = stride * (size_t)h;
     if (!reserve(out, bytes + 8, bytes + 8)) return false;
     // Sound data of group 4 are decoded here, all others by the library.
-    if (!(o.k < 0 && !o.eol && t6_bitmap(raw, w, h, o.align, o.black, out->data)) &&
-        !fitz_dct_or_fax(o, raw, out->data, bytes))
+    if (!(group_4(&fax) && t6_bitmap(raw, w, h, fax.align, fax.black, out->data)) &&
+        !fitz_dct_or_fax((CodecOpts){.fax = fax}, raw, out->data, bytes))
         return false;
     out->len = bytes;
     return true;
 }
 
-// General stream decoder supporting full filter chains + 1/2/4/8/16-bit predictors.
-// If the terminal filter is JPXDecode, returns *is_jpx = true and leaves the
-// raw JPX codestream in `out`. If terminal filter is JBIG2Decode, decodes via
-// jbig2_decode and sets *is_empty = true on invalid standalone JBIG2 header.
+// The samples of a picture, or all that a wavelet codec has to read (is_jpx). is_empty: its data cannot be one.
 static bool decode_image_stream(File *f, Obj d, int w, int h, int n, int bits, Buffer *out, bool *is_jpx,
                                 bool *is_empty)
 {
-    *is_jpx = false;
-    *is_empty = false;
-    Bytes raw = {0};
-    Buffer recovered = {0};
-    Obj filter = get(f, d, "Filter"), parms = get(f, d, "DecodeParms");
-    if (word(parms, "null")) parms = (Obj){0};
-
-    // Unpack filter list
-    Obj flist[MAX_FILTER_CHAIN], plist[MAX_FILTER_CHAIN];
-    int nf = 0;
-    if (!filter.kind || word(filter, "null")) {
-        if (parms.kind) return false;
-    } else if (filter.kind == NAME) {
-        flist[0] = filter;
-        plist[0] = unwrap_single(f, parms);
-        if (word(plist[0], "null")) plist[0] = (Obj){0};
-        nf = 1;
-    } else if (filter.kind == ARRAY) {
-        Lexer fn = elements(filter);
-        Lexer pa = parms.kind == ARRAY ? elements(parms) : (Lexer){0};
-        for (;;) {
-            Obj item_f = resolve(f, object(&fn));
-            if (!item_f.kind) break;
-            if (item_f.kind != NAME || nf >= MAX_FILTER_CHAIN) return false;
-            Obj item_p = {0};
-            if (parms.kind == ARRAY) {
-                item_p = resolve(f, object(&pa));
-                if (!item_p.kind) return false;
-            } else if (parms.kind == DICT) {
-                item_p = parms;
-            } else if (parms.kind) return false;
-            if (word(item_p, "null")) item_p = (Obj){0};
-            flist[nf] = item_f;
-            plist[nf] = item_p;
-            ++nf;
-        }
-        if (parms.kind == ARRAY && token(&pa).kind) return false;
-        if (parms.kind == DICT && nf > 1) return false;
-    } else return false;
-
-    bool have_payload = stream_payload(f, d, &raw);
-    int start_idx = 0;
-    if (!have_payload) {
-        // Recover /Length 0 leading Flate stream if applicable
-        if (nf > 0 && (name(flist[0], "FlateDecode") || name(flist[0], "Fl")) &&
-            inflate_payload(f, d, &recovered, MAX_STREAM_BYTES) && apply_predictor(f, plist[0], &recovered)) {
-            raw = bytes(&recovered);
-            start_idx = 1;
-        } else {
-            discard(&recovered);
-            return false;
-        }
+    Payload s;
+    *is_jpx = *is_empty = false;
+    if (!stream_open(f, d, &s)) return false;
+    const Packing codec = stream_codec(&s);
+    *is_jpx = codec == BY_JPX;
+    s.enough = codec == BY_RUNS ? ((size_t)w * (size_t)n * (size_t)bits + 7) / 8 * (size_t)h : stream_pressed(w, h);
+    if (codec == BY_RUNS || codec == BY_JPX) return stream_take(f, &s, *is_jpx, out, MAX_STREAM_BYTES);
+    bool ok = stream_strip(f, &s, 1, MAX_STREAM_BYTES);
+    const Obj args = s.filter[0].params;
+    if (ok && codec == BY_DCT) {
+        *is_empty = !jpeg_has_soi(s.data) && jpeg_no_soi_anywhere(s.data);
+        ok = *is_empty || decode_dct_bytes(f, s.data, args, w, h, n, bits, out);
+    } else if (ok && codec == BY_FAX) ok = decode_fax_bytes(f, s.data, args, w, h, n, bits, out);
+    else if (ok) {
+        const Jbig2Status status = n == 1 && bits == 1 ? jbig2_decode(f, args, s.data, w, h, out) : JBIG2_FAIL;
+        *is_empty = status == JBIG2_EMPTY;
+        ok = status != JBIG2_FAIL;
     }
-
-    if (nf == 0) {
-        bool ok = append(out, raw.data, raw.len, MAX_STREAM_BYTES);
-        discard(&recovered);
-        return ok;
-    }
-
-    Buffer cur = recovered;
-    Bytes in = raw;
-    bool ok = true;
-    for (int i = start_idx; ok && i < nf; ++i) {
-        Obj fl = flist[i], dp = plist[i];
-        bool last = (i == nf - 1);
-        Buffer next = {0};
-        Buffer *dst = last ? out : &next;
-        if (name(fl, "FlateDecode") || name(fl, "Fl")) {
-            ok = flate(in, dst, MAX_STREAM_BYTES, file_pool(f)) && apply_predictor(f, dp, dst);
-        } else if (name(fl, "LZWDecode") || name(fl, "LZW")) {
-            size_t early;
-            ok = param_nat(f, dp, "EarlyChange", 1, 1, &early) &&
-                 filter_decode(LZW_FILTER, in, dst, MAX_STREAM_BYTES, early != 0, NULL) && apply_predictor(f, dp, dst);
-        } else if (name(fl, "ASCIIHexDecode") || name(fl, "AHx")) {
-            ok = !dp.kind && filter_decode(HEX_FILTER, in, dst, MAX_STREAM_BYTES, false, file_pool(f));
-        } else if (name(fl, "ASCII85Decode") || name(fl, "A85")) {
-            ok = !dp.kind && filter_decode(A85_FILTER, in, dst, MAX_STREAM_BYTES, false, file_pool(f));
-        } else if (name(fl, "RunLengthDecode") || name(fl, "RL")) {
-            ok = !dp.kind && rle_decode_lenient(in, dst, MAX_STREAM_BYTES, file_pool(f));
-        } else if (name(fl, "DCTDecode") || name(fl, "DCT")) {
-            if (!last) {
-                ok = false;
-            } else if (!jpeg_has_soi(in) && jpeg_no_soi_anywhere(in)) {
-                *is_empty = true;
-                ok = true;
-            } else {
-                ok = decode_dct_bytes(in, dp, w, h, n, bits, dst, file_pool(f));
-            }
-        } else if (name(fl, "CCITTFaxDecode") || name(fl, "CCF")) {
-            ok = last && decode_fax_bytes(f, in, dp, w, h, n, bits, dst);
-        } else if (name(fl, "JPXDecode")) {
-            if (!last) ok = false;
-            else {
-                ok = append(dst, in.data, in.len, MAX_STREAM_BYTES);
-                *is_jpx = ok;
-            }
-        } else if (name(fl, "JBIG2Decode")) {
-            if (!last || n != 1 || bits != 1) ok = false;
-            else {
-                Jbig2Status st = jbig2_decode(f, d, in, w, h, dst);
-                if (st == JBIG2_EMPTY) {
-                    *is_empty = true;
-                    ok = true;
-                } else ok = (st == JBIG2_OK);
-            }
-        } else {
-            ok = false;
-        }
-        discard(&cur);
-        if (!last) {
-            cur = next;
-            in = bytes(&cur);
-        }
-    }
-    discard(&cur);
+    stream_close(&s);
     return ok;
-}
-
-// Pure stream decode for non-image streams (e.g. Indexed lookup, ICC profile, Type 0 function)
-static bool decode_aux_stream(File *f, Obj d, Buffer *out, size_t limit)
-{
-    if (decode_stream(f, d, out, limit)) return true;
-    out->len = 0;
-    bool is_jpx = false, is_empty = false;
-    if (!decode_image_stream(f, d, 1, 1, 1, 8, out, &is_jpx, &is_empty)) return false;
-    if (is_jpx || is_empty || out->len > limit) return false;
-    return true;
-}
-
-// =========================================================================
-// 4. General PDF Functions (Type 0 Sampled, Type 2 Exponential,
-//    Type 3 Stitching, Type 4 PostScript Calculator) for Separation / DeviceN
-// =========================================================================
-
-typedef struct PdfFunc PdfFunc;
-typedef struct PsStep PsStep;  // of a calculator
-struct PdfFunc {
-    int type;  // 0, 2, 3, 4
-    int m, n;  // inputs (1..8), outputs (1..8)
-    double domain[16], range[16];
-    bool has_range;
-    // Type 0
-    int size[4], bps;
-    double encode[8], decode[16];
-    Buffer table;
-    // Type 2
-    double c0[8], c1[8], power;
-    // Type 3
-    int k;
-    PdfFunc *subs[32];
-    double bounds[31], sencode[64];
-    // Type 4
-    Function *fast4;
-    PsStep *steps4;
-};
-
-// What it takes to evaluate functions: the steps that calculators have carried out, and registers for a
-// compiled one. Every thread has its own.
-typedef struct {
-    int64_t steps;
-    const Function *of;
-    Registers *bank;
-} Reckoner;
-
-static Registers *registers_for(Reckoner *r, const Function *fn)
-{
-    if (r->of == fn) return r->bank;
-    registers_drop(r->bank);
-    r->bank = registers_new(fn);
-    r->of = r->bank ? fn : NULL;
-    return r->bank;
-}
-
-static void pdf_func_free(PdfFunc *fn)
-{
-    if (!fn) return;
-    discard(&fn->table);
-    for (int i = 0; i < fn->k; ++i) pdf_func_free(fn->subs[i]);
-    function_drop(fn->fast4);
-    mem_free(fn->steps4);
-    mem_free(fn);
 }
 
 static bool read_num_array(File *f, Obj arr, double *out, int max_n, int *got)
@@ -6708,579 +5797,8 @@ static bool read_num_array(File *f, Obj arr, double *out, int max_n, int *got)
     return k > 0;
 }
 
-static PsStep *ps_load(Bytes text);
-
-// A function can name another one often, and that one the next. A calculator counts once more for
-// every 2 KB of its text, as its steps take up to twelve times as much.
-typedef struct {
-    int functions;
-    size_t bytes;
-} Allowance;  // for all of them
-
-static PdfFunc *pdf_func_load(File *f, Obj obj, int depth, Allowance *left)
-{
-    obj = resolve(f, obj);
-    if (depth > 8 || obj.kind != DICT || --left->functions < 0) return NULL;
-    size_t ftype;
-    if (!natural(get(f, obj, "FunctionType"), 4, &ftype)) return NULL;
-    PdfFunc *fn = mem_zero(1, sizeof *fn);
-    if (!fn) return NULL;
-    fn->type = (int)ftype;
-    int nd = 0, nr = 0;
-    if (!read_num_array(f, get(f, obj, "Domain"), fn->domain, 16, &nd) || (nd & 1) || nd < 2) goto fail;
-    fn->m = nd / 2;
-    for (int i = 0; i < fn->m; ++i)
-        if (fn->domain[2 * i] > fn->domain[2 * i + 1]) goto fail;
-    Obj r_obj = get(f, obj, "Range");
-    if (r_obj.kind && !word(r_obj, "null")) {
-        if (!read_num_array(f, r_obj, fn->range, 16, &nr) || (nr & 1) || nr < 2) goto fail;
-        fn->n = nr / 2;
-        fn->has_range = true;
-    }
-
-    if (fn->type == 0) {
-        if (!fn->has_range || fn->m > 4) goto fail;
-        double sz[4];
-        int ns = 0;
-        if (!read_num_array(f, get(f, obj, "Size"), sz, 4, &ns) || ns != fn->m) goto fail;
-        size_t samples = 1;
-        for (int i = 0; i < fn->m; ++i) {
-            if (sz[i] < 1 || sz[i] > 65536 || sz[i] != floor(sz[i])) goto fail;
-            fn->size[i] = (int)sz[i];
-            if (samples > (1u << 22) / (size_t)fn->size[i]) goto fail;
-            samples *= (size_t)fn->size[i];
-        }
-        size_t bps;
-        if (!natural(get(f, obj, "BitsPerSample"), 32, &bps) ||
-            (bps != 1 && bps != 2 && bps != 4 && bps != 8 && bps != 12 && bps != 16 && bps != 24 && bps != 32))
-            goto fail;
-        fn->bps = (int)bps;
-        for (int i = 0; i < fn->m; ++i) {
-            fn->encode[2 * i] = 0;
-            fn->encode[2 * i + 1] = fn->size[i] - 1;
-        }
-        Obj enc = get(f, obj, "Encode");
-        if (enc.kind && !word(enc, "null")) {
-            int ne = 0;
-            if (!read_num_array(f, enc, fn->encode, 8, &ne) || ne != 2 * fn->m) goto fail;
-        }
-        memcpy(fn->decode, fn->range, (size_t)(2 * fn->n) * sizeof(double));
-        Obj dec = get(f, obj, "Decode");
-        if (dec.kind && !word(dec, "null")) {
-            int ndec = 0;
-            if (!read_num_array(f, dec, fn->decode, 16, &ndec) || ndec != 2 * fn->n) goto fail;
-        }
-        size_t need = (samples * (size_t)fn->n * bps + 7) / 8;
-        if (need > left->bytes) goto fail;
-        left->bytes -= need;
-        if (!decode_aux_stream(f, obj, &fn->table, need + 4096) || fn->table.len < need) goto fail;
-    } else if (fn->type == 2) {
-        if (fn->m != 1) goto fail;
-        Obj nobj = get(f, obj, "N");
-        if (nobj.kind != NUMBER || !isfinite(nobj.num)) goto fail;
-        fn->power = nobj.num;
-        int nc0 = 1, nc1 = 1;
-        fn->c0[0] = 0;
-        fn->c1[0] = 1;
-        Obj c0 = get(f, obj, "C0"), c1 = get(f, obj, "C1");
-        if (c0.kind && !word(c0, "null") && !read_num_array(f, c0, fn->c0, 8, &nc0)) goto fail;
-        if (c1.kind && !word(c1, "null") && !read_num_array(f, c1, fn->c1, 8, &nc1)) goto fail;
-        if (nc0 != nc1) goto fail;
-        if (fn->has_range && fn->n != nc0) goto fail;
-        fn->n = nc0;
-    } else if (fn->type == 3) {
-        if (fn->m != 1) goto fail;
-        Obj flist = get(f, obj, "Functions");
-        if (flist.kind != ARRAY) goto fail;
-        Lexer s = elements(flist);
-        for (;;) {
-            Obj sub = resolve(f, object(&s));
-            if (!sub.kind) break;
-            if (fn->k >= 32) goto fail;
-            PdfFunc *part = pdf_func_load(f, sub, depth + 1, left);
-            if (!part) goto fail;
-            fn->subs[fn->k++] = part;
-            if (part->m != 1 || part->n != fn->subs[0]->n) goto fail;
-        }
-        if (fn->k < 1) goto fail;
-        if (fn->has_range && fn->n != fn->subs[0]->n) goto fail;
-        fn->n = fn->subs[0]->n;
-        if (fn->k > 1) {
-            int nb = 0;
-            if (!read_num_array(f, get(f, obj, "Bounds"), fn->bounds, 31, &nb) || nb != fn->k - 1) goto fail;
-        }
-        int ne = 0;
-        if (!read_num_array(f, get(f, obj, "Encode"), fn->sencode, 64, &ne) || ne != 2 * fn->k) goto fail;
-    } else if (fn->type == 4) {
-        if (!fn->has_range) goto fail;
-        if ((fn->m == 1 || fn->m == 2) && fn->n == 3) {
-            fn->fast4 = function_load_inputs(f, obj, fn->m);
-            if (fn->fast4 && function_cost(fn->fast4) <= 2048) return fn;
-            function_drop(fn->fast4);
-            fn->fast4 = NULL;
-        }
-        // Any other number of inputs and outputs
-        Buffer code = {0};
-        const bool ok = decode_aux_stream(f, obj, &code, 65536);
-        fn->steps4 = ok ? ps_load(bytes(&code)) : NULL;
-        left->functions -= (int)(code.len >> 11);
-        discard(&code);
-        if (!ok) goto fail;
-    } else goto fail;
-
-    return fn;
-fail:
-    pdf_func_free(fn);
-    return NULL;
-}
-
-// bytes: what its tables take.
-static PdfFunc *tint_load(File *f, Obj obj, size_t *bytes)
-{
-    enum { MOST = 32 << 20 };
-    Allowance left = {256, MOST};
-    PdfFunc *fn = pdf_func_load(f, obj, 0, &left);
-    *bytes = MOST - left.bytes;
-    return fn;
-}
-
-static uint32_t read_bits_be(const Byte *data, size_t bit_off, int bps)
-{
-    uint32_t v = 0;
-    size_t byte = bit_off >> 3;
-    int shift = (int)(bit_off & 7);
-    int left = bps;
-    while (left > 0) {
-        int take = 8 - shift;
-        if (take > left) take = left;
-        unsigned mask = (1u << take) - 1u;
-        unsigned bits = (data[byte] >> (8 - shift - take)) & mask;
-        v = (v << take) | bits;
-        left -= take;
-        shift += take;
-        if (shift == 8) {
-            shift = 0;
-            ++byte;
-        }
-    }
-    return v;
-}
-
-// Simple interpreter for general Type 4 PostScript tint functions (for n != 3 or m > 2).
-// What it refuses the library draws.
-typedef struct {
-    int steps, skipped, depth;  // operators carried out, words of procedures looked at
-} Effort;
-
-// About a second for all of a picture.
-enum { MOST_STEPS = 1 << 25 };
-
-// The number of an operand for index, copy and roll.
-static bool ps_whole(double x, int *n)
-{
-    if (!(fabs(x) < 1e9)) return false;
-    *n = (int)x;
-    return true;
-}
-
-// Only of true and false. Of other numbers these operators take the bits.
-static bool ps_logic(double x) { return x == 0 || x == 1; }
-
-// The text of a procedure whose brace is read.
-static bool ps_block(Lexer *s, Effort *e, Bytes *text)
-{
-    const Byte *start = s->p;
-    for (int depth = 1; depth > 0;) {
-        Obj t = token(s);
-        if (t.kind == END || ++e->skipped > 1 << 16) return false;
-        depth += (t.kind == PROC) - (t.kind == RPROC);
-    }
-    *text = (Bytes){start, (size_t)(s->p - start - 1)};
-    return true;
-}
-
-// A calculator is read once. What makes no sense in it only matters if it is reached.
-typedef enum {
-    PS_BAD,
-    PS_END,
-    PS_NUMBER,
-    PS_IF,
-    PS_IFELSE,
-    PS_ABS,
-    PS_ADD,
-    PS_AND,
-    PS_ATAN,
-    PS_CEILING,
-    PS_COPY,
-    PS_COS,
-    PS_CVI,
-    PS_CVR,
-    PS_DIV,
-    PS_DUP,
-    PS_EQ,
-    PS_EXCH,
-    PS_EXP,
-    PS_FALSE,
-    PS_FLOOR,
-    PS_GE,
-    PS_GT,
-    PS_IDIV,
-    PS_INDEX,
-    PS_LE,
-    PS_LN,
-    PS_LOG,
-    PS_LT,
-    PS_MOD,
-    PS_MUL,
-    PS_NE,
-    PS_NEG,
-    PS_NOT,
-    PS_OR,
-    PS_POP,
-    PS_ROLL,
-    PS_ROUND,
-    PS_SIN,
-    PS_SQRT,
-    PS_SUB,
-    PS_TRUE,
-    PS_TRUNCATE,
-    PS_XOR
-} PsWord;
-static const char *const ps_words[] = {
-    "abs", "add",   "and",   "atan", "ceiling", "copy", "cos",   "cvi", "cvr",  "div", "dup",  "eq",       "exch",
-    "exp", "false", "floor", "ge",   "gt",      "idiv", "index", "le",  "ln",   "log", "lt",   "mod",      "mul",
-    "ne",  "neg",   "not",   "or",   "pop",     "roll", "round", "sin", "sqrt", "sub", "true", "truncate", "xor"};
-struct PsStep {
-    PsWord word;
-    int other, next;  // of a condition: the second procedure, and what comes behind
-    int skipped;      // words in its procedures
-    double number;
-};
-enum { PS_DEEP = 128 };
-
-static PsStep *ps_put(Buffer *b, PsWord word)
-{
-    const PsStep new = {.word = word};
-    if (!append(b, &new, sizeof new, 64u << 20)) return NULL;
-    return (PsStep *)(void *)(b->data + b->len) - 1;
-}
-
-static int ps_count(const Buffer *b) { return (int)(b->len / sizeof(PsStep)); }
-
-// Each procedure ends with PS_END or, where it cannot go on, with PS_BAD. False without memory.
-static bool ps_read(Buffer *out, Bytes code, int depth)
-{
-    Lexer s = lexer(code);
-    if (depth > PS_DEEP) return ps_put(out, PS_BAD);
-    for (;;) {
-        const Obj t = token(&s);
-        if (t.kind == END) return ps_put(out, PS_END);
-        if (t.kind == NUMBER) {
-            PsStep *step = ps_put(out, PS_NUMBER);
-            if (!step) return false;
-            step->number = t.num;
-        } else if (t.kind == PROC) {
-            Effort e = {0};
-            Bytes yes, no = {0};
-            if (!ps_block(&s, &e, &yes)) return ps_put(out, PS_BAD);
-            Obj next = token(&s);
-            const bool both = next.kind == PROC;
-            if (both && !ps_block(&s, &e, &no)) return ps_put(out, PS_BAD);
-            if (both) next = token(&s);
-            if (!word(next, both ? "ifelse" : "if")) return ps_put(out, PS_BAD);
-            const int at = ps_count(out);
-            if (!ps_put(out, both ? PS_IFELSE : PS_IF) || !ps_read(out, yes, depth + 1)) return false;
-            const int other = ps_count(out);
-            if (both && !ps_read(out, no, depth + 1)) return false;
-            PsStep *step = (PsStep *)(void *)out->data + at;
-            step->other = other;
-            step->next = ps_count(out);
-            step->skipped = e.skipped;
-        } else {
-            int i = 0;
-            enum { WORDS = sizeof ps_words / sizeof *ps_words };
-            while (i < WORDS && !word(t, ps_words[i])) ++i;
-            if (t.kind != KEYWORD || i == WORDS) return ps_put(out, PS_BAD);
-            if (!ps_put(out, (PsWord)(PS_ABS + i))) return false;
-        }
-    }
-}
-
-#define PS_NEED(n)                  \
-    do {                            \
-        if (sp < (n)) return false; \
-    } while (0)
-#define PS_TWO(value)                                \
-    do {                                             \
-        PS_NEED(2);                                  \
-        const double a = st[sp - 2], b = st[sp - 1]; \
-        (void)a;                                     \
-        (void)b;                                     \
-        st[sp - 2] = (value);                        \
-        --sp;                                        \
-    } while (0)
-#define PS_ONE(value)                \
-    do {                             \
-        PS_NEED(1);                  \
-        const double a = st[sp - 1]; \
-        st[sp - 1] = (value);        \
-    } while (0)
-static bool ps_run(const PsStep *code, int at, double *st, int *top, int max_st, Effort *effort)
-{
-    int sp = *top;
-    if (effort->depth > PS_DEEP) return false;
-    for (const PsStep *p = code + at;; ++p) {
-        if (++effort->steps > 4096) return false;
-        switch (p->word) {
-        case PS_BAD: return false;
-        case PS_END: *top = sp; return true;
-        case PS_NUMBER:
-            if (sp >= max_st) return false;
-            st[sp++] = p->number;
-            break;
-        case PS_IF:
-        case PS_IFELSE: {
-            if ((effort->skipped += p->skipped) > 1 << 16) return false;
-            PS_NEED(1);
-            const bool yes = st[--sp] != 0;
-            if (yes || p->word == PS_IFELSE) {
-                ++effort->depth;
-                if (!ps_run(code, yes ? (int)(p - code) + 1 : p->other, st, &sp, max_st, effort)) return false;
-                --effort->depth;
-            }
-            p = code + p->next - 1;
-            break;
-        }
-        case PS_ADD: PS_TWO(a + b); break;
-        case PS_SUB: PS_TWO(a - b); break;
-        case PS_MUL: PS_TWO(a * b); break;
-        case PS_DIV:
-            PS_NEED(2);
-            if (st[sp - 1] == 0) return false;
-            PS_TWO(a / b);
-            break;
-        case PS_IDIV:
-            PS_NEED(2);
-            if (st[sp - 1] == 0) return false;
-            PS_TWO(trunc(a / b));
-            break;
-        case PS_MOD:
-            PS_NEED(2);
-            if (st[sp - 1] == 0) return false;
-            PS_TWO(fmod(a, b));
-            break;
-        case PS_NEG: PS_ONE(-a); break;
-        case PS_ABS: PS_ONE(fabs(a)); break;
-        case PS_CEILING: PS_ONE(ceil(a)); break;
-        case PS_FLOOR: PS_ONE(floor(a)); break;
-        case PS_ROUND: PS_ONE(floor(a + 0.5)); break;
-        case PS_TRUNCATE:
-        case PS_CVI: PS_ONE(trunc(a)); break;
-        case PS_CVR: PS_NEED(1); break;
-        case PS_SQRT:
-            PS_NEED(1);
-            if (st[sp - 1] < 0) return false;
-            PS_ONE(sqrt(a));
-            break;
-        case PS_EXP: PS_TWO(pow(a, b)); break;
-        case PS_LN:
-            PS_NEED(1);
-            if (st[sp - 1] <= 0) return false;
-            PS_ONE(log(a));
-            break;
-        case PS_LOG:
-            PS_NEED(1);
-            if (st[sp - 1] <= 0) return false;
-            PS_ONE(log10(a));
-            break;
-        case PS_SIN: PS_ONE(sin(a * 3.14159265358979323846 / 180.0)); break;
-        case PS_COS: PS_ONE(cos(a * 3.14159265358979323846 / 180.0)); break;
-        case PS_ATAN: {
-            PS_NEED(2);
-            const double d = atan2(st[sp - 2], st[sp - 1]) * 180.0 / 3.14159265358979323846;
-            st[sp - 2] = d < 0 ? d + 360 : d;
-            --sp;
-            break;
-        }
-        case PS_DUP:
-            PS_NEED(1);
-            if (sp >= max_st) return false;
-            st[sp] = st[sp - 1];
-            ++sp;
-            break;
-        case PS_EXCH: {
-            PS_NEED(2);
-            const double v = st[sp - 2];
-            st[sp - 2] = st[sp - 1];
-            st[sp - 1] = v;
-            break;
-        }
-        case PS_POP:
-            PS_NEED(1);
-            --sp;
-            break;
-        case PS_INDEX: {
-            int i;
-            PS_NEED(1);
-            if (!ps_whole(st[--sp], &i) || i < 0 || i >= sp || sp >= max_st) return false;
-            st[sp] = st[sp - 1 - i];
-            ++sp;
-            break;
-        }
-        case PS_COPY: {
-            int n;
-            PS_NEED(1);
-            if (!ps_whole(st[--sp], &n) || n < 0 || n > sp || sp + n > max_st) return false;
-            for (int i = 0; i < n; ++i) st[sp + i] = st[sp - n + i];
-            sp += n;
-            break;
-        }
-        case PS_ROLL: {
-            int by, n;
-            double turned[64];
-            PS_NEED(2);
-            if (!ps_whole(st[sp - 1], &by) || !ps_whole(st[sp - 2], &n)) return false;
-            sp -= 2;
-            if (n < 0 || n > sp || n > 64) return false;
-            if (n < 2) break;
-            by %= n;
-            if (by < 0) by += n;
-            for (int i = 0; i < n; ++i) turned[(i + by) % n] = st[sp - n + i];
-            memcpy(st + sp - n, turned, (size_t)n * sizeof *st);
-            break;
-        }
-        case PS_EQ: PS_TWO(a == b); break;
-        case PS_NE: PS_TWO(a != b); break;
-        case PS_LT: PS_TWO(a < b); break;
-        case PS_LE: PS_TWO(a <= b); break;
-        case PS_GT: PS_TWO(a > b); break;
-        case PS_GE: PS_TWO(a >= b); break;
-        case PS_AND:
-            PS_NEED(2);
-            if (!ps_logic(st[sp - 2]) || !ps_logic(st[sp - 1])) return false;
-            PS_TWO(a != 0 && b != 0);
-            break;
-        case PS_OR:
-            PS_NEED(2);
-            if (!ps_logic(st[sp - 2]) || !ps_logic(st[sp - 1])) return false;
-            PS_TWO(a != 0 || b != 0);
-            break;
-        case PS_XOR:
-            PS_NEED(2);
-            if (!ps_logic(st[sp - 2]) || !ps_logic(st[sp - 1])) return false;
-            PS_TWO((a != 0) != (b != 0));
-            break;
-        case PS_NOT:
-            PS_NEED(1);
-            if (!ps_logic(st[sp - 1])) return false;
-            PS_ONE(a == 0);
-            break;
-        case PS_TRUE:
-        case PS_FALSE:
-            if (sp >= max_st) return false;
-            st[sp++] = p->word == PS_TRUE;
-            break;
-        }
-    }
-}
-#undef PS_NEED
-#undef PS_TWO
-#undef PS_ONE
-
-// The steps of the procedure that is the whole calculator, or NULL.
-static PsStep *ps_load(Bytes text)
-{
-    Lexer s = lexer(text);
-    if (token(&s).kind != PROC) return NULL;
-    const Byte *end = text.data + text.len;
-    while (end > s.p && white(end[-1])) --end;
-    if (end <= s.p || end[-1] != '}') return NULL;
-    Buffer out = {0};
-    if (!ps_read(&out, (Bytes){s.p, (size_t)(end - s.p - 1)}, 0)) discard(&out);
-    return (PsStep *)(void *)out.data;
-}
-
-static bool pdf_func_eval(const PdfFunc *fn, const double *in, double *out, Reckoner *r)
-{
-    double x[8];
-    for (int i = 0; i < fn->m; ++i) x[i] = clamp_range(in[i], fn->domain[2 * i], fn->domain[2 * i + 1]);
-
-    if (fn->type == 0) {
-        int i0[4], i1[4];
-        double f[4];
-        for (int d = 0; d < fn->m; ++d) {
-            double span = fn->domain[2 * d + 1] - fn->domain[2 * d];
-            double t = span > 0 ? (x[d] - fn->domain[2 * d]) / span : 0;
-            double e = fn->encode[2 * d] + t * (fn->encode[2 * d + 1] - fn->encode[2 * d]);
-            e = clamp_range(e, 0, (double)(fn->size[d] - 1));
-            i0[d] = (int)floor(e);
-            i1[d] = i0[d] + 1 < fn->size[d] ? i0[d] + 1 : i0[d];
-            f[d] = e - i0[d];
-        }
-        double denom = fn->bps == 32 ? 4294967295.0 : (double)((1u << fn->bps) - 1u);
-        for (int c = 0; c < fn->n; ++c) out[c] = 0;
-        int corners = 1 << fn->m;
-        for (int mask = 0; mask < corners; ++mask) {
-            double w = 1.0;
-            size_t idx = 0;
-            // Sample index order: dimension 0 varies fastest (ISO 32000-1 §7.10.2)
-            size_t mult = 1;
-            for (int d = 0; d < fn->m; ++d) {
-                int k = (mask & (1 << d)) ? i1[d] : i0[d];
-                w *= (mask & (1 << d)) ? f[d] : (1.0 - f[d]);
-                idx += (size_t)k * mult;
-                mult *= (size_t)fn->size[d];
-            }
-            if (w == 0) continue;
-            size_t bit_base = idx * (size_t)fn->n * (size_t)fn->bps;
-            for (int c = 0; c < fn->n; ++c) {
-                uint32_t raw = read_bits_be(fn->table.data, bit_base + (size_t)c * (size_t)fn->bps, fn->bps);
-                double v = fn->decode[2 * c] + (fn->decode[2 * c + 1] - fn->decode[2 * c]) * ((double)raw / denom);
-                out[c] += w * v;
-            }
-        }
-    } else if (fn->type == 2) {
-        double p = pow(x[0], fn->power);
-        if (!isfinite(p)) return false;
-        for (int c = 0; c < fn->n; ++c) out[c] = fn->c0[c] + p * (fn->c1[c] - fn->c0[c]);
-    } else if (fn->type == 3) {
-        int idx = 0;
-        while (idx < fn->k - 1 && x[0] >= fn->bounds[idx]) ++idx;
-        double d0 = idx == 0 ? fn->domain[0] : fn->bounds[idx - 1];
-        double d1 = idx == fn->k - 1 ? fn->domain[1] : fn->bounds[idx];
-        double t = d1 > d0 ? (x[0] - d0) / (d1 - d0) : 0;
-        double sub_x = fn->sencode[2 * idx] + t * (fn->sencode[2 * idx + 1] - fn->sencode[2 * idx]);
-        if (!pdf_func_eval(fn->subs[idx], &sub_x, out, r)) return false;
-    } else if (fn->type == 4) {
-        if (fn->fast4) {
-            double res[1][3];
-            double y0 = fn->m > 1 ? x[1] : 0;
-            if (!evaluate(fn->fast4, registers_for(r, fn->fast4), &x[0], &y0, 1, res)) return false;
-            out[0] = res[0][0];
-            out[1] = res[0][1];
-            out[2] = res[0][2];
-        } else {
-            double st[64];
-            int sp = fn->m;
-            Effort effort = {0};
-            for (int i = 0; i < fn->m; ++i) st[i] = x[i];
-            if (!fn->steps4 || !ps_run(fn->steps4, 0, st, &sp, 64, &effort) || sp != fn->n) return false;
-            r->steps += effort.steps + effort.skipped;
-            for (int c = 0; c < fn->n; ++c) {
-                if (!isfinite(st[c])) return false;
-                out[c] = st[c];
-            }
-        }
-    } else return false;
-
-    if (fn->has_range) {
-        for (int c = 0; c < fn->n; ++c) out[c] = clamp_range(out[c], fn->range[2 * c], fn->range[2 * c + 1]);
-    }
-    return true;
-}
-
 // =========================================================================
-// 5. Complete PDF ColorSpace Converter
+// 4. Complete PDF ColorSpace Converter
 // =========================================================================
 
 typedef enum {
@@ -7315,9 +5833,7 @@ struct ImageCS {
     Press *press;  // of four inks, whose profile is not read for icc_bytes then
     Obj profile;
     // Separation / DeviceN
-    bool sep_all;
-    PdfFunc *tint;
-    size_t tint_bytes;
+    Function *tint;
     ImageCS *alt;
     // The colours of all samples of one component of so many bits, with the last /Decode
     struct {
@@ -7901,9 +6417,49 @@ static void image_cs_drop(ImageCS *cs)
     if (!cs || --cs->refs) return;
     discard(&cs->icc_bytes);
     icc_native_drop(cs->icc_native);
-    pdf_func_free(cs->tint);
+    function_drop(cs->tint);
     image_cs_drop(cs->alt);
     mem_free(cs);
+}
+
+// What a thread needs to evaluate tint transforms: the registers for one of them.
+typedef struct {
+    const Function *of;
+    Registers *bank;
+} Reckoner;
+
+static Registers *registers_for(Reckoner *r, const Function *fn)
+{
+    if (r->of == fn) return r->bank;
+    registers_drop(r->bank);
+    r->bank = registers_new(fn);
+    r->of = r->bank ? fn : NULL;
+    return r->bank;
+}
+
+static bool cs_convert_batch(const ImageCS *cs, const double *src, int count, uint16_t *dst_rgb, fz_context *ctx,
+                             fz_colorspace *fz_cs, Reckoner *r);
+
+static bool tint_batch(const ImageCS *cs, const double *src, int count, uint16_t *rgb, fz_context *ctx,
+                       fz_colorspace *fz_cs, Reckoner *r)
+{
+    enum { BLOCK = 4 * FUNC_LANES };
+    const int m = cs->n, n = cs->alt->n;
+    double *amount = mem_new((size_t)(m + n) * BLOCK, sizeof *amount);
+    if (!amount) return false;
+    double *out = amount + m * BLOCK;
+    const double *in[8];
+    bool ok = true;
+    for (int k = 0; k < m; ++k) in[k] = amount + k * BLOCK;
+    for (int i = 0, some; ok && i < count; i += some) {
+        some = count - i < BLOCK ? count - i : BLOCK;
+        for (int k = 0; k < m; ++k)
+            for (int j = 0; j < some; ++j) amount[k * BLOCK + j] = src[(i + j) * m + k];
+        ok = evaluate_n(cs->tint, registers_for(r, cs->tint), in, some, out, n) &&
+             cs_convert_batch(cs->alt, out, some, rgb + 3 * i, ctx, fz_cs, r);
+    }
+    mem_free(amount);
+    return ok;
 }
 
 static bool cs_convert_batch(const ImageCS *cs, const double *src, int count, uint16_t *dst_rgb, fz_context *ctx,
@@ -7995,24 +6551,7 @@ static bool cs_convert_batch(const ImageCS *cs, const double *src, int count, ui
         return cok;
     }
     case CS_SEP:
-        if (cs->sep_all) {
-            for (int i = 0; i < count; ++i) {
-                uint16_t g = to_u16(1.0 - clamp01(src[i]));
-                dst_rgb[3 * i] = dst_rgb[3 * i + 1] = dst_rgb[3 * i + 2] = g;
-            }
-            return true;
-        }
-        /* fall through */
-    case CS_DEVN: {
-        double *alt_buf = mem_new((size_t)count * (size_t)cs->alt->n, sizeof(double));
-        if (!alt_buf) return false;
-        bool ok = true;
-        for (int i = 0; ok && i < count; ++i)
-            ok = pdf_func_eval(cs->tint, src + i * cs->n, alt_buf + i * cs->alt->n, r);
-        if (ok) ok = cs_convert_batch(cs->alt, alt_buf, count, dst_rgb, ctx, fz_cs, r);
-        mem_free(alt_buf);
-        return ok;
-    }
+    case CS_DEVN: return tint_batch(cs, src, count, dst_rgb, ctx, fz_cs, r);
     default: return false;
     }
 }
@@ -8133,8 +6672,10 @@ static bool alternate_load(File *f, Obj space, ImageCS *cs, int depth)
 {
     cs->alt = image_cs_open(f, item(space, 2), 8, depth + 1);
     if (!cs->alt) return false;
-    cs->tint = tint_load(f, item(space, 3), &cs->tint_bytes);
-    return cs->tint && cs->tint->m == cs->n && cs->tint->n == cs->alt->n;
+    // One function, not an array of them as a shading may have.
+    const Obj fn = resolve(f, item(space, 3));
+    cs->tint = fn.kind == DICT ? function_load_n(f, fn, cs->n, cs->alt->n) : NULL;
+    return cs->tint != NULL;
 }
 
 // What it leaves of a space that it refuses can be dropped.
@@ -8219,16 +6760,7 @@ static bool image_cs_load(File *f, Obj space, int bits, ImageCS *cs, int depth)
         if (!numbers(get(f, dict, "WhitePoint"), wp, 3) || !init_bradford(wp, cs->bradford_scale)) return false;
         Obj bpo = get(f, dict, "BlackPoint");
         if (bpo.kind && !numbers(bpo, bp, 3)) return false;
-        cs->lab_range[0] = -100;
-        cs->lab_range[1] = 100;
-        cs->lab_range[2] = -100;
-        cs->lab_range[3] = 100;
-        Obj ro = get(f, dict, "Range");
-        if (ro.kind && !numbers(ro, cs->lab_range, 4)) return false;
-        for (int i = 0; i < 4; i += 2)
-            if (!(cs->lab_range[i] <= cs->lab_range[i + 1] && cs->lab_range[i] >= -10000 &&
-                  cs->lab_range[i + 1] <= 10000))
-                return false;
+        lab_range(f, dict, cs->lab_range);
         cs->kind = CS_LAB;
         cs->n = 3;
         memcpy(cs->white, wp, sizeof wp);
@@ -8247,7 +6779,7 @@ static bool image_cs_load(File *f, Obj space, int bits, ImageCS *cs, int depth)
         if (!natural(get(f, stm, "N"), 4, &icc_n) || (icc_n != 1 && icc_n != 3 && icc_n != 4)) return false;
         cs->profile = stm;
         if (icc_n == 4) cs->press = press_open(f, stm);
-        if (!cs->press && !decode_aux_stream(f, stm, &cs->icc_bytes, 16u << 20)) return false;
+        if (!cs->press && !decode_front(f, stm, &cs->icc_bytes, 16u << 20)) return false;
         cs->kind = CS_ICC;
         cs->n = cs->icc_n = (int)icc_n;
         cs->icc_native = icc_native_get(bytes(&cs->icc_bytes), cs->icc_n);
@@ -8281,7 +6813,7 @@ static bool image_cs_load(File *f, Obj space, int bits, ImageCS *cs, int depth)
         Buffer table = {0};
         size_t need = (size_t)base->n * (hival + 1);
         bool ok = lookup.kind == STRING ? unquote(lookup, &table, 4096)
-                                        : lookup.kind == DICT && decode_aux_stream(f, lookup, &table, 65536);
+                                        : lookup.kind == DICT && decode_front(f, lookup, &table, need);
         ok = ok && table.len >= need;
         if (ok) {
             double vals[256 * 8];
@@ -8313,10 +6845,6 @@ static bool image_cs_load(File *f, Obj space, int bits, ImageCS *cs, int depth)
         cs->n = 1;
         cs->default_decode[0] = 0;
         cs->default_decode[1] = 1;
-        if (name(cname, "All")) {
-            cs->sep_all = true;
-            return true;
-        }
         return alternate_load(f, space, cs, depth);
     }
     if (name(type, "DeviceN")) {
@@ -8364,7 +6892,7 @@ typedef struct {
 static size_t space_bytes(const ImageCS *cs)
 {
     size_t sum = 0;
-    for (; cs; cs = cs->alt) sum += cs->icc_bytes.len + cs->tint_bytes;
+    for (; cs; cs = cs->alt) sum += cs->icc_bytes.len + (cs->tint ? function_bytes(cs->tint) : 0);
     return sum;
 }
 
@@ -8446,6 +6974,14 @@ static void image_cs_close(File *f, ImageCS *cs)
     file_leave(f, shared);
 }
 
+static ImageCS *device_space(File *f, int n)
+{
+    static const char *const device[] = {"/DeviceGray", "/DeviceRGB", "/DeviceCMYK"};
+    if (n != 1 && n != 3 && n != 4) return NULL;
+    Lexer t = lexer((Bytes){(const Byte *)device[n / 2], strlen(device[n / 2])});
+    return image_cs_open(f, object(&t), 8, 0);
+}
+
 // The curves and the matrix of a profile for one or three components from 0 to 1.
 IccNative *codec_icc_acquire(File *f, Obj space, int *n)
 {
@@ -8465,7 +7001,7 @@ IccNative *codec_icc_acquire(File *f, Obj space, int *n)
 }
 
 // =========================================================================
-// 6. Unpacking, Matte, Masking, and Full Image Loader
+// 5. Unpacking, Matte, Masking, and Full Image Loader
 // =========================================================================
 
 static inline unsigned unpack_sample(const Byte *row, int idx, int bits)
@@ -8512,6 +7048,30 @@ static bool mask_band(void *arg, int band, int slot)
     return true;
 }
 
+// JPEG 2000 becomes samples of 8 bits, for n colours or (0) as many as its file says, which are returned.
+// What the file says of their opacity becomes a mask, if that is asked for.
+static int unpack_jpx(File *f, Buffer *raw, size_t w, size_t h, bool palette, int n, DecodedMask *mask)
+{
+    JpxPicture q;
+    Jpx *j = jpx_open(file_pool(f), bytes(raw), 0, palette, &q);
+    discard(raw);
+    n = j ? jpx_inks(&q, n) : 0;
+    const bool soft = mask && q.n > n;
+    if (n && (q.w != (int)w || q.h != (int)h || (soft && palette) || !jpx_samples(j, n + soft, raw))) n = 0;
+    jpx_close(j);
+    if (!n || !soft) return n;
+    *mask = (DecodedMask){.w = q.w, .h = q.h, .alpha = mem_new(w * h, sizeof *mask->alpha)};
+    if (!mask->alpha) return 0;
+    Byte *out = raw->data;
+    const Byte *in = out;
+    for (size_t i = 0; i < w * h; ++i, in += n + 1, out += n) {
+        mask->alpha[i] = (uint16_t)(257 * in[n]);
+        for (int c = 0; c < n; ++c) out[c] = in[c];
+    }
+    raw->len = w * h * (size_t)n;
+    return n;
+}
+
 static bool load_mask_object(File *f, Obj d, bool is_smask, DecodedMask *mask, double *matte_out, int matte_n,
                              bool *has_matte)
 {
@@ -8519,6 +7079,10 @@ static bool load_mask_object(File *f, Obj d, bool is_smask, DecodedMask *mask, d
     if (has_matte) *has_matte = false;
     d = resolve(f, d);
     if (d.kind != DICT || !name(get(f, d, "Subtype"), "Image")) return false;
+    // A stencil is one in either entry.
+    const bool stencil = word(get(f, d, "ImageMask"), "true");
+    if (!is_smask && !stencil) return false;
+    is_smask = !stencil;
     size_t w, h, bits = 1;
     if (!natural(get(f, d, "Width"), 32768, &w) || !natural(get(f, d, "Height"), 32768, &h) || !w || !h ||
         w * h > MAX_PACKED_PIXELS)
@@ -8530,7 +7094,6 @@ static bool load_mask_object(File *f, Obj d, bool is_smask, DecodedMask *mask, d
             (bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16))
             return false;
     } else {
-        if (!word(get(f, d, "ImageMask"), "true")) return false;
         Obj b = get(f, d, "BitsPerComponent");
         if (b.kind && b.num != 1) return false;
         bits = 1;
@@ -8560,7 +7123,7 @@ static bool load_mask_object(File *f, Obj d, bool is_smask, DecodedMask *mask, d
         discard(&raw);
         return false;
     }
-    if (is_jpx || is_empty) {
+    if (is_empty || (is_jpx && (bits != 8 || !unpack_jpx(f, &raw, w, h, false, 1, NULL)))) {
         discard(&raw);
         return false;
     }
@@ -8572,6 +7135,7 @@ static bool load_mask_object(File *f, Obj d, bool is_smask, DecodedMask *mask, d
 
     mask->w = (int)w;
     mask->h = (int)h;
+    mask->interpolate = word(get(f, d, "Interpolate"), "true");
     if (packed) {
         if (!pad(&raw)) return false;
         mask->bits = raw.data;
@@ -8602,199 +7166,6 @@ static bool load_mask_object(File *f, Obj d, bool is_smask, DecodedMask *mask, d
     discard(&raw);
     if (ok) mask->alpha = alpha;
     else mem_free(alpha);
-    return ok;
-}
-
-// The samples of our own decoder as they are, if they are just the colours of the space.
-static fz_pixmap *jpx_colors(fz_context *ctx, JpxPicture *q, fz_colorspace *space)
-{
-    if (!space) space = q->inks == 1 ? fz_device_gray(ctx) : q->inks == 3 ? fz_device_rgb(ctx) : NULL;
-    if (!q->samples.data || !space || q->n != q->inks || q->inks != fz_colorspace_n(ctx, space) ||
-        q->colors != JPX_PLAIN || q->x0 || q->y0)
-        return NULL;
-    return fz_new_pixmap_with_data(ctx, space, q->w, q->h, NULL, 0, q->w * q->n, q->samples.data);
-}
-
-// The bytes of a profile that is only known by its press so far. Not inline: gcc then takes ok for
-// something that longjmp() might clobber.
-static __attribute__((noinline)) bool profile_load(File *f, ImageCS *cs)
-{
-    const bool shared = file_enter(f);
-    const bool ok = cs->kind != CS_ICC || !cs->press || cs->icc_bytes.len ||
-                    decode_aux_stream(f, cs->profile, &cs->icc_bytes, 16u << 20);
-    if (!ok) discard(&cs->icc_bytes);
-    make_room(file_spaces(f)->at, 0);
-    file_leave(f, shared);
-    return ok;
-}
-
-// own: from our own decoder, if that reads it. It is given back here. Not for
-// pictures with a palette. pdf_cs: NULL if the space is in the data.
-static bool load_jpx_image(File *f, Bytes jpx_bytes, JpxPicture *own, int w, int h, DecodedImage *img, ImageCS *pdf_cs,
-                           bool has_decode, const double *decode, int smask_in_data)
-{
-    const bool use_pdf_cs = pdf_cs != NULL;
-    if (use_pdf_cs && !profile_load(f, pdf_cs)) {
-        discard(&own->samples);
-        return false;
-    }
-
-    pthread_mutex_lock(&codec_lock);
-    fz_context *ctx = codec_ctx_ensure_locked();
-    if (!ctx) {
-        pthread_mutex_unlock(&codec_lock);
-        discard(&own->samples);
-        return false;
-    }
-
-    fz_colorspace *fz_in = NULL;
-    bool use_native_icc = use_pdf_cs && pdf_cs->kind == CS_ICC && pdf_cs->icc_native != NULL;
-    if (use_pdf_cs) {
-        if (pdf_cs->kind == CS_GRAY || (use_native_icc && pdf_cs->n == 1))
-            fz_in = fz_keep_colorspace(ctx, fz_device_gray(ctx));
-        else if (pdf_cs->kind == CS_RGB || (use_native_icc && pdf_cs->n == 3))
-            fz_in = fz_keep_colorspace(ctx, fz_device_rgb(ctx));
-        else if (pdf_cs->kind == CS_CMYK || pdf_cs->kind == CS_ICC) fz_in = make_fz_cs_locked(ctx, pdf_cs);
-    }
-
-    Reckoner reckoner = {0};
-    fz_pixmap *pix = NULL, *rgb_pix = NULL, *bare = NULL;
-    uint16_t *alpha = NULL;
-    bool ok = false, threw = false;
-    fz_var(pix);
-    fz_var(rgb_pix);
-    fz_var(bare);
-    fz_var(alpha);
-    fz_var(ok);
-    fz_var(threw);
-    fz_var(reckoner);
-    fz_try(ctx)
-    {
-        pix = jpx_colors(ctx, own, fz_in);
-        if (!pix) pix = fz_load_jpx(ctx, jpx_bytes.data, jpx_bytes.len, fz_in);
-        if (pix && pix->w == w && pix->h == h) {
-            int comp = pix->n - pix->alpha;
-            if (use_pdf_cs && comp != pdf_cs->n) {
-                ok = false;
-            } else {
-                // Handle optional alpha embedded in JPX
-                if (pix->alpha && (smask_in_data == 1 || smask_in_data == 2)) {
-                    alpha = mem_new((size_t)w * (size_t)h, sizeof *alpha);
-                    if (!alpha) fz_throw(ctx, FZ_ERROR_SYSTEM, "oom");
-                    for (int y = 0; y < h; ++y) {
-                        const Byte *row = pix->samples + (ptrdiff_t)y * pix->stride;
-                        for (int x = 0; x < w; ++x)
-                            alpha[(size_t)y * (size_t)w + (size_t)x] = (uint16_t)(row[x * pix->n + comp] * 257u);
-                    }
-                }
-                if (use_native_icc && !has_decode && !pix->alpha) {
-                    uint16_t *rgb = mem_new((size_t)w * (size_t)h * 3, sizeof *rgb);
-                    if (!rgb) fz_throw(ctx, FZ_ERROR_SYSTEM, "oom");
-                    for (int y = 0; y < h; ++y) {
-                        const Byte *srow = pix->samples + (ptrdiff_t)y * pix->stride;
-                        icc_native_convert_u8_row(pdf_cs->icc_native, srow, w, rgb + (size_t)y * (size_t)w * 3);
-                    }
-                    img->w = w;
-                    img->h = h;
-                    img->rgb = rgb;
-                    img->alpha = alpha;
-                    ok = true;
-                } else if (use_pdf_cs && (has_decode || !fz_in || use_native_icc)) {
-                    uint16_t *rgb = mem_new((size_t)w * (size_t)h * 3, sizeof *rgb);
-                    double *row_d = mem_new((size_t)w * (size_t)comp, sizeof *row_d);
-                    if (!rgb || !row_d) {
-                        mem_free(rgb);
-                        mem_free(row_d);
-                        fz_throw(ctx, FZ_ERROR_SYSTEM, "oom");
-                    }
-                    bool rok = true;
-                    for (int y = 0; rok && y < h; ++y) {
-                        const Byte *row = pix->samples + (ptrdiff_t)y * pix->stride;
-                        for (int x = 0; x < w; ++x) {
-                            double a = (alpha && smask_in_data == 2)
-                                           ? alpha[(size_t)y * (size_t)w + (size_t)x] / 65535.0
-                                           : 1.0;
-                            for (int c = 0; c < comp; ++c) {
-                                double raw_v = row[x * pix->n + c] / 255.0;
-                                if (smask_in_data == 2 && alpha) raw_v = a > 1e-6 ? clamp01(raw_v / a) : 0;
-                                double d0 = has_decode ? decode[2 * c] : pdf_cs->default_decode[2 * c];
-                                double d1 = has_decode ? decode[2 * c + 1] : pdf_cs->default_decode[2 * c + 1];
-                                row_d[x * comp + c] = d0 + (d1 - d0) * raw_v;
-                            }
-                        }
-                        rok =
-                            cs_convert_batch(pdf_cs, row_d, w, rgb + (size_t)y * (size_t)w * 3, ctx, fz_in, &reckoner);
-                    }
-                    mem_free(row_d);
-                    if (rok) {
-                        img->w = w;
-                        img->h = h;
-                        img->rgb = rgb;
-                        img->alpha = alpha;
-                        ok = true;
-                    } else mem_free(rgb);
-                } else {
-                    // Strip alpha from pixmap before color conversion if needed, or convert directly
-                    if (pix->colorspace == fz_device_rgb(ctx) && !pix->alpha && !has_decode) {
-                        rgb_pix = fz_keep_pixmap(ctx, pix);
-                    } else if (!has_decode) {
-                        fz_pixmap *noa = pix;
-                        if (pix->alpha) {
-                            // Copy color channels without alpha so fz_convert_pixmap doesn't premultiply
-                            bare = fz_new_pixmap(ctx, pix->colorspace, w, h, NULL, 0);
-                            for (int y = 0; y < h; ++y) {
-                                const Byte *srow = pix->samples + (ptrdiff_t)y * pix->stride;
-                                Byte *drow = bare->samples + (ptrdiff_t)y * bare->stride;
-                                for (int x = 0; x < w; ++x) {
-                                    double a = smask_in_data == 2 ? srow[x * pix->n + comp] / 255.0 : 1.0;
-                                    for (int c = 0; c < comp; ++c) {
-                                        double v = srow[x * pix->n + c];
-                                        if (smask_in_data == 2) v = a > 1e-6 ? fmin(255.0, v / a) : 0;
-                                        drow[x * comp + c] = clamp_u8((int)(v + 0.5));
-                                    }
-                                }
-                            }
-                            noa = bare;
-                        }
-                        rgb_pix =
-                            fz_convert_pixmap(ctx, noa, fz_device_rgb(ctx), NULL, NULL, fz_default_color_params, 1);
-                    }
-                    if (rgb_pix && rgb_pix->n == 3 && !rgb_pix->alpha) {
-                        uint16_t *rgb = mem_new((size_t)w * (size_t)h * 3, sizeof *rgb);
-                        if (!rgb) fz_throw(ctx, FZ_ERROR_SYSTEM, "oom");
-                        for (int y = 0; y < h; ++y) {
-                            const Byte *srow = rgb_pix->samples + (ptrdiff_t)y * rgb_pix->stride;
-                            uint16_t *drow = rgb + (size_t)y * (size_t)w * 3;
-                            for (int x = 0; x < w * 3; ++x) drow[x] = (uint16_t)(srow[x] * 257u);
-                        }
-                        img->w = w;
-                        img->h = h;
-                        img->rgb = rgb;
-                        img->alpha = alpha;
-                        ok = true;
-                    }
-                }
-            }
-        }
-    }
-    fz_always(ctx)
-    {
-        fz_drop_pixmap(ctx, bare);
-        fz_drop_pixmap(ctx, rgb_pix);
-        fz_drop_pixmap(ctx, pix);
-        fz_drop_colorspace(ctx, fz_in);
-    }
-    fz_catch(ctx)
-    {
-        fz_report_error(ctx);
-        ok = false;
-        threw = true;
-    }
-    if (threw) codec_ctx_reset_locked();
-    pthread_mutex_unlock(&codec_lock);
-    registers_drop(reckoner.bank);
-    discard(&own->samples);
-    if (!ok) mem_free(alpha);
     return ok;
 }
 
@@ -8903,82 +7274,25 @@ static bool cmyk_exact_decode_lut(const double *decode, Byte lut[4][256], bool *
 static bool try_fuse_cmyk_jpeg(File *f, Obj d, int w, int h, Press *press, const Byte decode_lut[4][256], bool use_lut,
                                Byte **out_rgb8)
 {
+    Payload s;
+    int transform;
     *out_rgb8 = NULL;
-    Obj filter = get(f, d, "Filter"), parms = get(f, d, "DecodeParms");
-    if (word(parms, "null")) parms = (Obj){0};
-    bool dct_plain = false, flate_dct = false;
-    Obj flate_dp = {0}, dct_dp = {0};
-
-    if (name(filter, "DCTDecode") || name(filter, "DCT")) {
-        dct_plain = true;
-        dct_dp = unwrap_single(f, parms);
-        if (word(dct_dp, "null")) dct_dp = (Obj){0};
-    } else if (filter.kind == ARRAY) {
-        Obj f0 = resolve(f, item(filter, 0));
-        Obj f1 = resolve(f, item(filter, 1));
-        Obj f2 = resolve(f, item(filter, 2));
-        if (!f2.kind && !f1.kind && (name(f0, "DCTDecode") || name(f0, "DCT"))) {
-            dct_plain = true;
-            dct_dp = unwrap_single(f, parms);
-            if (word(dct_dp, "null")) dct_dp = (Obj){0};
-        } else if (!f2.kind && (name(f0, "FlateDecode") || name(f0, "Fl")) &&
-                   (name(f1, "DCTDecode") || name(f1, "DCT"))) {
-            flate_dct = true;
-            if (parms.kind) {
-                if (parms.kind != ARRAY || item(parms, 2).kind) return false;
-                flate_dp = resolve(f, item(parms, 0));
-                dct_dp = resolve(f, item(parms, 1));
-                if (!flate_dp.kind || !dct_dp.kind) return false;
-                if (word(flate_dp, "null")) flate_dp = (Obj){0};
-                if (word(dct_dp, "null")) dct_dp = (Obj){0};
-            }
-        }
+    if (!stream_open(f, d, &s)) return false;
+    const bool ok = stream_codec(&s) == BY_DCT && stream_front(f, &s) &&
+                    jpeg_transform(f, s.filter[0].params, &transform) && codec_jpeg_streamable(s.data, w, h, 4);
+    Byte *rgb8 = ok ? mem_new((size_t)w * (size_t)h * 3, 1) : NULL;
+    if (rgb8) {
+        Pool *pool = file_pool(f);
+        int slots = pool ? pool_threads(pool) + 1 : 1;
+        if (slots > CODEC_JPEG_MAX_SLOTS) slots = CODEC_JPEG_MAX_SLOTS;
+        CmykJpegFuseCtx fuse = {.press = press, .rgb8 = rgb8, .w = w, .h = h, .lut = use_lut ? decode_lut : NULL};
+        if (codec_decode_jpeg_stream(s.data, w, h, 4, transform, NULL, cmyk_jpeg_to_rgb8_strip, cmyk_jpeg_noop_merge,
+                                     slots, &fuse, pool))
+            *out_rgb8 = rgb8;
+        else mem_free(rgb8);
     }
-    if (!dct_plain && !flate_dct) return false;
-
-    int ct = -1;
-    if (dct_dp.kind) {
-        if (dct_dp.kind != DICT) return false;
-        Obj cto = get(f, dct_dp, "ColorTransform");
-        if (cto.kind && !word(cto, "null")) {
-            if (cto.kind != NUMBER || !(cto.num == 0 || cto.num == 1)) return false;
-            ct = (int)cto.num;
-        }
-    }
-
-    Bytes jpeg_bytes = {0};
-    Buffer inner = {0};
-    if (dct_plain) {
-        if (!stream_payload(f, d, &jpeg_bytes)) return false;
-    } else {
-        if (!inflate_payload(f, d, &inner, MAX_STREAM_BYTES) || !apply_predictor(f, flate_dp, &inner)) {
-            discard(&inner);
-            return false;
-        }
-        jpeg_bytes = bytes(&inner);
-    }
-    if (!codec_jpeg_streamable(jpeg_bytes, w, h, 4)) {
-        discard(&inner);
-        return false;
-    }
-    Byte *rgb8 = mem_new((size_t)w * (size_t)h * 3, 1);
-    if (!rgb8) {
-        discard(&inner);
-        return false;
-    }
-    Pool *pool = file_pool(f);
-    int max_slots = pool ? pool_threads(pool) + 1 : 1;
-    if (max_slots > CODEC_JPEG_MAX_SLOTS) max_slots = CODEC_JPEG_MAX_SLOTS;
-    CmykJpegFuseCtx fctx = {.press = press, .rgb8 = rgb8, .w = w, .h = h, .lut = use_lut ? decode_lut : NULL};
-    bool ok = codec_decode_jpeg_stream(jpeg_bytes, w, h, 4, ct, NULL, cmyk_jpeg_to_rgb8_strip, cmyk_jpeg_noop_merge,
-                                       max_slots, &fctx, pool);
-    discard(&inner);
-    if (!ok) {
-        mem_free(rgb8);
-        return false;
-    }
-    *out_rgb8 = rgb8;
-    return true;
+    stream_close(&s);
+    return *out_rgb8 != NULL;
 }
 
 static bool icc_conv_row_job(void *ctx, int y, int slot)
@@ -9078,14 +7392,13 @@ typedef struct {
     const double *matte;
     const int *ckey;
     double maxv;
-    int64_t most;  // steps of calculators for a band. The library compiles them, which pays for a large picture.
     int w, h, n_comp, bits;
     bool has_colorkey, has_matte;
+    Reckoner *reckoner;  // of each thread
 } GeneralConvJob;
 
 static bool general_conv_band_job(void *ctx, int band, int slot)
 {
-    (void)slot;
     const GeneralConvJob *j = ctx;
     int y0 = band * 16, y1 = y0 + 16 < j->h ? y0 + 16 : j->h;
     size_t row_elems = (size_t)j->w * (size_t)j->n_comp;
@@ -9093,7 +7406,6 @@ static bool general_conv_band_job(void *ctx, int band, int slot)
     double *heap_row = NULL;
     double *row_d = row_elems <= 2048 ? stack_row : (heap_row = mem_new(row_elems, sizeof *heap_row));
     if (!row_d) return false;
-    Reckoner reckoner = {0};
     bool ok = true;
     for (int y = y0; ok && y < y1; ++y) {
         const Byte *row = j->raw + (size_t)y * j->stride;
@@ -9113,10 +7425,9 @@ static bool general_conv_band_job(void *ctx, int band, int slot)
             }
             if (adst) adst[x] = clear ? 0 : 65535;
         }
-        ok = cs_convert_batch(j->cs, row_d, j->w, j->rgb + (size_t)y * (size_t)j->w * 3, NULL, NULL, &reckoner) &&
-             reckoner.steps <= j->most;
+        ok = cs_convert_batch(j->cs, row_d, j->w, j->rgb + (size_t)y * (size_t)j->w * 3, NULL, NULL,
+                              j->reckoner + slot);
     }
-    registers_drop(reckoner.bank);
     mem_free(heap_row);
     return ok;
 }
@@ -9236,23 +7547,15 @@ static bool load_with_space(File *file, Obj d, bool bare, ImageCS **space, Decod
     Obj bits_obj = get(file, d, "BitsPerComponent");
     Obj dec_obj = get(file, d, "Decode");
     Obj mask_obj = get(file, d, "Mask");
-    Obj smask_obj = bare ? (Obj){0} : get(file, d, "SMask");
-    if (word(mask_obj, "null")) mask_obj = (Obj){0};
-    if (word(smask_obj, "null")) smask_obj = (Obj){0};
+    Obj smask_obj = get(file, d, "SMask");
+    if (word(mask_obj, "null") || (bare && mask_obj.kind == DICT)) mask_obj = (Obj){0};
+    if (word(smask_obj, "null") || bare) smask_obj = (Obj){0};
     if (stencil && (cs_obj.kind || (bits_obj.kind && bits_obj.num != 1) || mask_obj.kind || smask_obj.kind))
         return false;
     if (mask_obj.kind && smask_obj.kind) return false;
 
-    // Peek whether terminal filter is JPXDecode (where CS and BPC are optional)
-    bool maybe_jpx = false;
-    Obj fl = get(file, d, "Filter");
-    if (name(fl, "JPXDecode")) maybe_jpx = true;
-    else if (fl.kind == ARRAY) {
-        Lexer s = elements(fl);
-        Obj last = {0}, cur;
-        while ((cur = resolve(file, object(&s))).kind) last = cur;
-        maybe_jpx = name(last, "JPXDecode");
-    }
+    // The colour space and the depth are optional for it.
+    const bool maybe_jpx = picture_codec(file, d) == BY_JPX;
 
     ImageCS *cs = &(ImageCS){0};
     size_t bits = 1;
@@ -9262,7 +7565,7 @@ static bool load_with_space(File *file, Obj d, bool bare, ImageCS **space, Decod
         n_comp = 1;
     } else if (maybe_jpx && !cs_obj.kind) {
         bits = 8;
-        n_comp = 3;
+        n_comp = 0;  // that is in the data, too
     } else {
         // The depth of JPEG 2000 is in its data, and we ask for 8 bits.
         if (maybe_jpx) bits = 8;
@@ -9281,15 +7584,13 @@ static bool load_with_space(File *file, Obj d, bool bare, ImageCS **space, Decod
 
     // Parse Decode array
     double decode[16];
+    int got = 0;
     bool has_decode = false;
     if (stencil) {
         decode[0] = 0;
         decode[1] = 1;
-    } else if (!maybe_jpx || cs_obj.kind) {
-        memcpy(decode, cs->default_decode, sizeof decode);
-    }
+    } else memcpy(decode, cs->default_decode, sizeof decode);
     if (dec_obj.kind && !word(dec_obj, "null")) {
-        int got = 0;
         if (!read_num_array(file, dec_obj, decode, 16, &got)) return false;
         if (!maybe_jpx && got != 2 * n_comp) return false;
         if (stencil && !((decode[0] == 0 && decode[1] == 1) || (decode[0] == 1 && decode[1] == 0))) return false;
@@ -9347,7 +7648,6 @@ static bool load_with_space(File *file, Obj d, bool bare, ImageCS **space, Decod
 
     // Decode raw sample stream
     Buffer raw = {0};
-    JpxPicture jpx = {0};
     bool is_jpx = false, is_empty = false;
     if (!decode_image_stream(file, d, (int)w, (int)h, n_comp, (int)bits, &raw, &is_jpx, &is_empty)) {
         discard(&raw);
@@ -9360,10 +7660,31 @@ static bool load_with_space(File *file, Obj d, bool bare, ImageCS **space, Decod
         img->empty = true;
         return true;
     }
-
-    // Load optional SMask or explicit ImageMask XObject
     double matte[8] = {0};
     bool has_matte = false;
+    if (is_jpx) {
+        const bool palette = cs->kind == CS_INDEXED;
+        const int inside = bare || smask_obj.kind ? 0 : smask_in_data;
+        n_comp = has_colorkey || stencil ? 0 : unpack_jpx(file, &raw, w, h, palette, n_comp, inside ? mask : NULL);
+        if (n_comp && !cs_obj.kind) cs = *space = device_space(file, n_comp);
+        // By 7.4.9 /Decode does not count here, but programs write it and readers follow it, except for a palette.
+        if (n_comp && cs && (!has_decode || palette)) {
+            memcpy(decode, cs->default_decode, sizeof decode);
+            has_decode = false;
+        }
+        if (!n_comp || !cs || (has_decode && got != 2 * n_comp)) {
+            discard(&raw);
+            decoded_mask_free(mask);
+            return false;
+        }
+        mask->interpolate = img->interpolate;
+        // The colours have been multiplied by their opacity, or mixed with a matte that is given.
+        has_matte = inside == 2 && mask->alpha;
+        if (has_matte && (!read_num_array(file, get(file, d, "Matte"), matte, 8, &got) || got != n_comp))
+            for (int c = 0; c < n_comp; ++c) matte[c] = decode[2 * c];
+    }
+
+    // Load optional SMask or explicit ImageMask XObject
     if (smask_obj.kind) {
         if (!load_mask_object(file, smask_obj, true, mask, matte, n_comp, &has_matte)) {
             discard(&raw);
@@ -9374,50 +7695,11 @@ static bool load_with_space(File *file, Obj d, bool bare, ImageCS **space, Decod
             decoded_mask_free(mask);
             return false;
         }
-    } else if (mask_obj.kind == DICT) {
+    } else if (mask_obj.kind == DICT && !mask->alpha) {
         if (!load_mask_object(file, mask_obj, false, mask, NULL, 0, NULL)) {
             discard(&raw);
             return false;
         }
-    }
-
-    // JPX path
-    if (is_jpx) {
-        if (has_colorkey || has_matte || w * h > (16u << 20)) {
-            discard(&raw);
-            decoded_mask_free(mask);
-            return false;
-        }
-        // What our own decoder gives is mostly like the samples of any other picture.
-        const bool palette = cs->kind == CS_INDEXED;
-        JpxPicture own;
-        (void)jpx_decode(file_pool(file), bytes(&raw), 0, palette, &own);
-        if (own.samples.data && own.w == (int)w && own.h == (int)h && !own.x0 && !own.y0 && own.n == own.inks &&
-            own.colors == JPX_PLAIN && cs_obj.kind && own.n == n_comp &&
-            (!has_decode || palette || numbers(dec_obj, decode, 2 * n_comp))) {
-            discard(&raw);
-            raw = own.samples;
-            is_jpx = false;
-            if (palette) {  // like fallback.c
-                memcpy(decode, cs->default_decode, sizeof decode);
-                has_decode = false;
-            }
-        } else if (palette) {
-            discard(&own.samples);
-            discard(&raw);
-            decoded_mask_free(mask);
-            return false;
-        } else jpx = own;
-    }
-    if (is_jpx) {
-        bool ok = load_jpx_image(file, bytes(&raw), &jpx, (int)w, (int)h, img, cs_obj.kind ? cs : NULL, has_decode,
-                                 decode, smask_in_data);
-        discard(&raw);
-        if (!ok) {
-            decoded_image_free(img);
-            decoded_mask_free(mask);
-        }
-        return ok;
     }
 
     size_t stride = (w * (size_t)n_comp * bits + 7) / 8;
@@ -9728,7 +8010,7 @@ static bool load_with_space(File *file, Obj d, bool bare, ImageCS **space, Decod
             ok = parallel(cpool, ((int)h + 63) / 64, calrgb8_band_job, &cj);
         } else if (ok && !need_fz) {
             Pool *gpool = (w * h >= (1u << 14)) ? file_pool(file) : NULL;
-            const int bands = ((int)h + 15) / 16;
+            const int threads = gpool ? pool_threads(gpool) : 1;
             GeneralConvJob gj = {.cs = cs,
                                  .raw = raw.data,
                                  .stride = stride,
@@ -9739,14 +8021,16 @@ static bool load_with_space(File *file, Obj d, bool bare, ImageCS **space, Decod
                                  .matte = matte,
                                  .ckey = ckey,
                                  .maxv = maxv,
-                                 .most = (int64_t)MOST_STEPS * (gpool ? pool_threads(gpool) : 1) / bands,
                                  .w = (int)w,
                                  .h = (int)h,
                                  .n_comp = n_comp,
                                  .bits = (int)bits,
                                  .has_colorkey = has_colorkey,
-                                 .has_matte = has_matte};
-            ok = parallel(gpool, bands, general_conv_band_job, &gj);
+                                 .has_matte = has_matte,
+                                 .reckoner = mem_zero((size_t)threads, sizeof *gj.reckoner)};
+            ok = gj.reckoner && parallel(gpool, ((int)h + 15) / 16, general_conv_band_job, &gj);
+            for (int i = 0; gj.reckoner && i < threads; ++i) registers_drop(gj.reckoner[i].bank);
+            mem_free(gj.reckoner);
         } else if (ok) {
             double *row_d = mem_new(w * (size_t)n_comp, sizeof *row_d);
             if (!row_d) ok = false;
@@ -9769,8 +8053,6 @@ static bool load_with_space(File *file, Obj d, bool bare, ImageCS **space, Decod
                     if (adst) adst[x] = clear ? 0 : 65535;
                 }
                 ok = cs_convert_batch(cs, row_d, (int)w, img->rgb + y * w * 3, ctx, fz_in, &reckoner);
-                // The library compiles a calculator, which pays for a large picture.
-                if (reckoner.steps / (int64_t)(y + 1) > MOST_STEPS / (int64_t)h) ok = false;
             }
             mem_free(row_d);
         }
@@ -9815,6 +8097,21 @@ bool load_decoded_image_direct(File *file, Obj orig, DecodedImage *img, DecodedM
     Obj d = resolve(file, orig);
     if (d.kind != DICT) return false;
     return load_decoded_image_uncached(file, d, false, img, mask);
+}
+
+bool codec_takes(size_t w, size_t h, size_t bits)
+{
+    return w <= 32768 && h <= 32768 && w * h <= (bits == 1 ? MAX_PACKED_PIXELS : MAX_IMAGE_PIXELS) &&
+           (w * bits + 7) / 8 * h <= MAX_STREAM_BYTES;
+}
+
+bool load_mask(File *file, Obj mask, DecodedMask *out)
+{ return load_mask_object(file, mask, true, out, NULL, 0, NULL); }
+
+void allow_copies(DecodedImage *img, DecodedMask *mask)
+{
+    if (!img->copies) img->copies = mem_zero(1, sizeof *img->copies);
+    if (!mask->copies && mask->w) mask->copies = mem_zero(1, sizeof *mask->copies);
 }
 
 bool load_colors(File *file, Obj orig, DecodedImage *img)
@@ -9996,16 +8293,8 @@ bool load_decoded_image(File *file, Obj orig, DecodedImage *img, DecodedMask *ma
 }
 
 // =========================================================================
-// 7. Inline Samples -> DecodedImage (handles 16bpc, CMYK, deferred CCF/DCT)
+// 6. Inline Samples -> DecodedImage (handles 16bpc, CMYK, deferred CCF/DCT)
 // =========================================================================
-
-// Packed inline codec header written by inline_samples() when s->n < 0
-typedef struct {
-    int n_comp;                                 // 1, 3, 4
-    int transform;                              // DCT ColorTransform (-1, 0, 1)
-    int k, eol, align, cols, rows, end, black;  // CCITT params
-    double decode[8];
-} InlineCodecHeader;
 
 bool decode_inline_image(File *file, const Samples *s, DecodedImage *img)
 {
@@ -10014,34 +8303,26 @@ bool decode_inline_image(File *file, const Samples *s, DecodedImage *img)
     size_t w = (size_t)s->w, h = (size_t)s->h;
     img->w = s->w;
     img->h = s->h;
+    img->interpolate = s->interpolate;
 
-    // Deferred CCITT (n == -1) or DCT (n == -2) inline image
-    if (s->n == -1 || s->n == -2) {
-        if (s->raw.len <= sizeof(InlineCodecHeader)) return false;
-        InlineCodecHeader hdr;
+    if (s->n == FAX_LATER || s->n == JPEG_LATER) {
+        if (s->raw.len <= sizeof(CodecHeader)) return false;
+        CodecHeader hdr;
         memcpy(&hdr, s->raw.data, sizeof hdr);
         Bytes payload = {s->raw.data + sizeof hdr, s->raw.len - sizeof hdr};
         Buffer dec = {0};
         bool ok = false;
-        if (s->n == -1) {
+        if (s->n == FAX_LATER) {
             size_t stride = (w + 7) / 8;
             size_t need = stride * h;
-            CodecOpts o = {.jpeg = false,
-                           .k = hdr.k,
-                           .eol = hdr.eol,
-                           .align = hdr.align,
-                           .cols = hdr.cols,
-                           .rows = hdr.rows,
-                           .end = hdr.end,
-                           .black = hdr.black};
-            ok = reserve(&dec, need, need) && fitz_dct_or_fax(o, payload, dec.data, need);
+            ok = reserve(&dec, need, need) && fitz_dct_or_fax((CodecOpts){.fax = hdr.fax}, payload, dec.data, need);
             if (ok) dec.len = need;
         } else {
-            size_t need = w * h * (size_t)hdr.n_comp;
+            size_t need = w * h * (size_t)hdr.n;
             ok = reserve(&dec, need, need);
             if (ok) {
-                ok = jpeg_decode_standard(payload, s->w, s->h, hdr.n_comp, hdr.transform, dec.data);
-                if (!ok && jpeg_frame_check(payload, s->w, s->h, hdr.n_comp, 8)) {
+                ok = jpeg_decode_standard(payload, s->w, s->h, hdr.n, hdr.transform, dec.data);
+                if (!ok && jpeg_frame_check(payload, s->w, s->h, hdr.n, 8)) {
                     CodecOpts o = {.jpeg = true, .transform = hdr.transform};
                     ok = fitz_dct_or_fax(o, payload, dec.data, need);
                 }
@@ -10054,16 +8335,16 @@ bool decode_inline_image(File *file, const Samples *s, DecodedImage *img)
         }
 
         img->stencil = s->stencil;
-        if (s->stencil || s->n == -1) return keep_bits(img, &dec, (w + 7) / 8, hdr.decode);
+        if (s->stencil || s->n == FAX_LATER) return keep_bits(img, &dec, (w + 7) / 8, hdr.decode);
         bool def_dec = true;
-        for (int c = 0; c < hdr.n_comp && c < 4; ++c)
+        for (int c = 0; c < hdr.n && c < 4; ++c)
             if (hdr.decode[2 * c] != 0.0 || hdr.decode[2 * c + 1] != 1.0) def_dec = false;
-        if (def_dec && hdr.n_comp == 3) {
+        if (def_dec && hdr.n == 3) {
             img->rgb8 = dec.data;
             dec = (Buffer){0};
             return true;
         }
-        if (def_dec && hdr.n_comp == 1) {
+        if (def_dec && hdr.n == 1) {
             img->rgb8 = mem_new(w * h * 3, 1);
             if (!img->rgb8) {
                 discard(&dec);
@@ -10079,8 +8360,8 @@ bool decode_inline_image(File *file, const Samples *s, DecodedImage *img)
             discard(&dec);
             return false;
         }
-        size_t stride = w * (size_t)hdr.n_comp;
-        if (hdr.n_comp == 1) {
+        size_t stride = w * (size_t)hdr.n;
+        if (hdr.n == 1) {
             for (size_t y = 0; y < h; ++y) {
                 const Byte *row = dec.data + y * stride;
                 uint16_t *dst = img->rgb + y * w * 3;
@@ -10089,7 +8370,7 @@ bool decode_inline_image(File *file, const Samples *s, DecodedImage *img)
                     dst[3 * x] = dst[3 * x + 1] = dst[3 * x + 2] = g;
                 }
             }
-        } else if (hdr.n_comp == 3) {
+        } else if (hdr.n == 3) {
             for (size_t y = 0; y < h; ++y) {
                 const Byte *row = dec.data + y * stride;
                 uint16_t *dst = img->rgb + y * w * 3;
@@ -10101,7 +8382,7 @@ bool decode_inline_image(File *file, const Samples *s, DecodedImage *img)
                     }
                 }
             }
-        } else if (hdr.n_comp == 4) {
+        } else if (hdr.n == 4) {
             Press *press = press_open(file, (Obj){0});
             for (size_t y = 0; y < h; ++y) {
                 const Byte *row = dec.data + y * stride;
@@ -10227,36 +8508,138 @@ bool decode_inline_image(File *file, const Samples *s, DecodedImage *img)
     return true;
 }
 
-bool codec_indexed_palette(File *f, Obj cs_obj, int bpc, Obj decode_obj, uint16_t pal16[256][3], Byte pal8[256][3],
-                           bool *all_u8)
+static bool decode_range(File *f, Obj decode, const ImageCS *cs, double range[16])
 {
-    if (bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8) return false;
-    ImageCS *cs = image_cs_open(f, cs_obj, bpc, 0);
-    double decode[2] = {0, (double)((1u << bpc) - 1u)};
-    int got = 2;
-    if (!cs || cs->kind != CS_INDEXED ||
-        (decode_obj.kind && !word(decode_obj, "null") &&
-         (!read_num_array(f, decode_obj, decode, 2, &got) || got != 2))) {
-        image_cs_close(f, cs);
-        return false;
-    }
-    unsigned cnt = 1u << bpc;
-    double maxv = (double)(cnt - 1u);
-    bool u8 = true;
-    for (unsigned v = 0; v < cnt; ++v) {
-        double idx_f = decode[0] + (decode[1] - decode[0]) * ((double)v / maxv);
-        int idx = (int)floor(clamp_range(idx_f, 0, (double)cs->hival) + 0.5);
+    int got = 0;
+    memcpy(range, cs->default_decode, sizeof cs->default_decode);
+    return !decode.kind || word(decode, "null") || (read_num_array(f, decode, range, 16, &got) && got == 2 * cs->n);
+}
+
+bool codec_palette(File *f, Obj space, int bits, Obj decode, uint16_t deep[256][3], Byte color[256][3], bool *exact)
+{
+    ImageCS *cs = image_cs_open(f, space, bits, 0);
+    double range[16];
+    const bool ok = cs && cs->n == 1 && cs->kind != CS_NONE && bits <= 8 && decode_range(f, decode, cs, range) &&
+                    sample_colors(f, cs, bits, range, deep);
+    *exact = true;
+    for (int i = 0; ok && i < 1 << bits; ++i)
         for (int c = 0; c < 3; ++c) {
-            uint16_t q = cs->palette[idx][c];
-            pal16[v][c] = q;
-            Byte b = (Byte)((q + 128u) / 257u);
-            pal8[v][c] = b;
-            if (q != (uint16_t)(b * 257u)) u8 = false;
+            color[i][c] = (Byte)((deep[i][c] + 128) / 257);
+            *exact = *exact && deep[i][c] == color[i][c] * 257;
         }
-    }
-    if (all_u8) *all_u8 = u8;
     image_cs_close(f, cs);
-    return true;
+    return ok;
+}
+
+struct ColorGrid {
+    File *file;
+    ImageCS *cs;
+    double range[16];
+    int n, side;
+    bool exact;  // the samples lie on the grid
+    uint32_t step[8], place[8][256];
+    uint32_t *node;  // a one and ten bits for each part of a colour, or 0 as long as nobody has needed it
+};
+
+enum { MOST_NODES = 1 << 24 };
+
+ColorGrid *codec_grid_open(File *f, Obj space, int bits, Obj decode, bool rough, int *n)
+{
+    ColorGrid *g = mem_zero(1, sizeof *g);
+    if (!g) return NULL;
+    ImageCS *cs = g->cs = image_cs_open(g->file = f, space, bits, 0);
+    double low[8] = {0};
+    uint16_t color[3];
+    size_t count = 1;
+    bool ok = cs && cs->n >= 1 && cs->n <= 8 && cs->kind != CS_NONE && cs->kind != CS_INDEXED &&
+              decode_range(f, decode, cs, g->range) && cs_convert(cs, low, 1, color);
+    if (ok) {
+        *n = g->n = cs->n;
+        while (g->side < 1 << bits && pow(g->side + 1, g->n) <= MOST_NODES) ++g->side;
+        g->exact = bits <= 8 && g->side == 1 << bits;
+        for (int c = 0; c < g->n; ++c, count *= (size_t)g->side) {
+            g->step[c] = (uint32_t)count;
+            for (int i = 0; i < 256; ++i) g->place[c][i] = (uint32_t)(i * (g->side - 1) / 255) * g->step[c];
+        }
+        ok = (g->exact || rough) && (g->node = mem_zero(count, sizeof *g->node));
+    }
+    if (ok) return g;
+    codec_grid_close(g);
+    return NULL;
+}
+
+void codec_grid_close(ColorGrid *g)
+{
+    if (!g) return;
+    image_cs_close(g->file, g->cs);
+    mem_free(g->node);
+    mem_free(g);
+}
+
+static uint32_t make_node(const ColorGrid *g, size_t at)
+{
+    double v[8];
+    uint16_t rgb[3];
+    uint32_t color = 1;
+    for (int c = 0; c < g->n; ++c)
+        v[c] = g->range[2 * c] + (g->range[2 * c + 1] - g->range[2 * c]) * (double)(at / g->step[c] % (size_t)g->side) / (g->side - 1);
+    if (!cs_convert(g->cs, v, 1, rgb)) memset(rgb, 0, sizeof rgb);
+    for (int c = 0; c < 3; ++c) color = color << 10 | (rgb[c] * 1023u + 32767) / 65535;
+    __atomic_store_n(g->node + at, color, __ATOMIC_RELAXED);
+    return color;
+}
+
+// Threads that need the same colour first may both reckon it.
+static inline uint32_t grid_color(const ColorGrid *g, size_t at)
+{
+    const uint32_t color = __atomic_load_n(g->node + at, __ATOMIC_RELAXED);
+    return color ? color : make_node(g, at);
+}
+
+typedef float GridColor __attribute__((vector_size(16)));
+
+static inline GridColor grid_floats(uint32_t v)
+{ return (GridColor){(float)(v >> 20 & 1023), (float)(v >> 10 & 1023), (float)(v & 1023), 0}; }
+
+void codec_grid_row(const ColorGrid *g, const void *samples, bool deep, int count, uint16_t *rgb)
+{
+    const int n = g->n;
+    const float scale = (float)(g->side - 1) / (deep ? 65535.f : 255.f);
+    const Byte *byte = samples;
+    const uint16_t *wide = samples;
+    for (int x = 0; g->exact && x < count; ++x, rgb += 3) {
+        size_t at = 0;
+        for (int c = 0; c < n; ++c) at += g->place[c][*byte++];
+        const uint32_t v = grid_color(g, at);
+        for (int c = 0; c < 3; ++c) rgb[c] = (uint16_t)((v >> (20 - 10 * c) & 1023) * 65535 / 1023);
+    }
+    for (int x = 0; !g->exact && x < count; ++x, byte += n, wide += n, rgb += 3) {
+        const size_t size = deep ? 2 * (size_t)n : (size_t)n;
+        const Byte *p = deep ? (const Byte *)wide : byte;
+        if (x && !memcmp(p, p - size, size)) {
+            memcpy(rgb, rgb - 3, 3 * sizeof *rgb);
+            continue;
+        }
+        // The way from the lowest corner of a cell to the highest, first along the component that goes furthest.
+        float part[9];
+        size_t step[8], at = 0;
+        for (int c = 0; c < n; ++c) {
+            const float t = (deep ? wide[c] : byte[c]) * scale;
+            const int i = (int)t < g->side - 2 ? (int)t : g->side - 2;
+            int k = c;
+            for (; k && part[k - 1] < t - (float)i; --k) {
+                part[k] = part[k - 1];
+                step[k] = step[k - 1];
+            }
+            part[k] = t - (float)i;
+            step[k] = g->step[c];
+            at += (size_t)i * g->step[c];
+        }
+        part[n] = 0;
+        GridColor sum = grid_floats(grid_color(g, at)) * (1 - part[0]);
+        for (int c = 0; c < n && part[c] > 0; ++c) sum += grid_floats(grid_color(g, at += step[c])) * (part[c] - part[c + 1]);
+        for (int c = 0; c < 3; ++c) rgb[c] = (uint16_t)(sum[c] * (65535.f / 1023) + .5f);
+    }
 }
 
 void codec_cmyk_row_u8(Press *press, const Byte *src, Byte *dst, int w, const Byte decode_lut[4][256])

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "blend.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define CHECK(x)                                                    \
@@ -61,6 +62,26 @@ int main(void)
     last.ink.pattern = &group;
     CHECK(!blend_form(NULL, &im, &op) && !memcmp(rgb, tint, sizeof rgb));
     clear_path(&box);
+
+    // A turn maps a retraced stroke onto the same vertical line. Only the
+    // middle twenty pixels of the centreline lie in the form.
+    Vertex line[] = {{{-18, -24}, MOVE}, {{18, 24}, LINE}, {{-18, -24}, LINE}};
+    Draw pen = {.kind = STROKE,
+                .ctm = IDENTITY,
+                .path = {line, 3},
+                .ink = {.alpha = 1},
+                .pen = {.width = .25, .join = 1}};
+    Program form = {.first = &pen, .last = &pen, .matrix = IDENTITY, .box = {-8, -8, 8, 8}, .complete = true};
+    Draw turned = {.kind = FORM, .child = &form, .ink = {.alpha = 1}, .stroke_alpha = 1};
+    Placed copy = {&turned, {.8, .6, -.6, .8, 20.5, 20}, IDENTITY, {0, 0, 40, 40}};
+    Byte paper[40 * 40 * 3];
+    Frame square = {.w = 40, .h = 40, .data = paper};
+    memset(paper, 255, sizeof paper);
+    CHECK(blend_form(NULL, &square, &copy));
+    int sum = 0;
+    for (int y = 0; y < 40; ++y) sum += 255 - paper[3 * (40 * y + 20)];
+    CHECK(paper[3 * (40 * 20 + 20)] == 191);
+    CHECK(abs(sum - 5 * 255) <= 10);
     CHECK(!mem_used());
     puts("Knockout group checks passed");
     return 0;

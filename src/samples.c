@@ -1,169 +1,40 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "samples.h"
-#include "filters.h"
-#include "flate.h"
 #include <string.h>
 
-enum { MAX_SAMPLES = 128u << 20, MAX_INLINE_FILTERS = 8 };
+enum { MAX_SAMPLES = 128u << 20 };
 
 static inline double clamp01_s(double x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
 static inline double clamp_r(double x, double lo, double hi) { return x < lo ? lo : x > hi ? hi : x; }
 
-// Must match InlineCodecHeader in codec.c when s->n < 0 (deferred CCF/DCT inline image)
-typedef struct {
-    int n_comp;
-    int transform;
-    int k, eol, align, cols, rows, end, black;
-    double decode[8];
-} InlineCodecHeader;
-
-static bool inline_param(Obj dict, const char *key, size_t def, size_t max, size_t *v)
+static bool flag(File *file, Obj dict, const char *key, int fallback, int *v)
 {
-    Obj a = dict.kind == DICT ? field(dict, key) : (Obj){0};
-    if (!a.kind || word(a, "null")) {
-        *v = def;
-        return true;
-    }
-    return natural(a, max, v);
+    const Obj a = get(file, dict, key);
+    *v = missing(a) ? fallback : word(a, "true");
+    return missing(a) || *v || word(a, "false");
 }
 
-static bool inline_bool(Obj v, int fallback, int *out)
+bool fax_open(File *file, Obj params, Fax *fax)
 {
-    if (!v.kind || word(v, "null")) *out = fallback;
-    else if (word(v, "false")) *out = 0;
-    else if (word(v, "true")) *out = 1;
-    else return false;
-    return true;
-}
-
-static bool inline_predictor(Obj parms, Buffer *out)
-{
-    if (!parms.kind || word(parms, "null")) return true;
-    if (parms.kind != DICT) return false;
-    size_t pred, colors, cols, bpc;
-    if (!inline_param(parms, "Predictor", 1, 15, &pred)) return false;
-    if (pred == 1) return true;
-    if ((pred != 2 && pred < 10) || !inline_param(parms, "Colors", 1, 32, &colors) || !colors ||
-        !inline_param(parms, "Columns", 1, 1u << 26, &cols) || !cols ||
-        !inline_param(parms, "BitsPerComponent", 8, 16, &bpc))
+    enum { MOST = 1000000 };
+    const Obj k = get(file, params, "K");
+    size_t cols, rows;
+    if ((!missing(k) && (k.kind != NUMBER || !k.integer || fabs(k.num) > MOST)) ||
+        !get_natural(file, params, "Columns", 1728, MOST, &cols) || !get_natural(file, params, "Rows", 0, MOST, &rows))
         return false;
-    if (bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16) return false;
-    if (cols > (MAX_SAMPLES * 8) / (colors * bpc)) return false;
-    size_t row = (cols * colors * bpc + 7) / 8;
-    if (!row) return false;
-    if (pred == 2) {
-        if (out->len % row != 0) return false;
-        size_t rows = out->len / row;
-        if (bpc == 8) {
-            for (size_t r = 0; r < rows; ++r) {
-                Byte *p = out->data + r * row;
-                for (size_t j = colors; j < row; ++j) p[j] = (Byte)(p[j] + p[j - colors]);
-            }
-        } else if (bpc == 16) {
-            for (size_t r = 0; r < rows; ++r) {
-                Byte *p = out->data + r * row;
-                for (size_t x = 1; x < cols; ++x) {
-                    for (size_t c = 0; c < colors; ++c) {
-                        size_t cur = (x * colors + c) * 2;
-                        size_t prv = ((x - 1) * colors + c) * 2;
-                        unsigned a = ((unsigned)p[prv] << 8) | p[prv + 1];
-                        unsigned b = ((unsigned)p[cur] << 8) | p[cur + 1];
-                        unsigned sum = (a + b) & 0xFFFFu;
-                        p[cur] = (Byte)(sum >> 8);
-                        p[cur + 1] = (Byte)(sum & 0xFFu);
-                    }
-                }
-            }
-        } else {
-            unsigned mask = (1u << bpc) - 1u;
-            for (size_t r = 0; r < rows; ++r) {
-                Byte *p = out->data + r * row;
-                unsigned prev[32] = {0};
-                for (size_t x = 0; x < cols; ++x) {
-                    for (size_t c = 0; c < colors; ++c) {
-                        size_t bit = (x * colors + c) * bpc;
-                        size_t idx = bit >> 3;
-                        unsigned shift = (unsigned)(8 - bpc - (bit & 7));
-                        unsigned raw = (p[idx] >> shift) & mask;
-                        unsigned val = (raw + prev[c]) & mask;
-                        p[idx] = (Byte)((p[idx] & ~(mask << shift)) | (val << shift));
-                        prev[c] = val;
-                    }
-                }
-            }
-        }
-        return true;
-    }
-    size_t step = row + 1;
-    if (out->len % step != 0) return false;
-    int bpp = (int)((colors * bpc + 7) / 8);
-    if (bpp < 1) bpp = 1;
-    size_t dst = 0;
-    for (size_t i = 0; i < out->len; i += step) {
-        int kind = out->data[i];
-        memmove(out->data + dst, out->data + i + 1, row);
-        if (!predict_row(out->data + dst, dst ? out->data + dst - row : NULL, row, bpp, kind)) return false;
-        dst += row;
-    }
-    out->len = dst;
-    return true;
+    fax->k = missing(k) ? 0 : (int)k.num;
+    fax->cols = (int)cols;
+    fax->rows = (int)rows;
+    return flag(file, params, "EndOfLine", 0, &fax->eol) && flag(file, params, "EncodedByteAlign", 0, &fax->align) &&
+           flag(file, params, "EndOfBlock", 1, &fax->end) && flag(file, params, "BlackIs1", 0, &fax->black);
 }
 
-static bool inline_rle(Bytes src, Buffer *out, size_t limit)
+bool jpeg_transform(File *file, Obj params, int *transform)
 {
-    if (filter_decode(RUN_FILTER, src, out, limit, false, NULL)) return true;
-    out->len = 0;
-    for (size_t i = 0; i < src.len;) {
-        unsigned c = src.data[i++];
-        if (c == 128) return true;
-        if (c < 128) {
-            size_t count = c + 1;
-            if (count > src.len - i || !append(out, src.data + i, count, limit)) return false;
-            i += count;
-        } else {
-            size_t count = 257 - c;
-            if (i == src.len || count > limit - out->len || !reserve(out, out->len + count, limit)) return false;
-            memset(out->data + out->len, src.data[i++], count);
-            out->len += count;
-        }
-    }
+    size_t v;
+    if (!get_natural(file, params, "ColorTransform", 2, 1, &v)) return false;
+    *transform = v > 1 ? -1 : (int)v;
     return true;
-}
-
-static bool inline_run_lossless(const Obj *flist, const Obj *plist, int count, Bytes raw, Buffer *out, size_t limit)
-{
-    if (count == 0) return append(out, raw.data, raw.len, limit);
-    Buffer cur = {0};
-    Bytes in = raw;
-    bool ok = true;
-    for (int i = 0; ok && i < count; ++i) {
-        Obj fl = flist[i], dp = plist[i];
-        bool last = (i == count - 1);
-        Buffer next = {0};
-        Buffer *dst = last ? out : &next;
-        if (name(fl, "FlateDecode") || name(fl, "Fl")) {
-            ok = flate(in, dst, limit, NULL) && inline_predictor(dp, dst);
-        } else if (name(fl, "LZWDecode") || name(fl, "LZW")) {
-            size_t early;
-            ok = inline_param(dp, "EarlyChange", 1, 1, &early) &&
-                 filter_decode(LZW_FILTER, in, dst, limit, early != 0, NULL) && inline_predictor(dp, dst);
-        } else if (name(fl, "ASCIIHexDecode") || name(fl, "AHx")) {
-            ok = !dp.kind && filter_decode(HEX_FILTER, in, dst, limit, false, NULL);
-        } else if (name(fl, "ASCII85Decode") || name(fl, "A85")) {
-            ok = !dp.kind && filter_decode(A85_FILTER, in, dst, limit, false, NULL);
-        } else if (name(fl, "RunLengthDecode") || name(fl, "RL")) {
-            ok = !dp.kind && inline_rle(in, dst, limit);
-        } else {
-            ok = false;
-        }
-        discard(&cur);
-        if (!last) {
-            cur = next;
-            in = bytes(&cur);
-        }
-    }
-    discard(&cur);
-    return ok;
 }
 
 static bool is_ei_boundary(const Byte *p, const Byte *start, const Byte *end)
@@ -177,6 +48,49 @@ static bool is_ei_boundary(const Byte *p, const Byte *start, const Byte *end)
            after == ']' || after == '%';
 }
 
+// Takes off the filters of data that would end here, but for a codec. Without one there have to be enough samples.
+static bool inline_ends(File *file, const Payload *filters, Bytes data, size_t need, Buffer *out)
+{
+    Payload s = *filters;
+    const Packing codec = stream_codec(filters);
+    s.data = data;
+    out->len = 0;
+    // A JPEG picture tells itself where it ends.
+    if (codec == BY_DCT && s.count == 1) {
+        size_t n = data.len;
+        while (n >= 4 && (data.data[n - 2] != 0xFF || data.data[n - 1] != 0xD9)) --n;
+        if (n < 4 || data.data[0] != 0xFF || data.data[1] != 0xD8) return false;
+    }
+    return stream_take(file, &s, codec > BY_RUNS, out, MAX_SAMPLES) && (codec > BY_RUNS || out->len >= need);
+}
+
+// The data between ID and EI, which only their filters tell from other bytes. The lexer goes behind EI.
+static bool inline_data(File *file, const Payload *filters, Lexer *s, size_t need, Buffer *out)
+{
+    const Byte *from = s->p;
+    const Packing first = filters->filter[0].kind;
+    if (first == BY_ASCII85 || first == BY_HEX) {
+        const size_t mark = first == BY_HEX ? 1 : 2;
+        const Byte *last = memchr(from, first == BY_HEX ? '>' : '~', (size_t)(s->end - from));
+        if (!last || (size_t)(s->end - last) < mark) return false;
+        s->p = last + mark;
+        const Bytes data = {from, (size_t)(s->p - from)};
+        return word(token(s), "EI") && inline_ends(file, filters, data, need, out);
+    }
+    int tries = 0;
+    for (const Byte *p = from; tries < 64 && (p = memchr(p, 'E', (size_t)(s->end - p))); ++p) {
+        if (!is_ei_boundary(p, from, s->end)) continue;
+        ++tries;
+        // The white space in front of it can be a line end of two characters.
+        const size_t len = (size_t)(p - from) - 1;
+        s->p = p + 2;
+        if (inline_ends(file, filters, (Bytes){from, len}, need, out) ||
+            (len && p[-1] == '\n' && p[-2] == '\r' && inline_ends(file, filters, (Bytes){from, len - 1}, need, out)))
+            return true;
+    }
+    return false;
+}
+
 static inline unsigned unpack_bits(const Byte *row, int idx, int bits)
 {
     if (bits == 8) return row[idx];
@@ -185,7 +99,7 @@ static inline unsigned unpack_bits(const Byte *row, int idx, int bits)
     return (row[bit >> 3] >> (8 - bits - (bit & 7))) & ((1u << bits) - 1u);
 }
 
-Samples *inline_samples(Arena *arena, Lexer *s)
+static Samples *read_samples(File *file, Arena *arena, Lexer *s, bool *interpolate)
 {
     Obj width = {0}, height = {0}, bits = {0}, space = {0}, mask = {0}, decode = {0};
     Obj filter = {0}, parms = {0};
@@ -204,7 +118,8 @@ Samples *inline_samples(Arena *arena, Lexer *s)
         else if (name(k, "Filter") || name(k, "F")) filter = v;
         else if (name(k, "DecodeParms") || name(k, "DP")) parms = v;
         else if (name(k, "Interpolate") || name(k, "I")) {
-            if (!word(v, "false") && !word(v, "true")) return NULL;
+            *interpolate = word(v, "true");
+            if (!*interpolate && !word(v, "false")) return NULL;
         } else if (name(k, "Intent")) {
             if (v.kind != NAME) return NULL;
         } else return NULL;
@@ -269,39 +184,13 @@ Samples *inline_samples(Arena *arena, Lexer *s)
         if (fabs(dec[c]) > 1e6) return NULL;
     if (stencil && !((dec[0] == 0 && dec[1] == 1) || (dec[0] == 1 && dec[1] == 0))) return NULL;
 
-    // Parse filter chain
-    if (word(parms, "null")) parms = (Obj){0};
-    Obj flist[MAX_INLINE_FILTERS], plist[MAX_INLINE_FILTERS];
-    int nf = 0;
-    if (!filter.kind || word(filter, "null")) {
-        if (parms.kind) return NULL;
-    } else if (filter.kind == NAME) {
-        flist[0] = filter;
-        plist[0] = (parms.kind == ARRAY && !item(parms, 1).kind) ? item(parms, 0) : parms;
-        if (word(plist[0], "null")) plist[0] = (Obj){0};
-        nf = 1;
-    } else if (filter.kind == ARRAY) {
-        Lexer fn = elements(filter);
-        Lexer pa = parms.kind == ARRAY ? elements(parms) : (Lexer){0};
-        for (;;) {
-            Obj f1 = object(&fn);
-            if (!f1.kind) break;
-            if (f1.kind != NAME || nf >= MAX_INLINE_FILTERS) return NULL;
-            Obj p1 = {0};
-            if (parms.kind == ARRAY) {
-                p1 = object(&pa);
-                if (!p1.kind) return NULL;
-            } else if (parms.kind == DICT) {
-                p1 = parms;
-            } else if (parms.kind) return NULL;
-            if (word(p1, "null")) p1 = (Obj){0};
-            flist[nf] = f1;
-            plist[nf] = p1;
-            ++nf;
-        }
-        if (parms.kind == ARRAY && token(&pa).kind) return NULL;
-        if (parms.kind == DICT && nf > 1) return NULL;
-    } else return NULL;
+    Payload filters;
+    if (!payload_open(file, (Bytes){0}, filter, parms, &filters)) return NULL;
+    const bool plain = !filters.count;
+    const Packing codec = stream_codec(&filters);
+    if (codec == BY_JPX || codec == BY_JBIG2 || (codec == BY_FAX && (depth != 1 || n_comp != 1 || cs_kind == 3)) ||
+        (codec == BY_DCT && (depth != 8 || stencil || cs_kind == 3)))
+        return NULL;
 
     // Check single whitespace separator after ID
     if (s->p == s->end || !white(*s->p)) return NULL;
@@ -311,7 +200,7 @@ Samples *inline_samples(Arena *arena, Lexer *s)
     const Byte *pixels = s->p;
 
     // Fast path for raw uncompressed Gray/RGB/Stencil (the cases of test/samples.c)
-    if (nf == 0 && cs_kind <= 1 && depth <= 8) {
+    if (plain && cs_kind <= 1 && depth <= 8) {
         if (expected >= (size_t)(s->end - pixels)) return NULL;
         const Byte *after = pixels + expected;
         if (!white(*after)) {
@@ -339,183 +228,43 @@ Samples *inline_samples(Arena *arena, Lexer *s)
         return out;
     }
 
-    // Check if terminal filter is CCITTFaxDecode or DCTDecode (deferred to codec.c)
-    int deferred = 0;  // -1 = CCF, -2 = DCT
-    int lossless_n = nf;
-    if (nf > 0) {
-        Obj last_f = flist[nf - 1];
-        if (name(last_f, "CCITTFaxDecode") || name(last_f, "CCF")) {
-            if (depth != 1 || n_comp != 1 || cs_kind == 3) return NULL;
-            deferred = -1;
-            lossless_n = nf - 1;
-        } else if (name(last_f, "DCTDecode") || name(last_f, "DCT")) {
-            if (depth != 8 || stencil || cs_kind == 3) return NULL;
-            deferred = -2;
-            lossless_n = nf - 1;
-        }
-    }
-
-    // Locate EI and decode stream bytes
     Buffer decoded = {0};
-    const Byte *ei_end = NULL;
-    if (nf == 0) {
+    bool ok;
+    if (plain) {
         // Raw 16-bit, CMYK, or Indexed
         if (expected >= (size_t)(s->end - pixels)) return NULL;
-        const Byte *after = pixels + expected;
-        if (!white(*after)) return NULL;
-        Lexer chk = {after, s->end};
-        if (!word(token(&chk), "EI")) return NULL;
-        if (!append(&decoded, pixels, expected, MAX_SAMPLES)) return NULL;
-        ei_end = chk.p;
-    } else if (name(flist[0], "ASCII85Decode") || name(flist[0], "A85")) {
-        // Scan for ~>
-        const Byte *p = pixels;
-        while (p + 1 < s->end && !(p[0] == '~' && p[1] == '>')) ++p;
-        if (p + 1 >= s->end) return NULL;
-        const Byte *end_data = p + 2;
-        Lexer chk = {end_data, s->end};
-        if (!word(token(&chk), "EI")) return NULL;
-        if (!inline_run_lossless(flist, plist, lossless_n, (Bytes){pixels, (size_t)(end_data - pixels)}, &decoded,
-                                 MAX_SAMPLES)) {
-            discard(&decoded);
-            return NULL;
-        }
-        if (!deferred && decoded.len < expected) {
-            discard(&decoded);
-            return NULL;
-        }
-        ei_end = chk.p;
-    } else if (name(flist[0], "ASCIIHexDecode") || name(flist[0], "AHx")) {
-        const Byte *p = memchr(pixels, '>', (size_t)(s->end - pixels));
-        if (!p) return NULL;
-        const Byte *end_data = p + 1;
-        Lexer chk = {end_data, s->end};
-        if (!word(token(&chk), "EI")) return NULL;
-        if (!inline_run_lossless(flist, plist, lossless_n, (Bytes){pixels, (size_t)(end_data - pixels)}, &decoded,
-                                 MAX_SAMPLES)) {
-            discard(&decoded);
-            return NULL;
-        }
-        if (!deferred && decoded.len < expected) {
-            discard(&decoded);
-            return NULL;
-        }
-        ei_end = chk.p;
-    } else {
-        // Binary filter(s): scan forward for candidate whitespace + EI boundaries
-        int tries = 0;
-        for (const Byte *p = pixels + 1; p + 2 <= s->end && tries < 64; ++p) {
-            if (p[0] != 'E' || p[1] != 'I' || !is_ei_boundary(p, pixels, s->end)) continue;
-            ++tries;
-            // Data ends before the whitespace preceding EI (try 1 byte before EI, then 2 if \r\n)
-            size_t len1 = (size_t)(p - pixels) - 1;
-            size_t lens[2] = {len1, len1};
-            int ntry = 1;
-            if (len1 >= 1 && p[-1] == '\n' && p[-2] == '\r') {
-                lens[1] = len1 - 1;
-                ntry = 2;
-            }
-            for (int t = 0; t < ntry; ++t) {
-                decoded.len = 0;
-                if (deferred == -2 && lossless_n == 0) {
-                    // For raw DCT, require SOI (FF D8) and EOI (FF D9) inside candidate
-                    Bytes cand = {pixels, lens[t]};
-                    if (cand.len < 4 || cand.data[0] != 0xFF || cand.data[1] != 0xD8) continue;
-                    bool has_eoi = false;
-                    for (size_t k = cand.len; k >= 2; --k)
-                        if (cand.data[k - 2] == 0xFF && cand.data[k - 1] == 0xD9) {
-                            has_eoi = true;
-                            break;
-                        }
-                    if (!has_eoi) continue;
-                    if (!append(&decoded, cand.data, cand.len, MAX_SAMPLES)) {
-                        discard(&decoded);
-                        return NULL;
-                    }
-                    ei_end = p + 2;
-                    break;
-                }
-                if (deferred && lossless_n == 0) {
-                    // Raw CCITT: take first clean EI boundary
-                    if (!append(&decoded, pixels, lens[t], MAX_SAMPLES)) {
-                        discard(&decoded);
-                        return NULL;
-                    }
-                    ei_end = p + 2;
-                    break;
-                }
-                if (inline_run_lossless(flist, plist, lossless_n, (Bytes){pixels, lens[t]}, &decoded, MAX_SAMPLES) &&
-                    (deferred || decoded.len >= expected)) {
-                    ei_end = p + 2;
-                    break;
-                }
-            }
-            if (ei_end) break;
-        }
-        if (!ei_end) {
-            discard(&decoded);
-            return NULL;
-        }
-    }
+        s->p = pixels + expected;
+        ok = white(*s->p) && word(token(s), "EI") && append(&decoded, pixels, expected, MAX_SAMPLES);
+    } else ok = inline_data(file, &filters, s, expected, &decoded);
 
-    s->p = ei_end;
-
-    // Deferred CCITT or DCT: pack InlineCodecHeader + raw codec payload into arena
-    if (deferred) {
-        Obj dp = plist[nf - 1];
-        InlineCodecHeader hdr = {0};
-        hdr.n_comp = n_comp;
-        hdr.transform = -1;
-        hdr.cols = (int)w;
-        memcpy(hdr.decode, dec, sizeof hdr.decode);
-        if (deferred == -2) {
-            if (dp.kind == DICT) {
-                Obj ct = field(dp, "ColorTransform");
-                if (ct.kind && !word(ct, "null")) {
-                    if (ct.kind != NUMBER || !(ct.num == 0 || ct.num == 1)) {
-                        discard(&decoded);
-                        return NULL;
-                    }
-                    hdr.transform = (int)ct.num;
-                }
-            }
-        } else {
-            Obj k = dp.kind == DICT ? field(dp, "K") : (Obj){0};
-            Obj cols = dp.kind == DICT ? field(dp, "Columns") : (Obj){0};
-            Obj rows = dp.kind == DICT ? field(dp, "Rows") : (Obj){0};
-            Obj dmg = dp.kind == DICT ? field(dp, "DamagedRowsBeforeError") : (Obj){0};
-            if ((cols.kind && !word(cols, "null") ? cols.num != w : w != 1728) ||
-                (rows.kind && !word(rows, "null") && (rows.kind != NUMBER || (rows.num && rows.num != h))) ||
-                (k.kind && !word(k, "null") && (k.kind != NUMBER || !k.integer || fabs(k.num) > 1000000)) ||
-                (dmg.kind && dmg.num) ||
-                !inline_bool(dp.kind == DICT ? field(dp, "EndOfLine") : (Obj){0}, 0, &hdr.eol) ||
-                !inline_bool(dp.kind == DICT ? field(dp, "EncodedByteAlign") : (Obj){0}, 0, &hdr.align) ||
-                !inline_bool(dp.kind == DICT ? field(dp, "EndOfBlock") : (Obj){0}, 1, &hdr.end) ||
-                !inline_bool(dp.kind == DICT ? field(dp, "BlackIs1") : (Obj){0}, 0, &hdr.black)) {
-                discard(&decoded);
-                return NULL;
-            }
-            hdr.k = k.kind == NUMBER ? (int)k.num : 0;
-            hdr.rows = rows.kind == NUMBER ? (int)rows.num : 0;
+    if (ok && codec > BY_RUNS) {
+        const Obj params = filters.filter[filters.count - 1].params;
+        CodecHeader head = {.n = n_comp, .transform = -1};
+        memcpy(head.decode, dec, sizeof head.decode);
+        if (codec == BY_DCT) ok = jpeg_transform(file, params, &head.transform);
+        else
+            ok = fax_open(file, params, &head.fax) && (size_t)head.fax.cols == w &&
+                 (!head.fax.rows || (size_t)head.fax.rows == h);
+        const size_t total = sizeof head + decoded.len;
+        Samples *out = ok ? take(arena, 1, sizeof *out) : NULL;
+        Byte *data = out ? take(arena, total, 1) : NULL;
+        if (data) {
+            memcpy(data, &head, sizeof head);
+            memcpy(data + sizeof head, decoded.data, decoded.len);
+            *out = (Samples){.raw = {data, total},
+                             .stride = stride,
+                             .w = (int)w,
+                             .h = (int)h,
+                             .n = codec == BY_DCT ? JPEG_LATER : FAX_LATER,
+                             .bits = (int)depth,
+                             .stencil = stencil};
         }
-        size_t total = sizeof hdr + decoded.len;
-        Samples *out = take(arena, 1, sizeof *out);
-        Byte *blob = take(arena, total, 1);
-        if (!out || !blob) {
-            discard(&decoded);
-            return NULL;
-        }
-        memcpy(blob, &hdr, sizeof hdr);
-        memcpy(blob + sizeof hdr, decoded.data, decoded.len);
         discard(&decoded);
-        *out = (Samples){.raw = {blob, total},
-                         .stride = stride,
-                         .w = (int)w,
-                         .h = (int)h,
-                         .n = deferred,
-                         .bits = (int)depth,
-                         .stencil = stencil};
-        return out;
+        return data ? out : NULL;
+    }
+    if (!ok) {
+        discard(&decoded);
+        return NULL;
     }
 
     // Indexed inline image: expand palette into 8-bit Gray (n=1), RGB (n=3), or CMYK (n=4)
@@ -615,5 +364,13 @@ Samples *inline_samples(Arena *arena, Lexer *s)
                      .bits = (int)depth,
                      .stencil = stencil};
     memcpy(out->decode, dec, (size_t)(n_comp * 2) * sizeof(double));
+    return out;
+}
+
+Samples *inline_samples(File *file, Arena *arena, Lexer *s)
+{
+    bool interpolate = false;
+    Samples *out = read_samples(file, arena, s, &interpolate);
+    if (out) out->interpolate = interpolate;
     return out;
 }

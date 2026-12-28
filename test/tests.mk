@@ -6,17 +6,17 @@ PYTHON ?= python3
 build/native: src/main.c $(filter-out build/main.o,$(OBJ)) $(HEADERS) Makefile | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DEMIPDF_NATIVE_ONLY $(LDFLAGS) -o $@ src/main.c $(filter-out build/main.o,$(OBJ)) $(LDLIBS)
 
-# With the fonts that a test installs.
+# With the fonts that a test installs, and with less time for a page.
 APART := src/main.c src/installed.c
 build/trial: $(APART) $(OBJ) $(HEADERS) Makefile | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -DEMIPDF_FONTS='"build/fonts"' $(LDFLAGS) -o $@ $(APART) \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DEMIPDF_FONTS='"build/fonts"' -DEMIPDF_TIMEOUT_SECONDS=2 $(LDFLAGS) -o $@ $(APART) \
 		$(filter-out $(APART:src/%.c=build/%.o),$(OBJ)) $(LDLIBS)
 
 # Without the shorter ways that have a switch, or without one of them: make build/slow DISABLE=NO_BOX
 # test/compare.py draws files with it and with the normal program and compares the pictures.
 DISABLE ?= SCALAR NO_FUNCTION_PREFIX NO_RESOURCE_INDEX NO_FORM_INDEX NO_FONT_RUNS NO_PARALLEL_FLATE NO_CACHE NO_BOX \
 	NO_RECT_STACK NO_LAYOUT NO_STRIP NO_PREFIX NO_GLYPH_CDF NO_SIMPLE_POLYGON NO_DASH_LIMIT NO_TILE_CACHE NO_TILE_INDEX \
-	NO_PERIOD_PREFIX NO_REPEAT_SUM NO_MIP_CACHE NO_GROUP_CROP NO_XREF_VIEW NO_SPINE NO_SHORT_WAVELETS
+	NO_PERIOD_PREFIX NO_REPEAT_SUM NO_MIP_CACHE NO_GROUP_CROP NO_XREF_VIEW NO_SPINE NO_SHORT_WAVELETS NO_HERD
 build/slow: $(SRC) build/device.o $(HEADERS) Makefile FORCE | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(addprefix -DEMIPDF_,$(DISABLE)) $(LDFLAGS) -o $@.next $(SRC) build/device.o $(LDLIBS)
 	mv $@.next $@
@@ -42,24 +42,27 @@ $(eval $(call part,area,coverage paint rect $(SHAPES)))
 $(eval $(call part,backdrop,backdrop paint coverage rect $(SHAPES)))
 $(eval $(call part,batch,batch micro layout coverage text installed program codes type3 geometry path $(READER)))
 $(eval $(call part,blocks,flate pool memory,1 8))
-$(eval $(call part,blend,blend paint coverage rect stroke shade gradient func geometry path $(READER)))
-$(eval $(call part,color,color gradient func $(READER)))
+$(eval $(call part,blend,blend clip points paint coverage rect stroke shade gradient calculator func geometry path $(READER)))
+$(eval $(call part,calculator,calculator func $(READER)))
+$(eval $(call part,color,color gradient calculator func $(READER)))
 $(eval $(call part,core,pool memory))
 $(eval $(call part,dash,dash paint coverage rect $(SHAPES)))
 $(eval $(call part,decimal))
 $(eval $(call part,dots,points geometry path lex pool memory))
 $(eval $(call part,filters,filters pool memory))
 $(eval $(call part,flate,flate pool memory,,$(PYTHON) test/flate.py))
-$(eval $(call part,func,func $(READER)))
-$(eval $(call part,gradient,gradient $(READER)))
+$(eval $(call part,func,func calculator $(READER)))
+$(eval $(call part,gradient,gradient calculator func press device $(READER)))
 $(eval $(call part,jbig2_paths,pool memory,3000 1 2))
 $(eval $(call part,jpx_paths,jpx pool memory,1000 1 2))
 $(eval $(call part,layout,layout lex memory))
 $(eval $(call part,lex,lex memory))
 $(eval $(call part,micro,micro coverage geometry path lex pool memory))
-$(eval $(call part,press,device gradient $(READER)))
+$(eval $(call part,mix,mix))
+$(eval $(call part,press,device gradient calculator func $(READER)))
 $(eval $(call part,rect,rect geometry path lex pool memory))
-$(eval $(call part,region,shade gradient func geometry path $(READER)))
+$(eval $(call part,region,shade gradient calculator func geometry path $(READER)))
+$(eval $(call part,rows,flate pool memory))
 $(eval $(call part,samples,samples geometry path $(READER)))
 $(eval $(call part,stroke,$(SHAPES)))
 $(eval $(call part,type3,type3 geometry path lex pool memory))
@@ -75,10 +78,12 @@ $(eval $(call program,jpx,$(filter-out main fallback,$(SRC:src/%.c=%)) device,$$
 
 # Whole pages, by our own code alone.
 check-render: build/native
-	@set -e; for case in alpha annotations appearances blend_variants brushes chains clip_fill clips combined company \
-	    damaged deep dense direct_fonts fine_cells groups images interrupt large marks mesh packings page_values preferences \
-	    process_ink program_variants repeat revisions rims shadings specks stacks text_modes tolerance \
-	    wrapped; do $(PYTHON) -B test/$$case.py build/native; done
+	@set -e; for case in again alpha annotations appearances around blend_variants brushes chains clip_fill clips \
+	    combined company cones crowd crowds cutouts damaged dash_lists dashes deep dense direct_fonts enlarged \
+	    entries fine_cells functions glyphs groups heaps held images interrupt jpeg_colors jpeg_scans large layers \
+	    levels lines marks mesh overwritten packings page_values preferences process_ink program_variants \
+	    repainted repeat revisions rewritings rims shadings specks stacks surplus tables text_modes tolerance \
+	    trees vast veils wavelets wrapped; do $(PYTHON) -B test/$$case.py build/native; done
 	$(PYTHON) -B test/many.py build/native 20000
 # Pages that go to MuPDF.
 check-nested: emipdf build/trial
@@ -86,6 +91,8 @@ check-nested: emipdf build/trial
 	$(PYTHON) -B test/refused.py ./emipdf
 	$(PYTHON) -B test/far.py ./emipdf
 	$(PYTHON) -B test/installed.py build/trial build/fonts
+	$(PYTHON) -B test/unreadable.py ./emipdf
+	$(PYTHON) -B test/limits.py build/trial
 # Small files that ask for a lot. Each has to end in time with a picture or an error.
 check-attack: emipdf
 	$(PYTHON) -B test/attack/run.py ./emipdf

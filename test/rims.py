@@ -5,6 +5,7 @@ under the last mark must not shine through. An upright box takes all pixels that
 touches instead, also if a point without a side follows it.
 """
 
+from math import cos, sin
 import sys
 import tempfile
 from pdfwriter import document, render, stream
@@ -47,6 +48,16 @@ WITHIN = {
 }
 
 
+def levels(count):
+    """Paint in clips that lie one inside the other, and out of all of them again"""
+    code = "q"
+    for i in range(count):
+        points = [(48 + (90 - 80 * i / count) * cos(k + i / 50), 40 + (90 - 80 * i / count) * sin(k + i / 50)) for k in range(6)]
+        code += " " + " ".join(f"{x:.3f} {y:.3f} {'l' if k else 'm'}" for k, (x, y) in enumerate(points))
+        code += f" h W n {i % 2} g {PAGE} f"
+    return code + " Q"
+
+
 def check(work, binary, name, code, clip=f"{OUTLINE} W n {PAGE} f", rim=0.5):
     text = f"0 0 1 rg {PAGE} f q 1 g {clip} {code} Q"
     picture = render(work, binary, document(text, EXTRA, RESOURCES, (W, H)), W)
@@ -65,6 +76,9 @@ with tempfile.TemporaryDirectory() as work:
     for finish in ("W f", "W* f*"):
         cases += [(f"{m} after {finish}", MARKS[m], f"{OUTLINE} {finish}") for m in MARKS]
     cases.append(("partly covered", "q 0 0 40 80 re W n /F sh Q", f"{COLOR} rg {OUTLINE} W f"))
+    for count in (20, 200, 700):
+        cases += [(f"{m} after {count} levels", f"{levels(count)} {MARKS[m]}") for m in MARKS]
+        cases.append((f"{count} levels twice", f"{levels(count)} {levels(count)} {MARKS['fill']}"))
     # W* sees an empty clip where the nonzero fill sees two turns.
     cases.append(("different rules", f"0 g {PAGE} f", f"{COLOR} rg {OUTLINE} {OUTLINE} W* f"))
     # A clip around everything visible can be left out, its fill still matters.

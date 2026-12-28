@@ -15,7 +15,7 @@ static Dash *pulse(double length, double on, double phase)
 {
     Dash *d = mem_new(1, sizeof *d + 2 * sizeof(double));
     if (d) {
-        *d = (Dash){2, phase, length, on / length};
+        *d = (Dash){.n = 2, .phase = phase, .period = length, .duty = on / length, .lengths = (double *)(d + 1)};
         d->lengths[0] = on;
         d->lengths[1] = length - on;
     }

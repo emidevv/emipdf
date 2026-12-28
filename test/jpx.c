@@ -5,6 +5,7 @@
 //     test-jpx --time ROUNDS LEVEL FILE...    milliseconds of both; --ours: only of ours
 //     test-jpx --damage ROUNDS SEED FILE...   flipped, cut and moved bytes: no crash, no hang
 #include "../src/fallback.c"
+#include "openjpeg.h"
 #include <stdio.h>
 #include <time.h>
 
@@ -24,6 +25,92 @@ static Buffer read_file(const char *path)
         if (!append(&b, part, n, 512u << 20)) break;
     if (f) fclose(f);
     return b;
+}
+
+static void from_ycc(Byte *c, size_t size)
+{
+    for (const Byte *end = c + size; c < end; c += 3) {
+        double y = c[0] / 255., b = (c[1] - 128) / 255., r = (c[2] - 128) / 255.;
+        c[0] = channel(y + 1.402 * r);
+        c[1] = channel(y - .344136 * b - .714136 * r);
+        c[2] = channel(y + 1.772 * b);
+    }
+}
+
+// The same as wavelet_samples() with the decoder of the library
+static bool library_samples(Plane *p, Bytes raw, int level, bool indexed, int parts)
+{
+    if (raw.len < 12 || raw.len > (256u << 20)) return false;
+    fz_alloc_context allocator;
+    fz_context *ctx = native_fitz(&allocator);
+    if (!ctx) return false;
+    bool ok = false;
+    struct opj_image *img = NULL;
+    fz_var(img);
+    fz_var(ok);
+    fz_try(ctx)
+    {
+        fz_opj_lock(ctx);
+        // A picture has fewer levels than asked for if this fails.
+        int used = level + 1;
+        while (!img && used > 0) {
+            JpxInput input = {raw.data, raw.len, 0};
+            img = read_level(&input, --used, indexed);
+        }
+        int n = 0, all = img ? (int)img->numcomps : 0;
+        ok = img && img->comps && all;
+        for (int i = 0; ok && i < all; ++i) {
+            struct opj_image_comp *c = img->comps + i;
+            ok = c->data && c->dx && c->dy && c->w && c->h && c->prec && c->prec <= 16 && !c->x0 && !c->y0;
+            if (!c->alpha) ok = ok && n++ == i;
+        }
+        if (parts && n == parts + 1) n = parts;
+        ok = ok && (!parts || n == parts) && !img->x0 && !img->y0;
+        if (ok) {
+            unsigned step = 1u << used;
+            p->w = (int)((img->x1 + step - 1) / step);
+            p->h = (int)((img->y1 + step - 1) / step);
+            p->wide = (double)img->x1 / step;
+            p->high = (double)img->y1 / step;
+            // The filters keep every second sample in its place, the first one too.
+            p->shift = .5 * (1 - 1. / step);
+            p->n = n;
+            p->bits = 8;
+            p->stride = (size_t)p->w * n;
+            size_t size = p->stride * p->h;
+            ok = reserve(&p->hold, size, MAX_PICTURE);
+            p->hold.len = ok ? size : 0;
+        }
+        for (int i = 0; ok && i < n; ++i) {
+            struct opj_image_comp *c = img->comps + i;
+            int shift = c->sgnd ? 1 << (c->prec - 1) : 0, top = (int)(1u << c->prec) - 1;
+            for (int y = 0; y < p->h; ++y) {
+                const int32_t *row = c->data + (size_t)((uint64_t)y * c->h / p->h) * c->w;
+                Byte *out = p->hold.data + (size_t)y * p->stride + i;
+                for (int x = 0; x < p->w; ++x, out += n) {
+                    int v = row[c->w == (unsigned)p->w ? (size_t)x : (size_t)((uint64_t)x * c->w / p->w)] + shift;
+                    v = v < 0 ? 0 : v > top ? top : v;
+                    *out = (Byte)(indexed || top == 255 ? v
+                                  : top > 255           ? v >> (c->prec - 8)
+                                                        : (v * 255 + top / 2) / top);
+                }
+            }
+        }
+        if (ok && n == 3 && img->color_space == OPJ_CLRSPC_SYCC) from_ycc(p->hold.data, p->hold.len);
+        ok = ok && img->color_space != OPJ_CLRSPC_EYCC;
+    }
+    fz_always(ctx)
+    {
+        if (img) fz_opj_image_destroy(img);
+        fz_opj_unlock(ctx);
+    }
+    fz_catch(ctx)
+    {
+        fz_report_error(ctx);
+        ok = false;
+    }
+    fz_drop_context(ctx);
+    return ok;
 }
 
 // What is different, and where first.
@@ -55,18 +142,19 @@ static bool check(Pool *pool, const char *path, bool loud)
     for (int indexed = 0; indexed < 2; ++indexed)
         for (int level = 0; level < 6; ++level) {
             JpxPicture q;
-            bool read = jpx_decode(pool, bytes(&file), level, indexed, &q);
-            int parts = read ? q.inks : 0, found = 0, wanted = 0;
-            discard(&q.samples);
+            Jpx *j = jpx_open(pool, bytes(&file), level, indexed, &q);
+            bool read = j != NULL;
+            int parts = read ? q.inks : 0;
+            jpx_close(j);
             Plane a = {0}, b = {0};
-            bool mine = read && wavelet_samples(&a, pool, bytes(&file), level, indexed, parts, &found);
-            bool theirs = library_samples(&b, bytes(&file), level, indexed, parts, &wanted);
+            bool mine = read && wavelet_samples(&a, pool, bytes(&file), level, indexed, parts);
+            bool theirs = library_samples(&b, bytes(&file), level, indexed, parts);
             const char *say = NULL;
             Difference d = {0};
             if (!read) say = theirs ? "NOT READ" : "neither";
             else if (mine != theirs) say = mine ? "only ours" : "REFUSED";
             else if (mine) {
-                if (!same_shape(&a, &b) || found != wanted) say = "SHAPE";
+                if (!same_shape(&a, &b)) say = "SHAPE";
                 else {
                     d = compare(&a, &b);
                     if (d.most > 1) say = "DIFFERENT";
@@ -98,11 +186,10 @@ static void measure(Pool *pool, const char *path, int rounds, int level, bool bo
         double best = 1e9, cpu = 1e9;
         for (int i = 0; i < rounds; ++i) {
             Plane p = {0};
-            int found;
             double t = now(CLOCK_MONOTONIC), c = now(CLOCK_PROCESS_CPUTIME_ID);
             for (int parts = 0; parts < 6; ++parts)
-                if (own ? wavelet_samples(&p, pool, bytes(&file), level, false, parts, &found)
-                        : library_samples(&p, bytes(&file), level, false, parts, &found))
+                if (own ? wavelet_samples(&p, pool, bytes(&file), level, false, parts)
+                        : library_samples(&p, bytes(&file), level, false, parts))
                     break;
             t = now(CLOCK_MONOTONIC) - t;
             c = now(CLOCK_PROCESS_CPUTIME_ID) - c;
@@ -158,10 +245,13 @@ static void damage(Pool *pool, const char *path, int rounds)
         memcpy(exact, p, n);
         JpxPicture q;
         double t = now(CLOCK_MONOTONIC);
-        read += jpx_decode(pool, (Bytes){exact, n}, (int)(any() % 6), any() & 1, &q);
+        Jpx *j = jpx_open(pool, (Bytes){exact, n}, (int)(any() % 6), any() & 1, &q);
+        Buffer samples = {0};
+        read += j && jpx_samples(j, q.n, &samples);
+        discard(&samples);
+        jpx_close(j);
         t = now(CLOCK_MONOTONIC) - t;
         if (t > worst) worst = t;
-        discard(&q.samples);
         mem_free(exact);
         mem_free(p);
     }

@@ -7,15 +7,15 @@ your option) any later version. It comes WITHOUT ANY WARRANTY. The full text is 
 
 The source code in this repository was written for this project, except for these parts:
 
-   src/fallback.c   Declarations from openjpeg.h of OpenJPEG 2.x (constants, structures and function
-                    prototypes, shortened and adapted). BSD licence with 2 clauses. Copyright lines and
-                    licence text are in the file, above them
    src/text.c       run_part() follows the steps of MuPDF 1.28.7 for running a page or an annotation
                     (source/pdf/pdf-run.c), rewritten and changed on 23 December 2026. Seven declarations
                     come from its private headers context-imp.h and glyph-imp.h.
                     Copyright (C) 2004-2026 Artifex Software, Inc. AGPL, version 3 or later
    src/engine.h     Seven function declarations from lcms2mt.h of Little CMS (MuPDF's version), shortened.
                     Copyright (c) 1998-2026 Marti Maria Saguer. MIT
+   test/openjpeg.h  Declarations from openjpeg.h of OpenJPEG 2.x (constants, structures and function
+                    prototypes, shortened and adapted). BSD licence with 2 clauses. Copyright lines and
+                    licence text are in the file, above them
 
 The supplied Makefile links MuPDF statically. MuPDF itself is not in this repository. Sections 1 to 5 describe
 the MuPDF 1.28.7 build used for testing. Anyone who passes on a finished program should check the contents of
@@ -30,7 +30,7 @@ their own build and include the licence texts listed in section 7.
 
    The program uses MuPDF for the standard fonts, the lists of glyph names and code maps, for fonts that its own
    reader refuses, for colour profiles, for the hashes and the tables of AES that encrypted files need, for the
-   image format CCITT fax (except plain group 4), for JPEG, JPEG 2000 and JBIG2 data that its own decoders refuse, and
+   image format CCITT fax (except plain group 4), for JPEG and JBIG2 data that its own decoders refuse, and
    for whole pages that its own renderer does not handle. The library is unmodified. Its source code is available at
    https://mupdf.com/downloads/archive/mupdf-1.28.7-source.tar.gz
 
@@ -242,7 +242,7 @@ their own build and include the licence texts listed in section 7.
 
 7. Where the licence texts are
 
-   OpenJPEG declarations              in fallback.c of this repository
+   OpenJPEG declarations              in test/openjpeg.h of this repository
 
    In MuPDF's source archive (mupdf-1.28.7-source.tar.gz):
 

@@ -1038,11 +1038,9 @@ static int straight_pieces(const Point *p, int step, int across)
     return (int)fmin(256, ceil(sqrt(.75 * sqrt(most) / (.05 * AA))));
 }
 
-// Cut a tensor patch into a lattice. Points are p[4*i+j] with weights
-// B_i(u) B_j(v), colours belong to (u,v) = (0,0) (0,1) (1,1) (1,0). Where the
-// patch folds, the largest v is on top, then the largest u: rows run along u
-// and follow each other in v, and later cells win. No more than `most` cells.
-static bool patch(Mesh *g, const Point p[16], const V4 c[4], double most)
+// Into how many cells along u and along v a tensor patch is cut, so that none of them is
+// off by more than a fraction of a pixel. False if nothing of the patch can be seen.
+static bool patch_cells(const Mesh *g, const Point p[16], const V4 c[4], int *nu, int *nv)
 {
     double x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY, twist = 0, bend = 0;
     for (int i = 0; i < 16; ++i) {
@@ -1051,8 +1049,9 @@ static bool patch(Mesh *g, const Point p[16], const V4 c[4], double most)
         y0 = fmin(y0, p[i].y);
         y1 = fmax(y1, p[i].y);
     }
-    if (x1 < 0 || y1 < 0 || x0 >= (double)g->w * AA || y0 >= (double)g->h * AA) return true;
-    int nu = straight_pieces(p, 4, 1), nv = straight_pieces(p, 1, 4);
+    if (x1 < 0 || y1 < 0 || x0 >= (double)g->w * AA || y0 >= (double)g->h * AA) return false;
+    *nu = straight_pieces(p, 4, 1);
+    *nv = straight_pieces(p, 1, 4);
     // The two triangles of a cell cannot follow a surface that is twisted.
     for (int i = 0; i < 3; ++i)
         for (int j = 0; j < 3; ++j) {
@@ -1064,17 +1063,18 @@ static bool patch(Mesh *g, const Point p[16], const V4 c[4], double most)
     for (int i = 0; i < CARRIED; ++i) bend = fmax(bend, fabs(warp[i]));
     double cells = fmin(65536, fmax(9 * sqrt(twist) / (4 * .05 * AA), fmin(1, bend) * 128));
     if (fmax(x1 - x0, y1 - y0) < 4 * AA) cells = fmin(cells, 16);
-    while ((double)nu * nv < cells) {
-        if (nu < nv) ++nu;
-        else ++nv;
-    }
-    double over = sqrt((double)nu * nv / most);
-    if (over > 1) {
-        nu = (int)(nu / over);
-        nv = (int)(nv / over);
-    }
-    if (nu < 1) nu = 1;
-    if (nv < 1) nv = 1;
+    if (*nu < 1) *nu = 1;
+    if (*nv < 1) *nv = 1;
+    while ((double)*nu * *nv < cells) ++*(*nu < *nv ? nu : nv);
+    return true;
+}
+
+// Cut a tensor patch into a lattice. Points are p[4*i+j] with weights
+// B_i(u) B_j(v), colours belong to (u,v) = (0,0) (0,1) (1,1) (1,0). Where the
+// patch folds, the largest v is on top, then the largest u: rows run along u
+// and follow each other in v, and later cells win.
+static bool patch(Mesh *g, const Point p[16], const V4 c[4], int nu, int nv)
+{
     int count = (nu + 1) * (nv + 1);
     if (count > MAX_VERTICES - g->node_count) return false;
     if (g->node_count + count > g->node_room) {
@@ -1114,22 +1114,18 @@ static bool patch(Mesh *g, const Point p[16], const V4 c[4], double most)
 }
 
 // Types 6 and 7. The twelve points of the border come first, in a circle. A
-// flag takes one side with its two colours from the patch before.
-static bool patches(Input *in)
+// flag takes one side with its two colours from the patch before. Each patch
+// gets this share of the cells it needs. `needed` counts them, and once they
+// are too many together the patches are only counted.
+static bool read_patches(Input *in, float wide, double share, double *needed)
 {
     static const int ring[16] = {0, 1, 2, 3, 7, 11, 15, 14, 13, 12, 8, 4, 5, 6, 10, 9};
-    int points = in->type == 6 ? 12 : 16;
+    const int points = in->type == 6 ? 12 : 16;
     Mesh *g = in->mesh;
     Point p[16] = {{0, 0}};
     V4 c[4] = {{0}};
-    // Between the corners colours need all 16 bits.
-    float wide = 65535.f / (float)((1u << in->component) - 1);
-    if (in->convert) wide = 1;
-    else g->k = g->k / wide;
     uint64_t at = 0, end = (uint64_t)in->data.len * 8;
     uint64_t place = 2 * (uint64_t)in->coord, tone = (uint64_t)in->parts * (uint64_t)in->component;
-    // Where there are very many patches, each has its share of the cells.
-    double count = (double)end / (double)((uint64_t)points * place + 4 * tone);
     for (bool first = true; at + (uint64_t)in->flag <= end; first = false) {
         unsigned flag = field_at(in->data.data, at, in->flag) & 3;
         at += (uint64_t)in->flag;
@@ -1169,9 +1165,30 @@ static bool patches(Input *in)
 #undef INNER
             }
         }
-        if (!patch(g, p, c, MAX_CELLS / count)) return false;
+        int nu, nv;
+        if (!patch_cells(g, p, c, &nu, &nv)) continue;
+        *needed += (double)nu * nv;
+        if (share < 1) {
+            nu = (int)fmax(1, nu * sqrt(share) + .5);
+            nv = (int)fmax(1, nv * sqrt(share) + .5);
+        } else if (*needed > MAX_CELLS) continue;
+        if (!patch(g, p, c, nu, nv)) return false;
     }
     return true;
+}
+
+static bool patches(Input *in)
+{
+    Mesh *g = in->mesh;
+    // Between the corners colours need all 16 bits.
+    const float wide = in->convert ? 1 : 65535.f / (float)((1u << in->component) - 1);
+    g->k = g->k / wide;
+    double needed = 0;
+    if (!read_patches(in, wide, 1, &needed)) return false;
+    if (needed <= MAX_CELLS) return true;
+    const double share = MAX_CELLS / needed;
+    g->node_count = g->spread.count = 0;
+    return read_patches(in, wide, share, &needed);
 }
 
 static void spread_drop(Spread *s)
@@ -1224,7 +1241,7 @@ static bool mesh_format(Input *in, File *file, Obj d, const Tint *t)
 }
 
 // What the 16 bits of a vertex mean, and how colours come from that.
-static bool mesh_tones(Mesh *g, const Input *in)
+static bool mesh_tones(Mesh *g, const Input *in, Pool *pool)
 {
     float top = (float)((1u << in->component) - 1);
     bool within = g->tint.linear;
@@ -1248,7 +1265,8 @@ static bool mesh_tones(Mesh *g, const Input *in)
     g->lo = (V4){0};
     g->k = (V4){0} + 1 / top;
     const Curve *c = &g->curve;
-    if (!curve_build(&g->curve, &g->arena, &g->tint, in->lo, in->hi)) return false;
+    tint_translate(&g->tint, &g->arena);
+    if (!curve_build(&g->curve, &g->arena, &g->tint, in->lo, in->hi, pool)) return false;
     if (!(g->strand = mem_new((size_t)c->n + 1, sizeof *g->strand))) return false;
     for (int i = 0; i <= c->n; ++i) {
         double w = i < c->n ? c->at[i + 1] - c->at[i] : 0;
@@ -1350,10 +1368,11 @@ static bool mesh_read(Mesh *g, File *file, Obj d, Matrix m, int x0, int y0, int 
     *g = (Mesh){.ctm = m, .x0 = x0, .y0 = y0, .w = x1 - x0, .h = y1 - y0};
     Input in;
     if (!matrix_ok(m) || g->w < 1 || g->h < 1 || g->w > INT16_MAX || g->h > INT16_MAX ||
-        !tint_load(&g->tint, &g->arena, file, d, 0) || !mesh_format(&in, file, d, &g->tint) || !mesh_tones(g, &in))
+        !tint_load(&g->tint, &g->arena, file, d, 0) || !mesh_format(&in, file, d, &g->tint))
         return false;
-    in.mesh = g;
     Pool *pool = file_pool(file);
+    if (!mesh_tones(g, &in, pool)) return false;
+    in.mesh = g;
     static const Byte more[8];
     Buffer data = {0};
     bool ok = decode_stream(file, d, &data, (size_t)1 << 30);
@@ -3110,12 +3129,12 @@ static bool brush_band(void *arg, int index, int slot)
     for (int y = y0; y < y1; ++y) {
         if (!sweep_row(r, &s->sweep, y)) return false;
         const float *cover = s->sweep.cover;
-        int from = 0, to = width;
+        int from = s->sweep.from, to = s->sweep.to;
         while (from < to && !(cover[from] > 0)) ++from;
         while (from < to && !(cover[to - 1] > 0)) --to;
-        if (from == to) continue;
+        if (from >= to) continue;
         float (*row)[4] = source ? s->row + (size_t)(b->mesh ? (y - top) * width : 0) + from : NULL;
-        if (b->field && !field_row(b->field, slot, y, r->x0 + from, r->x0 + to, row)) return false;
+        if (b->field && !field_row(b->field, slot, y, r->x0 + from, r->x0 + to, cover + from, row)) return false;
         compose(b, y, r->x0 + from, r->x0 + to, cover + from, (const float (*)[4])row);
     }
     return true;
@@ -3209,10 +3228,8 @@ static bool impossible(File *file, Obj d, double type, Matrix ctm)
 
 // Paint a shading through a closed region. Only a pattern has a background.
 // The operator sh ignores it.
-// `made` can hold the shading, loaded for any other place. Without `compile`
-// its function is interpreted.
-static bool paint_source(File *file, Brush *b, Region *r, Obj d, Matrix ctm, bool pattern, const Field *made,
-                         bool compile)
+// `made` can hold the shading, loaded for any other place.
+static bool paint_source(File *file, Brush *b, Region *r, Obj d, Matrix ctm, bool pattern, const Field *made)
 {
     Frame size = {.w = b->to.w, .h = b->to.h};
     Arena arena = {0};
@@ -3247,7 +3264,7 @@ static bool paint_source(File *file, Brush *b, Region *r, Obj d, Matrix ctm, boo
                 field = *made;
                 field.ctm = ctm;
                 ok = invert(ctm, &field.inverse);
-            } else ok = field_load(&field, &arena, file, d, ctm, compile);
+            } else ok = field_load(&field, &arena, file, d, ctm);
             b->field = &field;
             if (ok && !b->under) ok = field_ends(&field, r) && region_close(r, &size);
         }
@@ -3300,7 +3317,7 @@ static bool last_source(Last *l, File *file, Brush *b, Obj d, Matrix ctm, Field 
     l->ctm = ctm;
     if (++l->uses < 3 || !l->simple) return false;
     if (l->type < 4) {
-        if (!l->field.type) l->simple = field_load(&l->field, &l->arena, file, d, ctm, true);
+        if (!l->field.type) l->simple = field_load(&l->field, &l->arena, file, d, ctm);
         *field = l->field;
         field->ctm = ctm;
         if (l->simple && invert(ctm, &field->inverse)) b->field = field;
@@ -3340,7 +3357,7 @@ static bool paint_shading(File *file, Target to, const Placed *op, Obj d, Matrix
             }
             if (ok && ready && b.field) field_ahead(&field, &arena, file_pool(file), &r);
             if (ok && ready) ok = brush_paint(file, &b);
-            else if (ok) ok = paint_source(file, &b, &r, d, ctm, pattern, NULL, true);
+            else if (ok) ok = paint_source(file, &b, &r, d, ctm, pattern, NULL);
         }
     }
     reset(&arena);
@@ -3360,141 +3377,109 @@ bool shade_window(File *file, BlendPixel *out, int w, int h, const Placed *op, O
 
 struct ShadeStrip {
     Region region;
-    Field field;
-    Arena arena;
+    Field field;  // of type 0 if there is nothing but the colour below
+    Obj of;
     float color[3];
-    bool under;
-    bool empty;
-    int threads;
-    Sweep *sweeps;
-    float (**rows)[4];
-    int *row_cap;
+    bool under, shared;  // shared: another one drops the field
 };
 
-void shade_strip_drop(ShadeStrip *ss)
+void shade_strip_drop(ShadeStrip *s)
 {
-    if (!ss) return;
-    if (ss->sweeps) {
-        for (int i = 0; i < ss->threads; ++i) sweep_drop(&ss->sweeps[i]);
-        mem_free(ss->sweeps);
-    }
-    if (ss->rows) {
-        for (int i = 0; i < ss->threads; ++i) mem_free(ss->rows[i]);
-        mem_free(ss->rows);
-    }
-    mem_free(ss->row_cap);
-    field_drop(&ss->field);
-    region_drop(&ss->region);
-    reset(&ss->arena);
-    mem_free(ss);
+    if (!s) return;
+    if (!s->shared) field_drop(&s->field);
+    region_drop(&s->region);
 }
 
-ShadeStrip *shade_strip_prepare(File *file, const Placed *op, Obj d, Matrix ctm, bool pattern, int w, int h)
+static bool strip_prepare(ShadeStrip *s, File *file, Arena *arena, const Placed *op, Obj d, Matrix ctm, bool pattern,
+                          int w, int h, const ShadeStrip *like)
 {
-    if (w <= 0 || h <= 0) return NULL;
-    double type = get(file, d, "ShadingType").num;
-    if (!(type == 1 || type == 2 || type == 3)) return NULL;
-    ShadeStrip *ss = mem_zero(1, sizeof *ss);
-    if (!ss) return NULL;
-    ss->region = (Region){.box = op->bounds};
-    Frame size = {.w = w, .h = h};
-    bool ok = region_clips(&ss->region, op, pattern) && region_bounds(file, &ss->region, d, ctm) &&
-              region_close(&ss->region, &size);
-    if (!ok) {
-        shade_strip_drop(ss);
-        return NULL;
-    }
-    if (ss->region.x0 >= ss->region.x1 || ss->region.y0 >= ss->region.y1) {
-        ss->empty = true;
-        return ss;
-    }
-    Obj back = pattern ? get(file, d, "Background") : (Obj){0};
+    const Frame size = {.w = w, .h = h};
+    const double type = get(file, d, "ShadingType").num;
+    const Obj back = pattern ? get(file, d, "Background") : (Obj){0};
+    Region *r = &s->region;
+    if (!(type == 1 || type == 2 || type == 3) || w <= 0 || h <= 0) return false;
+    r->box = op->bounds;
+    if (!region_clips(r, op, pattern) || !region_bounds(file, r, d, ctm) || !region_close(r, &size)) return false;
+    if (r->x0 >= r->x1 || r->y0 >= r->y1) return true;
     if (back.kind) {
         Tint t;
         double v[MAX_PARTS];
-        ok = tint_load(&t, &ss->arena, file, d, type == 1 ? 2 : 1) && number_list(file, back, v, t.parts) == t.parts;
+        if (!tint_load(&t, arena, file, d, type == 1 ? 2 : 1) || number_list(file, back, v, t.parts) != t.parts)
+            return false;
         t.fn = NULL;
-        ok = ok && tint_try(&t, v, ss->color);
-        ss->under = true;
+        if (!tint_try(&t, v, s->color)) return false;
+        s->under = true;
     }
-    if (ok && impossible(file, d, type, ctm)) {
-        if (!ss->under) {
-            ss->empty = true;
-            return ss;
-        }
-    } else if (ok) {
-        ok = field_load(&ss->field, &ss->arena, file, d, ctm, true);
-        if (ok && !ss->under) ok = field_ends(&ss->field, &ss->region) && region_close(&ss->region, &size);
+    if (impossible(file, d, type, ctm)) {
+        if (!s->under) r->x1 = r->x0;
+        return true;
     }
-    if (!ok) {
-        shade_strip_drop(ss);
-        return NULL;
-    }
-    if (ss->region.x0 >= ss->region.x1 || ss->region.y0 >= ss->region.y1) {
-        ss->empty = true;
-        return ss;
-    }
-    Pool *pool = file_pool(file);
-    if (ss->field.type) field_ahead(&ss->field, &ss->arena, pool, &ss->region);
-    ss->threads = pool ? pool_threads(pool) : 1;
-    if (ss->threads < 1) ss->threads = 1;
-    ss->sweeps = mem_zero((size_t)ss->threads, sizeof *ss->sweeps);
-    ss->rows = mem_zero((size_t)ss->threads, sizeof *ss->rows);
-    ss->row_cap = mem_zero((size_t)ss->threads, sizeof *ss->row_cap);
-    if (!ss->sweeps || !ss->rows || !ss->row_cap) {
-        shade_strip_drop(ss);
-        return NULL;
-    }
-    return ss;
+    s->shared = like && like->of.raw.data == d.raw.data && like->of.raw.len == d.raw.len && like->of.id == d.id &&
+                field_again(&s->field, &like->field, file, ctm);
+    if (!s->shared && !field_load(&s->field, arena, file, d, ctm)) return false;
+    if (!s->under && (!field_ends(&s->field, r) || !region_close(r, &size))) return false;
+    field_ahead(&s->field, arena, file_pool(file), r);
+    return true;
 }
 
-bool shade_strip_paint(ShadeStrip *ss, BlendPixel *out, int slot, int wx, int wy, int ww, int wh)
+// A page can have thousands of them at a time, each with the sides of all its clips. Few are left in a small box.
+static void keep_only(Buffer *b)
 {
-    memset(out, 0, (size_t)ww * (size_t)wh * sizeof *out);
-    if (!ss || ss->empty) return true;
-    if (slot < 0 || slot >= ss->threads) return false;
-    const Region *r = &ss->region;
-    int y0 = wy > r->y0 ? wy : r->y0;
-    int y1 = wy + wh < r->y1 ? wy + wh : r->y1;
-    int cx0 = wx > r->x0 ? wx : r->x0;
-    int cx1 = wx + ww < r->x1 ? wx + ww : r->x1;
-    if (y0 >= y1 || cx0 >= cx1) return true;
-    int span = cx1 - cx0;
-    if (ss->field.type && ss->row_cap[slot] < span) {
-        mem_free(ss->rows[slot]);
-        ss->rows[slot] = mem_new((size_t)span, sizeof *ss->rows[slot]);
-        ss->row_cap[slot] = ss->rows[slot] ? span : 0;
-        if (!ss->rows[slot]) return false;
+    Byte *p = b->len ? mem_resize(b->data, b->len, 1) : NULL;
+    if (!b->len) discard(b);
+    if (!p) return;
+    b->data = p;
+    b->cap = b->len;
+}
+
+ShadeStrip *shade_strip_prepare(File *file, Arena *arena, const Placed *op, Obj d, Matrix ctm, bool pattern, int w,
+                                int h, const ShadeStrip *last[LAST_SHADES])
+{
+    ShadeStrip *s = take(arena, 1, sizeof *s);
+    if (!s) return NULL;
+    *s = (ShadeStrip){.of = d};
+    const ShadeStrip **place = last + (uintptr_t)d.raw.data / 16 % LAST_SHADES;
+    if (strip_prepare(s, file, arena, op, d, ctm, pattern, w, h, *place)) {
+        if (s->field.type) *place = s;
+        keep_only(&s->region.sides);
+        keep_only(&s->region.level);
+        return s;
     }
-    Sweep *sw = &ss->sweeps[slot];
-    if (!sweep_begin(r, sw, y0)) return false;
-    int from_lo = cx0 - r->x0, to_hi = cx1 - r->x0;
-    const V4 under = {ss->color[0], ss->color[1], ss->color[2], 1};
-    for (int y = y0; y < y1; ++y) {
-        if (!sweep_row(r, sw, y)) return false;
-        const float *cover = sw->cover;
-        int from = from_lo, to = to_hi;
+    shade_strip_drop(s);
+    return NULL;
+}
+
+bool shade_strip_paint(const ShadeStrip *s, BlendPixel *out, int slot, int wx, int wy, int ww, int wh)
+{
+    const Region *r = &s->region;
+    const int x0 = wx > r->x0 ? wx : r->x0, x1 = wx + ww < r->x1 ? wx + ww : r->x1, y0 = wy > r->y0 ? wy : r->y0,
+              y1 = wy + wh < r->y1 ? wy + wh : r->y1;
+    const V4 under = {s->color[0], s->color[1], s->color[2], 1};
+    memset(out, 0, (size_t)ww * (size_t)wh * sizeof *out);
+    if (x0 >= x1 || y0 >= y1) return true;
+    Sweep sweep = {0};
+    float (*row)[4] = mem_new((size_t)(x1 - x0), sizeof *row);
+    bool ok = row && sweep_begin(r, &sweep, y0);
+    for (int y = y0; ok && y < y1 && (ok = sweep_row(r, &sweep, y)); ++y) {
+        const float *cover = sweep.cover - r->x0;
+        int from = x0 > r->x0 + sweep.from ? x0 : r->x0 + sweep.from, to = x1 < r->x0 + sweep.to ? x1 : r->x0 + sweep.to;
         while (from < to && !(cover[from] > 0)) ++from;
         while (from < to && !(cover[to - 1] > 0)) --to;
-        if (from == to) continue;
-        int px0 = r->x0 + from, px1 = r->x0 + to;
-        float (*srow)[4] = ss->field.type ? ss->rows[slot] : NULL;
-        if (srow && !field_row(&ss->field, slot, y, px0, px1, srow)) return false;
-        BlendPixel *dst = out + (size_t)(y - wy) * (size_t)ww + (size_t)(px0 - wx);
-        for (int i = 0; i < px1 - px0; ++i) {
-            float k = cover[from + i];
-            if (!(k > 0)) continue;
-            V4 v = {0};
-            if (srow) memcpy(&v, srow[i], sizeof v);
-            if (ss->under) {
-                v += under * (1 - v[3]);
-                v[3] = 1;
-            }
-            v *= k;
-            if (v[3] > 0) memcpy(dst + i, &v, sizeof *dst);
+        if (from >= to) continue;
+        if (!s->field.type) memset(row, 0, (size_t)(to - from) * sizeof *row);
+        else if (!(ok = field_row(&s->field, slot, y, from, to, cover + from, row))) break;
+        BlendPixel *line = out + (size_t)(y - wy) * (size_t)ww + (from - wx);
+        for (int i = 0; i < to - from; ++i) {
+            V4 v;
+            memcpy(&v, row[i], sizeof v);
+            if (s->under) v += under * (1 - v[3]);
+            v *= cover[from + i];
+            memcpy(line + i, &v, sizeof v);
         }
     }
-    return true;
+    sweep_drop(&sweep);
+    mem_free(row);
+    return ok;
 }
 
 // Path coordinates follow the current transform. The matrix of a pattern is
@@ -3523,7 +3508,7 @@ static bool soft_mask(File *file, Soft *s, Ink ink, Matrix base, int x0, int y0,
     const Program *p = ink.mask;
     if (ink.mask_options) return false;
     Matrix m = concat(base, concat(ink.mask_ctm, p->matrix));
-    if (!p->group || !matrix_ok(m) || !axial(m)) return false;
+    if (!p->group || p->knockout || !matrix_ok(m) || !axial(m)) return false;
     for (int i = 0; i < 256; ++i) s->lut[i] = (float)i / 255;
     Box box = intersect(mapped_box(m, p->box), (Box){0, 0, w, h});
     if (!nonempty(box)) return true;
@@ -3582,7 +3567,6 @@ static inline bool inside(Box b, double x, double y) { return x >= b.x0 && x < b
 // ---- Mixing the layers of a pixel ---------------------------------------
 
 typedef struct {
-    int id;
     Matrix ctm;
     Obj dict;
     Mesh mesh;
@@ -3795,10 +3779,10 @@ static int fabric_grid(Fabric *f, Spool *spool, File *file, Obj d, Matrix m)
 {
     if (!d.id || !matrix_ok(m) || !is_mesh(file, d)) return -1;
     for (int i = 0; i < f->ngrids; ++i)
-        if (d.id == f->grids[i].id && !memcmp(&m, &f->grids[i].ctm, sizeof m)) return i;
+        if (d.raw.data == f->grids[i].dict.raw.data && !memcmp(&m, &f->grids[i].ctm, sizeof m)) return i;
     if (f->ngrids == MAX_LAYERS) return -1;
     Grid *g = f->grids + f->ngrids;
-    *g = (Grid){.id = d.id, .ctm = m, .dict = d, .sheet = -1};
+    *g = (Grid){.ctm = m, .dict = d, .sheet = -1};
     if (f->nsheets < MAX_SHEETS && sheet_open(f->sheets + f->nsheets, spool + f->nsheets, file, d, m, f->to.w, f->to.h))
         g->sheet = f->nsheets++;
     return f->ngrids++;
@@ -4235,12 +4219,11 @@ __attribute__((constructor)) static void install(void) { profile_table = fitz_ta
 // small PDF file in memory, with streams decoded, which the reader of the
 // engine opens like any other file.
 //
-// Nothing may get lost here, since no other painter follows. If func.c
-// gives up on a function, gradient.c interprets it. If that has no value
-// either, or cannot read the function or the colour space, the file in memory
-// is written again with a table of colours that MuPDF has evaluated. Only a
-// shading that MuPDF cannot evaluate, or whose vertices or coordinates make no
-// sense, is an error, and one that the caller gets to see.
+// Nothing may get lost here, since no other painter follows. If the engine
+// cannot read the function or the colour space, or finds no value at a point,
+// the file in memory is written again with a table of colours that MuPDF has
+// evaluated. Only a shading that MuPDF cannot evaluate, or whose vertices or
+// coordinates make no sense, is an error, and one that the caller gets to see.
 
 typedef struct {
     fz_shade base;  // what MuPDF looks at: bbox and matrix
@@ -4249,8 +4232,8 @@ typedef struct {
     File *file;
     Obj dict;
     bool pattern;
-    enum { COMPILED, INTERPRETED, SAMPLED } way;  // how its function is evaluated
-    Field field;                                  // types 2 and 3, with their colours
+    bool sampled;  // its colours come from a table
+    Field field;   // types 2 and 3, with their colours
     Arena arena;
 } Shade;
 
@@ -4622,7 +4605,7 @@ static bool shade_open(fz_context *ctx, Shade *s)
     unsigned char *data;
     int pages;
     shade_close(ctx, s);
-    s->bytes = export_shading(ctx, s->origin, s->way == SAMPLED);
+    s->bytes = export_shading(ctx, s->origin, s->sampled);
     size_t n = fz_buffer_storage(ctx, s->bytes, &data);
     if (!crew) crew = pool_create();
     s->file = file_open((Bytes){data, n}, crew, &pages);
@@ -4633,7 +4616,7 @@ static bool shade_open(fz_context *ctx, Shade *s)
     bool ok = !box.kind || number_list(s->file, box, b, 4) == 4;
     // The colours of types 2 and 3 do not depend on the place, and a page can
     // paint one shading a thousand times.
-    if (type == 2 || type == 3) return ok && field_load(&s->field, &s->arena, s->file, s->dict, IDENTITY, true);
+    if (type == 2 || type == 3) return ok && field_load(&s->field, &s->arena, s->file, s->dict, IDENTITY);
     Tint t;
     Input in;
     if (type == 1) return ok && tint_load(&t, &s->arena, s->file, s->dict, 2);
@@ -4672,7 +4655,7 @@ fz_shade *pdf_load_shading(fz_context *ctx, pdf_document *doc, pdf_obj *dict)
             fz_report_error(ctx);
         }
         if (!ok) {
-            s->way = SAMPLED;
+            s->sampled = true;
             if (!shade_open(ctx, s)) fz_throw(ctx, FZ_ERROR_SYNTAX, "shading cannot be read");
         }
         pdf_store_item(ctx, dict, s, sizeof *s + fz_buffer_storage(ctx, s->bytes, NULL));
@@ -4699,13 +4682,13 @@ static bool paint_once(const Shade *s, Plane plane, fz_irect box, fz_matrix m)
     Region r = {.box = {0, 0, w, h}};
     Brush b = {.to = {.w = w, .h = h, .plane = plane}, .region = &r, .alpha = 1, .mode = NORMAL};
     bool ok = region_bounds(s->file, &r, s->dict, ctm) && region_close(&r, &(Frame){.w = w, .h = h});
-    if (ok && r.x0 < r.x1) ok = paint_source(s->file, &b, &r, s->dict, ctm, s->pattern, &s->field, s->way == COMPILED);
+    if (ok && r.x0 < r.x1) ok = paint_source(s->file, &b, &r, s->dict, ctm, s->pattern, &s->field);
     region_drop(&r);
     return ok;
 }
 
-// A function can turn out to have no value while its rows are painted. The
-// next way of evaluating it then starts on the same ground.
+// A function can turn out to have no value while its rows are painted. A
+// table of its colours then starts on the same ground.
 static void paint_window(fz_context *ctx, Shade *s, Plane plane, fz_irect box, fz_matrix m)
 {
     Matrix inverse;
@@ -4722,8 +4705,9 @@ static void paint_window(fz_context *ctx, Shade *s, Plane plane, fz_irect box, f
         for (size_t y = 0; y < rows; ++y) memcpy(ground + y * line, plane.at + (ptrdiff_t)y * plane.stride, line);
         while (!paint_once(s, plane, box, m)) {
             for (size_t y = 0; y < rows; ++y) memcpy(plane.at + (ptrdiff_t)y * plane.stride, ground + y * line, line);
-            if (s->way == SAMPLED) fz_throw(ctx, FZ_ERROR_FORMAT, "shading cannot be painted");
-            if (++s->way == SAMPLED && !shade_open(ctx, s)) fz_throw(ctx, FZ_ERROR_FORMAT, "shading cannot be read");
+            if (s->sampled) fz_throw(ctx, FZ_ERROR_FORMAT, "shading cannot be painted");
+            s->sampled = true;
+            if (!shade_open(ctx, s)) fz_throw(ctx, FZ_ERROR_FORMAT, "shading cannot be read");
         }
     }
     fz_always(ctx) fz_free(ctx, ground);

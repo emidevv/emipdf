@@ -32,14 +32,17 @@ bool image_cover(Pool *pool, const Placed *op, int x, int y, int w, int h, Byte 
 // null-initialized cache and release it before the source file changes.
 typedef struct PlaneCache PlaneCache;
 typedef struct ImagePlane ImagePlane;
-bool image_cached(File *file, Frame *im, const Placed *op, PlaneCache **cache);
+// The same picture on two pages of one size
+bool image_papers(File *file, Frame *im, Frame *other, const Placed *op, PlaneCache **cache);
 // Prepare an immutable decoded plane on the main thread for thread-safe
 // parallel strip rendering via image_draw_plane(). Never evicts prior entries.
 const ImagePlane *image_prepare_plane(File *file, const Placed *op, PlaneCache **cache, bool *opaque);
 bool image_draw_plane(Frame *im, const Placed *op, const ImagePlane *plane);
 void image_cache_drop(PlaneCache *cache);
 // Everything else that a picture can be, in fallback.c: other codecs, colour
-// spaces, masks and positions. Nothing is painted if it returns false.
-bool picture_layer(File *file, Frame *im, const Placed *op);
-// Like inline_samples, with filters, short names and named colour spaces.
-struct Samples *inline_picture(File *file, Arena *arena, Lexer *s, Obj resources);
+// spaces, masks and positions. Nothing is painted if it returns false. If there is another page of
+// the same size, it gets the same.
+bool picture_layer(File *file, Frame *im, Frame *other, const Placed *op);
+// Like inline_samples, with filters, short names and named colour spaces, and with other ones for
+// DeviceGray, DeviceRGB and DeviceCMYK where there are any.
+struct Samples *inline_picture(File *file, Arena *arena, Lexer *s, Obj resources, const Obj stead[3]);

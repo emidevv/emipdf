@@ -12,6 +12,7 @@ import zlib
 
 PAD = bytes.fromhex("28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A")
 RIGHTS = -44
+LOCKS = (1, 2, 40, ""), (2, 3, 128, ""), (4, 4, 128, "AESV2"), (5, 5, 256, "AESV3"), (5, 6, 256, "AESV3")
 
 
 def arc4(key, data):
@@ -94,19 +95,26 @@ def seal(key, data):
     return vector + aes(key, vector, data + bytes([n]) * n)
 
 
-def hard_hash(password, salt, revision):
-    k, i = hashlib.sha256(password + salt).digest(), 0
+def hard_hash(password, salt, revision, user=b""):
+    k, i = hashlib.sha256(password + salt + user).digest(), 0
     if revision == 5:
         return k
     while True:
-        e = aes(k[:16], k[16:32], (password + k) * 64)
+        e = aes(k[:16], k[16:32], (password + k + user) * 64)
         k = (hashlib.sha256, hashlib.sha384, hashlib.sha512)[sum(e[:16]) % 3](e).digest()
         i += 1
         if i >= 64 and e[-1] <= i - 32:
             return k[:32]
 
 
-def encrypt(pdf, version, revision, bits=40, method="", password=b""):
+def locked(records, fields):
+    """With a password that nobody knows, and which nothing needs."""
+    lock = f"<</Filter/Standard/V 4/R 4/Length 128/P {RIGHTS}/O<{'00' * 32}>/U<{'00' * 32}>{fields}>>"
+    n = len(records) + 1
+    return write(records + [(n, lock.encode())], b"/Encrypt %d 0 R/ID[<00><00>]" % n)
+
+
+def encrypt(pdf, version, revision, bits=40, method="", password=b"", of_owner=None):
     """The same file with every string and stream encrypted."""
     owner, name = hashlib.sha256(b"owner").digest(), b"0123456789abcdef"
     more = ""
@@ -114,9 +122,18 @@ def encrypt(pdf, version, revision, bits=40, method="", password=b""):
         key = hashlib.sha256(b"the key of the file").digest()
         user = hard_hash(password, b"checksum", revision) + b"checksum" + b"key salt"
         sealed = aes(hard_hash(password, b"key salt", revision), bytes(16), key)
-        more = f"/OE<{bytes(32).hex()}>/UE<{sealed.hex()}>/Perms<{bytes(16).hex()}>"
-        owner += bytes(16)
+        owner, twice = owner + bytes(16), bytes(32)
+        if of_owner is not None:
+            owner = hard_hash(of_owner, b"Checksum", revision, user) + b"Checksum" + b"Key salt"
+            twice = aes(hard_hash(of_owner, b"Key salt", revision, user), bytes(16), key)
+        more = f"/OE<{twice.hex()}>/UE<{sealed.hex()}>/Perms<{bytes(16).hex()}>"
     else:
+        if of_owner is not None:
+            key, owner = hashlib.md5((of_owner + PAD)[:32]).digest(), (password + PAD)[:32]
+            for _ in range(50 if revision > 2 else 0):
+                key = hashlib.md5(key).digest()
+            for i in range(20 if revision > 2 else 1):
+                owner = arc4(bytes(c ^ i for c in key[: bits // 8]), owner)
         text = (password + PAD)[:32] + owner + (RIGHTS & 0xFFFFFFFF).to_bytes(4, "little") + name
         key = hashlib.md5(text).digest()
         for _ in range(50 if revision > 2 else 0):
@@ -207,7 +224,7 @@ def cut_off(data):
 
 if __name__ == "__main__":
     folder = tempfile.TemporaryDirectory(prefix="damaged-")
-    draw = lambda pdf: render(folder.name, sys.argv[1], bytes(pdf), 96)
+    draw = lambda pdf, **more: render(folder.name, sys.argv[1], bytes(pdf), 96, **more)
     # The colours of the picture are in a string, so strings count as well.
     palette = bytes((i * 37 & 255) ^ i for i in range(48))
     picture = stream(
@@ -243,10 +260,16 @@ if __name__ == "__main__":
         "older object first": b"%PDF-1.7\n" + b"".join(b"%d 0 obj\n%s\nendobj\n" % r for r in older),
         "lines of two bytes": bare.replace(b" obj\n", b" obj\r\n").replace(b"\nendobj\n", b"\r\nendobj\r\n"),
         "garbage around": b"\0\1garbage 12 0 ob 99999999999 0 obj 3 0 objects\n" + bare + b"12 0 obj << /Kids [ (",
+        "trailers that never end": bare + b"trailer (\n" * 200000 + b"trailer <<(\n" * 100000,
         "object stream": packed(records, {1, 2, 3}),
         "ARC4, 40 bits": encrypt(good, 1, 2),
         "ARC4, 128 bits": encrypt(good, 2, 3, 128),
         "ARC4 as crypt filter": encrypt(good, 4, 4, 128, "V2"),
+        "ARC4 as crypt filter, 40 bits": encrypt(good, 4, 4, 40, "V2"),
+        "ARC4 of revision 2, 128 bits": encrypt(good, 2, 2, 128),
+        "a length in bytes": bytes(encrypt(good, 2, 3, 128)).replace(b"/Length 128/P ", b"/Length  16/P "),
+        "a wrong length": bytes(encrypt(good, 2, 3, 128)).replace(b"/Length 128/P ", b"/Length  40/P "),
+        "no length": bytes(encrypt(good, 2, 3, 128)).replace(b"/Length 128/P ", b"           /P "),
         "AES, 128 bits": encrypt(good, 4, 4, 128, "AESV2"),
         "AES, 256 bits, old hash": encrypt(good, 5, 5, 256, "AESV3"),
         "AES, 256 bits": encrypt(good, 5, 6, 256, "AESV3"),
@@ -275,27 +298,37 @@ if __name__ == "__main__":
             "/XObject << /I 4 0 R >>",
             pack=lambda data: stream(cut_off(data.encode()), "/Filter /FlateDecode", compress=False),
         ),
-        "only attachments encrypted": write(
-            records
-            + [
-                (
-                    len(records) + 1,
-                    (
-                        f"<</Filter/Standard/V 4/R 4/Length 128/P {RIGHTS}/O<{'00' * 32}>/U<{'00' * 32}>/StmF/Identity/StrF/Identity"
-                        "/EFF/StdCF/CF<</StdCF<</CFM/AESV2/AuthEvent/EFOpen/Length 16>>>>>>"
-                    ).encode(),
+        "only attachments encrypted": locked(
+            records, "/StmF/Identity/StrF/Identity/EFF/StdCF/CF<</StdCF<</CFM/AESV2/AuthEvent/EFOpen/Length 16>>>>"
+        ),
+        "ciphers without a method": locked(
+            objects(
+                document(
+                    code,
+                    [picture],
+                    "/XObject << /I 4 0 R >>",
+                    pack=lambda data: stream(data).replace(
+                        b"/Filter /FlateDecode",
+                        b"/Filter [/Crypt /FlateDecode] /DecodeParms [<< /Name /Own >> null]",
+                    ),
                 )
-            ],
-            b"/Encrypt %d 0 R/ID[<00><00>]" % (len(records) + 1),
+            ),
+            "/StmF/StdCF/StrF/StdCF/CF<</StdCF<</AuthEvent/DocOpen>>/Own<<>>>>",
         ),
     }
+    for v, r, bits, method in LOCKS:
+        same[f"no password of the owner, revision {r}"] = encrypt(good, v, r, bits, method, b"secret", b"")
+    same["a count too high"] = bare.replace(b"/Count 1", b"/Count 2")
+    same["another type of catalog"] = good.replace(b"/Type /Catalog", b"/Type /Catalox")
     for title, pdf in same.items():
         got = draw(pdf)
         assert got == want, (title, "refused" if got is None else "drawn differently")
+    # A part of a file that never arrived.
+    for place, size in ((9, 3), (bare.index(b"4 0 obj"), 260), (len(bare), 3)):
+        assert draw(bare, hole=(place, size << 20)) == want, (place, size, "MB are missing")
     refused = {
-        "no such page": bare.replace(b"/Count 1", b"/Count 2"),
         "tree in a circle": bare.replace(b"/Kids [3 0 R]", b"/Kids [2 0 R]"),
-        "no catalog": bare.replace(b"/Type /Catalog", b"/Type /Catalox"),
+        "no pages": bare.replace(b"/Pages 2 0 R", b"/Pages 9 0 R"),
         "a damaged object stream": re.sub(
             rb"(?s)(/ObjStm.*?stream\n..)....", rb"\1\0\0\0\0", packed(records, {1, 2, 3})
         ),
@@ -310,16 +343,7 @@ if __name__ == "__main__":
             128,
             "AESV2",
         ),
-        **{
-            f"a password for version {v}": encrypt(good, v, r, bits, method, b"secret")
-            for v, r, bits, method in (
-                (1, 2, 40, ""),
-                (2, 3, 128, ""),
-                (4, 4, 128, "AESV2"),
-                (5, 5, 256, "AESV3"),
-                (5, 6, 256, "AESV3"),
-            )
-        },
+        **{f"a password for version {v}": encrypt(good, v, r, bits, method, b"secret") for v, r, bits, method in LOCKS},
     }
     for title, pdf in refused.items():
         assert draw(pdf) is None, (title, "should be refused")

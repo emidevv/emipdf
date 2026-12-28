@@ -112,6 +112,7 @@ typedef struct {
     RGBA *phases;
     CellStencil *stencil;
     int nx, ny;
+    Frame whole[2];  // what a pixel shows that lies all inside, on white and, if that can matter, on black paper
 } JobData;
 
 // Limit actual scan work before a difficult cell can monopolize the
@@ -760,6 +761,7 @@ static Tile *build(Library *lib, const Program *p)
            ky = bh > p->dy ? ceil((bh - 1e-9 * p->dy) / p->dy) : 1;
     int marks = 0;
     for (const Draw *d = p->first; d && marks < COPIES; d = d->next) ++marks;
+    if (!marks) kx = ky = 1;  // the box of an empty cell may be as large as it likes
     // Below this it is quick to look at each copy, whatever is in it.
     bool many = kx * ky > 64 && kx * ky * marks > COPIES;
     if (many && (bw < p->dx || bh < p->dy)) return NULL;
@@ -916,6 +918,12 @@ exact:
     return CLEAR;
 }
 
+// Whether two paints show the same pattern in the same place.
+static bool same_child(const Paint *p, const Paint *q)
+{
+    return q && p->child == q->child && !memcmp(&p->child_inv, &q->child_inv, sizeof p->child_inv);
+}
+
 // Point evaluation returning premultiplied RGBA (handles solid, transparent,
 // blend modes, clips, and nested patterns).
 static bool evaluate_point(const Tile *t, double u, double v, double scale, double mean_cut, RGBA *out, int *budget)
@@ -1026,6 +1034,8 @@ static bool evaluate_point(const Tile *t, double u, double v, double scale, doub
                 return true;
             }
             BlendPixel acc = {0, 0, 0, 0};
+            RGBA ch = {0};
+            const Paint *last = NULL;
             for (int s = sp - 1; s >= 0; --s) {
                 const Paint *p = t->paint + stack[s];
                 BlendPixel src;
@@ -1034,9 +1044,10 @@ static bool evaluate_point(const Tile *t, double u, double v, double scale, doub
                     src = (BlendPixel){(float)p->ink.r * a, (float)p->ink.g * a, (float)p->ink.b * a, a};
                 } else {
                     Point local = map(p->child_inv, x, y);
-                    RGBA ch = {0};
-                    if (!evaluate_point(p->child, local.x, local.y, scale * p->child_scale, mean_cut, &ch, budget))
+                    if (!same_child(p, last) &&
+                        !evaluate_point(p->child, local.x, local.y, scale * p->child_scale, mean_cut, &ch, budget))
                         return false;
+                    last = p;
                     float a = (float)p->alpha;
                     src = (BlendPixel){(float)ch.r * a, (float)ch.g * a, (float)ch.b * a, (float)ch.a * a};
                 }
@@ -1350,6 +1361,114 @@ static void prepare_tables(Pool *pool, Arena *arena, Tile *t, Basis b, double sc
 }
 #endif
 
+enum { MOST_LAYERS = 64 };
+
+static Basis child_basis(Matrix m, Basis b)
+{
+    return (Basis){m.a * b.a + m.c * b.b, m.b * b.a + m.d * b.b, m.a * b.c + m.c * b.d, m.b * b.c + m.d * b.d};
+}
+
+// The colour of a tile if it is the same all over a footprint.
+static bool even_tile(const Tile *t, double u, double v, Basis b, double scale, RGBA *out, int *budget)
+{
+    if (--*budget < 0 || !isfinite(scale)) return false;
+    if (fmax(t->dx, t->dy) * scale < 0.0625) {
+        *out = (RGBA){t->mean.r, t->mean.g, t->mean.b, t->alpha};
+        return true;
+    }
+    if (!(fabs(u) < 1e14 * t->dx && fabs(v) < 1e14 * t->dy)) return false;
+    double x = wrap(u, t->box.x0, t->box.x0 + t->dx, t->dx);
+    double y = wrap(v, t->box.y0, t->box.y0 + t->dy, t->dy);
+    double rx = fabs(b.a) + fabs(b.c), ry = fabs(b.b) + fabs(b.d);
+    Box q = {x - rx, y - ry, x + rx, y + ry};
+    RGBA sum = {0}, c = {0};
+    int k = t->n - 1;
+    if (!contains(t->box, q)) return false;
+    if (!t->has_trans && (k = uniform(t, q, x, y)) == BORDER) return false;
+    for (const Paint *last = NULL; k >= 0 && k != CLEAR && sum.a < 1 - 1e-9; --k) {
+        const Paint *p = t->paint + k;
+        if (paint_boundary(p, q)) return false;
+        if (!paint_hit(p, x, y)) continue;
+        if (p->mode != NORMAL) return false;
+        if (!p->child) c = (RGBA){p->ink.r, p->ink.g, p->ink.b, 1};
+        else if (!same_child(p, last)) {
+            Point at = map(p->child_inv, x, y);
+            if (!even_tile(p->child, at.x, at.y, child_basis(p->child_inv, b), scale * p->child_scale, &c, budget))
+                return false;
+        }
+        double w = (1 - sum.a) * p->alpha;
+        sum = (RGBA){sum.r + w * c.r, sum.g + w * c.g, sum.b + w * c.b, sum.a + w * c.a};
+        last = p->child ? p : NULL;
+        if (p->knocks_out_fill) --k;
+    }
+    *out = sum;
+    return true;
+}
+
+static bool integrate_tile(const Tile *t, double u, double v, Basis b, double scale, int depth, double area, RGBA *sum,
+                           int *budget);
+
+// Of paints on each other the average is that of their averages, unless the opacity of one
+// varies within the footprint and what lies below it varies as well. Zero: it does.
+static int average_stack(const Tile *t, const int *stack, int n, Point z, Basis b, double scale, int depth, RGBA *out,
+                         int *budget)
+{
+    RGBA part[MOST_LAYERS];
+    bool varies[MOST_LAYERS], below = false;
+    const Paint *last = NULL;
+    for (int s = n; s--;) {
+        const Paint *p = t->paint + stack[s];
+        varies[s] = false;
+        part[s] = (RGBA){p->ink.r, p->ink.g, p->ink.b, 1};
+        if (p->child && same_child(p, last)) {
+            varies[s] = varies[s + 1];
+            part[s] = part[s + 1];
+        } else if (p->child) {
+            Point at = map(p->child_inv, z.x, z.y);
+            varies[s] = !even_tile(p->child, at.x, at.y, child_basis(p->child_inv, b), scale * p->child_scale, part + s,
+                                   budget);
+        }
+        if ((p->mode != NORMAL && (varies[s] || below)) || (varies[s] && below && !p->child->solid)) return 0;
+        below |= varies[s];
+        last = p->child ? p : NULL;
+    }
+    BlendPixel sum = {0};
+    last = NULL;
+    for (int s = n; s--;) {
+        const Paint *p = t->paint + stack[s];
+        if (varies[s] && same_child(p, last)) part[s] = part[s + 1];
+        else if (varies[s]) {
+            Point at = map(p->child_inv, z.x, z.y);
+            part[s] = (RGBA){0};
+            if (!integrate_tile(p->child, at.x, at.y, child_basis(p->child_inv, b), scale * p->child_scale, depth, 1,
+                                part + s, budget))
+                return -1;
+        }
+        double a = p->alpha;
+        sum = blend_over(sum, (BlendPixel){part[s].r * a, part[s].g * a, part[s].b * a, part[s].a * a}, p->mode);
+        last = p->child ? p : NULL;
+    }
+    *out = (RGBA){sum.r, sum.g, sum.b, sum.a};
+    return 1;
+}
+
+// The paints over a footprint from the top down to the first that hides the others.
+// Negative: the edge of one crosses it.
+static int paints_over(const Tile *t, int top, Box q, double x, double y, int stack[MOST_LAYERS])
+{
+    int n = 0;
+    for (int i = top; i >= 0; --i) {
+        const Paint *p = t->paint + i;
+        if (paint_boundary(p, q)) return -1;
+        if (!paint_hit(p, x, y)) continue;
+        if (n == MOST_LAYERS) return -1;
+        stack[n++] = i;
+        if (p->alpha >= 1 && p->mode == NORMAL && (!p->child || p->child->solid)) break;
+        if (p->knocks_out_fill) --i;
+    }
+    return n;
+}
+
 // Unified exact/adaptive integrator for any tile (solid, non-solid, nested,
 // transparent or blended). Uses PeriodicCell Green's theorem wherever a leaf
 // or effectively-flat tile is reached, avoiding unnecessary deep subdivision.
@@ -1416,145 +1535,46 @@ static bool integrate_tile(const Tile *t, double u, double v, Basis b, double sc
             y + ry <= t->box.y0 + t->dy && !nonempty(intersect(q, t->box)))
             return true;
 
-        bool split = false;
-        if (!contains(t->box, q)) {
-            split = true;
-        } else if (!t->has_trans) {
-            int k = uniform(t, q, x, y);
-            if (k == BORDER) {
-                split = true;
-            } else if (k == CLEAR) {
-                return true;
-            } else {
-                const Paint *p = t->paint + k;
-                if (!p->child) {
-                    sum->r += area * p->ink.r;
-                    sum->g += area * p->ink.g;
-                    sum->b += area * p->ink.b;
-                    sum->a += area;
-                    return true;
-                }
-                Matrix m = p->child_inv;
-                Point cq = map(m, x, y);
-                Basis cb = {m.a * b.a + m.c * b.b, m.b * b.a + m.d * b.b, m.a * b.c + m.c * b.d, m.b * b.c + m.d * b.d};
-                if (p->child->solid) {
-                    t = p->child;
-                    u = cq.x;
-                    v = cq.y;
-                    b = cb;
-                    scale *= p->child_scale;
-                    continue;
-                }
-                // Non-solid child: check whether underlying paints below k are
-                // uniform and spatially constant over q.
-                int bk = -1;
-                for (int j = k - 1; j >= 0; --j) {
-                    if (paint_boundary(&t->paint[j], q)) {
-                        split = true;
-                        break;
-                    }
-                    if (paint_hit(&t->paint[j], x, y)) {
-                        bk = j;
-                        break;
-                    }
-                }
-                if (!split && bk >= 0 && t->paint[bk].child) split = true;
-                if (!split) {
-                    RGBA ch = {0};
-                    if (!integrate_tile(p->child, cq.x, cq.y, cb, scale * p->child_scale, depth, 1.0, &ch, budget))
-                        return false;
-                    double rem = 1.0 - ch.a;
-                    if (bk >= 0) {
-                        Color bg = t->paint[bk].ink;
-                        sum->r += area * (ch.r + rem * bg.r);
-                        sum->g += area * (ch.g + rem * bg.g);
-                        sum->b += area * (ch.b + rem * bg.b);
-                        sum->a += area;
-                    } else {
-                        sum->r += area * ch.r;
-                        sum->g += area * ch.g;
-                        sum->b += area * ch.b;
-                        sum->a += area * ch.a;
-                    }
-                    return true;
-                }
-            }
-        } else {
-            // Transparent / blended paints inside cell.
-            int stack[64];
-            int sp = 0;
-            for (int i = t->n - 1; i >= 0; --i) {
-                const Paint *p = t->paint + i;
-                if (paint_boundary(p, q)) {
-                    split = true;
-                    break;
-                }
-                if (!paint_hit(p, x, y)) continue;
-                if (sp >= 64) {
-                    split = true;
-                    break;
-                }
-                stack[sp++] = i;
-                if (p->alpha >= 1.0 && p->mode == NORMAL && (!p->child || p->child->solid)) break;
-                if (p->knocks_out_fill) --i;
-            }
-            if (!split) {
-                if (!sp) return true;
-                int child_count = 0;
-                for (int s = 0; s < sp; ++s)
-                    if (t->paint[stack[s]].child) ++child_count;
-                if (child_count == 0) {
-                    BlendPixel acc = {0, 0, 0, 0};
-                    for (int s = sp - 1; s >= 0; --s) {
-                        const Paint *p = t->paint + stack[s];
-                        float a = (float)p->alpha;
-                        BlendPixel src = {(float)p->ink.r * a, (float)p->ink.g * a, (float)p->ink.b * a, a};
-                        acc = blend_over(acc, src, p->mode);
-                    }
-                    sum->r += area * acc.r;
-                    sum->g += area * acc.g;
-                    sum->b += area * acc.b;
-                    sum->a += area * acc.a;
-                    return true;
-                }
-                const Paint *top = t->paint + stack[0];
-                if (child_count == 1 && top->child && top->mode == NORMAL) {
-                    BlendPixel bg = {0, 0, 0, 0};
-                    for (int s = sp - 1; s >= 1; --s) {
-                        const Paint *p = t->paint + stack[s];
-                        float a = (float)p->alpha;
-                        BlendPixel src = {(float)p->ink.r * a, (float)p->ink.g * a, (float)p->ink.b * a, a};
-                        bg = blend_over(bg, src, p->mode);
-                    }
-                    Matrix m = top->child_inv;
-                    Point cq = map(m, x, y);
-                    Basis cb = {m.a * b.a + m.c * b.b, m.b * b.a + m.d * b.b, m.a * b.c + m.c * b.d,
-                                m.b * b.c + m.d * b.d};
-                    RGBA ch = {0};
-                    if (!integrate_tile(top->child, cq.x, cq.y, cb, scale * top->child_scale, depth, 1.0, &ch, budget))
-                        return false;
-                    double ta = top->alpha;
-                    double sr = ch.r * ta, sg = ch.g * ta, sb = ch.b * ta, sa = ch.a * ta;
-                    double rem = 1.0 - sa;
-                    sum->r += area * (sr + rem * bg.r);
-                    sum->g += area * (sg + rem * bg.g);
-                    sum->b += area * (sb + rem * bg.b);
-                    sum->a += area * (sa + rem * bg.a);
-                    return true;
-                }
-                split = true;
-            }
-        }
-
-        if (split) {
-            Basis h = {b.a * 0.5, b.b * 0.5, b.c * 0.5, b.d * 0.5};
-            for (int j = -1; j <= 1; j += 2)
-                for (int i = -1; i <= 1; i += 2) {
-                    double nu = u + i * h.a + j * h.c, nv = v + i * h.b + j * h.d;
-                    if (!integrate_tile(t, nu, nv, h, scale, depth - 1, area * 0.25, sum, budget)) return false;
-                }
+        int k = !contains(t->box, q) ? BORDER : t->has_trans ? t->n - 1 : uniform(t, q, x, y);
+        if (k == CLEAR) return true;
+        if (k != BORDER && !t->has_trans && !t->paint[k].child) {
+            const Paint *p = t->paint + k;
+            sum->r += area * p->ink.r;
+            sum->g += area * p->ink.g;
+            sum->b += area * p->ink.b;
+            sum->a += area;
             return true;
         }
+        if (k != BORDER && !t->has_trans && t->paint[k].child->solid) {
+            const Paint *p = t->paint + k;
+            Point at = map(p->child_inv, x, y);
+            t = p->child;
+            u = at.x;
+            v = at.y;
+            b = child_basis(p->child_inv, b);
+            scale *= p->child_scale;
+            continue;
+        }
+        int stack[MOST_LAYERS], n = k == BORDER ? -1 : paints_over(t, k, q, x, y, stack);
+        if (!n) return true;
+        RGBA c;
+        int done = n < 0 ? 0 : average_stack(t, stack, n, (Point){x, y}, b, scale, depth, &c, budget);
+        if (done < 0) return false;
+        if (done) {
+            sum->r += area * c.r;
+            sum->g += area * c.g;
+            sum->b += area * c.b;
+            sum->a += area * c.a;
+            return true;
+        }
+
+        Basis h = {b.a * 0.5, b.b * 0.5, b.c * 0.5, b.d * 0.5};
+        for (int j = -1; j <= 1; j += 2)
+            for (int i = -1; i <= 1; i += 2) {
+                double nu = u + i * h.a + j * h.c, nv = v + i * h.b + j * h.d;
+                if (!integrate_tile(t, nu, nv, h, scale, depth - 1, area * 0.25, sum, budget)) return false;
+            }
+        return true;
     }
 }
 
@@ -3449,6 +3469,48 @@ static int pyramid_fill(Pool *pool, JobData *job, Library *lib)
     return result;
 }
 
+static void drop_whole(JobData *job)
+{
+    for (int i = 0; i < 2; ++i) mem_free(job->whole[i].data);
+    job->whole[0].data = job->whole[1].data = NULL;
+}
+
+// The quick painter of cells in cells knows upright edges and no opacity. Under any other outline it paints
+// the window that this lies in, so that only pixels at the edges are left to be integrated.
+static void paint_whole(Pool *pool, JobData *job, Library *lib)
+{
+    enum { MANY = 2048 };  // pixels
+    const int w = job->im->w, h = job->im->h;
+    const Box b = {floor(job->clip.x0), floor(job->clip.y0), ceil(job->clip.x1), ceil(job->clip.y1)};
+    if (!job->tile->has_child || (b.x1 - b.x0) * (b.y1 - b.y0) < MANY) return;
+    for (int i = 0; i < (job->tile->solid ? 1 : 2); ++i) {
+        Frame *paper = job->whole + i;
+        *paper = (Frame){.w = w, .h = h, .data = mem_new((size_t)w * h, 3)};
+        JobData all = *job;
+        all.im = paper;
+        all.layer = NULL;
+        all.path = (Region){.rect = true, .box = b};
+        all.clip = b;
+        all.nclips = 0;
+        all.outer_alpha = 1;
+        if (paper->data)
+            memset(paper->data + (size_t)b.y0 * w * 3, i ? 0 : 255, (size_t)(b.y1 - b.y0) * w * 3);
+        if (!paper->data || pyramid_fill(pool, &all, lib) <= 0) {
+            drop_whole(job);
+            return;
+        }
+    }
+}
+
+static inline RGBA whole_pixel(const JobData *job, size_t at)
+{
+    const Byte *w = job->whole[0].data + 3 * at, *k = job->whole[1].data;
+    if (!k) return (RGBA){w[0] / 255., w[1] / 255., w[2] / 255., 1};
+    k += 3 * at;
+    return (RGBA){k[0] / 255., k[1] / 255., k[2] / 255.,
+                  fmax(0, 1 - (w[0] - k[0] + w[1] - k[1] + w[2] - k[2]) / 765.)};
+}
+
 #endif
 
 static bool scan(void *ctx, int row, int slot)
@@ -3463,6 +3525,8 @@ static bool scan(void *ctx, int row, int slot)
     limit *= GRID;
 #endif
     double oa = job->outer_alpha;
+    enum { RUN = 32 };
+    int inner = 0, next = 0;  // where pixels known to be uncut end, and where to look for more of them
     for (int col = (int)floor(job->clip.x0); col < job->clip.x1; ++col) {
         if (edge_visits > limit) return false;
         Box b = {col, row, col + 1, row + 1};
@@ -3479,16 +3543,23 @@ static bool scan(void *ctx, int row, int slot)
             int kind = periodic_coverage(job->stencil, b);
             if (!kind) continue;
             partial = kind < 0;
+        } else if (col < inner) {
+            partial = false;
         } else {
-            partial = !contains(job->clip, b) || boundary(&job->path, b);
-            for (int i = 0; !partial && i < job->nclips; ++i)
-                if (boundary(&job->clips[i], b)) partial = true;
-            if (!partial && !outer_hit(job, col + 0.5, row + 0.5)) continue;
+            const bool run = col >= next && !outer_boundary(job, (Box){col, row, col + RUN, row + 1});
+            if (!run && col >= next) next = col + RUN / 4;
+            partial = !run && outer_boundary(job, b);
+            if (!partial && !outer_hit(job, col + 0.5, row + 0.5)) {
+                if (run) col += RUN - 1;
+                continue;
+            }
+            if (run) inner = col + RUN;
         }
         double tr, tg, tb, ta;
 #ifndef EMIPDF_NO_TILE_CACHE
-        if (job->phases && !partial) {
-            RGBA c = lookup_phase(job, map(job->transform, col + .5, row + .5));
+        if ((job->phases || job->whole[0].data) && !partial) {
+            RGBA c = job->phases ? lookup_phase(job, map(job->transform, col + .5, row + .5))
+                                 : whole_pixel(job, (size_t)row * im->w + col);
             tr = c.r;
             tg = c.g;
             tb = c.b;
@@ -4780,7 +4851,7 @@ bool tile_texture(Bytes data, int w, int h, Byte *rgb, Byte *alpha)
     FontCache *fonts = NULL;
     Library lib = {0};
     bool ok = count == 1 && file_page(file, 1, w, &page, &im) &&
-              interpret(&scene, file, &fonts, &page, NULL, true, true, false, (Painter){0});
+              interpret(&scene, file, &fonts, &page, NULL, AS_ONE, true, false, (Painter){0});
     if (ok) {
         Draw *d = scene.page.first;
         ok = d && d->kind == FILL && d->ink.pattern && filter_texture(&lib, d->ink.pattern, w, h, rgb, alpha);
@@ -5098,6 +5169,7 @@ static void sum_picture(Plane *q, float mean_x, float mean_y)
 static bool filter_picture(Pool *pool, struct Renderer *r, DrawCells draw, Frame *im, const Program *source,
                            Matrix world, Box clip, double opacity)
 {
+    if (source->mingles) return false;  // the cell does not look the same everywhere
     Matrix lattice = concat(world, (Matrix){source->dx, 0, 0, source->dy, source->box.x0, source->box.y0}), unit;
     double major = norm(lattice);
     if (!(major > 0 && major <= 384 && invert(lattice, &unit))) return false;
@@ -5472,7 +5544,13 @@ static bool draw_tile(Pool *pool, Frame *im, const Placed *op, BlendPixel *layer
             if (ok) {
             if (!job.nclips)
                 job.stencil = periodic_stencil(&lib.arena, job.clip, job.path.edges, job.path.count, job.path.even);
+#ifndef EMIPDF_NO_TILE_CACHE
+            if (!job.phases && !job.period) paint_whole(pool, &job, &lib);
+#endif
             ok = parallel(pool, (int)ceil(job.clip.y1) - (int)floor(job.clip.y0), scan, &job);
+#ifndef EMIPDF_NO_TILE_CACHE
+            drop_whole(&job);
+#endif
         }
     }
     reset(&lib.arena);

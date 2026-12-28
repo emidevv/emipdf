@@ -4,36 +4,9 @@
 // Half of the points lie on a grid, so that sides meet, overlap and cross in
 // one point, and level sides lie within rows. Some of these are not quite level:
 // rounding moved their ends by a few units in the last place.
-#include "gradient.h"
-#include "shade.h"
+#include "region.h"
 #include <stdio.h>
 #include <string.h>
-
-typedef struct {
-    double x, y, slope, end;
-    short id, sign;
-    int at;
-} Side;
-typedef struct {
-    Box box;
-    int x0, y0, x1, y1;
-    int outlines, n;
-    bool even[128];
-    Buffer sides, level;
-} Region;
-typedef struct {
-    Side *live, *row;
-    double *delta;
-    float *cover;
-    int *link, *group;
-    int n, next, level, y;
-} Sweep;
-bool region_outline(Region *r, Path path, Matrix m, bool even);
-bool region_close(Region *r, const Frame *im);
-void region_drop(Region *r);
-bool sweep_begin(const Region *r, Sweep *w, int y);
-bool sweep_row(const Region *r, Sweep *w, int y);
-void sweep_drop(Sweep *w);
 
 enum { SIZE = 24, SLICES = 512, MOST = 512 };
 static unsigned state = 1;

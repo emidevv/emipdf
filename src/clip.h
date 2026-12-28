@@ -2,19 +2,26 @@
 #pragma once
 #include "paint.h"
 
-// Validate and paint complete streams of nested covering fills or
-// axial rectangular clips. On rejection the caller can interpret afresh.
-bool clip_page(File *file, const Page *page, Frame *im);
-
 // Find the prefix of placed marks whose resources can be handled here.
-// The ordinary painter takes over at the first unsupported mark.
+// The ordinary painter takes over at the first unsupported mark. -n: n
+// boxes of which some are painted again at their place are left to it.
 int clip_run(const Placed *ops, int count);
 
 // Resolve the run on the existing frame, combining mark and clip
 // boundaries before pixel filtering. Return 1 on success, 0 to try
 // another painter with the frame unchanged, 2 if only the amount of work
-// speaks against this one, or -1 on rendering failure.
-int clip_sequence(Pool *pool, Frame *im, const Placed *ops, int count);
+// speaks against this one, or -1 on rendering failure. spare is what is
+// left of the work that a page may cost here beyond a share for each mark.
+// This run takes at most so much of it.
+enum { SPARE_WORK = 40000000, SOME_WORK = 2000000 };  // less than a second for one thread, and 40 ms
+int clip_sequence(Pool *pool, Frame *im, const Placed *ops, int count, int64_t *spare, int64_t most);
+// How many of the marks from a place on are painted from the front, where what is seen of a mark is what those after it
+// leave open: opaque ones, most of them in a few clips, that lie over each other nearly everywhere, or 0. What comes
+// before and after them is in no clip with them but boxes, as the edge of a clip must not be applied twice. So many
+// have been seen. The box is around them.
+int front_run(const Frame *im, const Placed *v, int from, int end, int *seen, Box *box);
+// Nothing has been painted if that was too much work.
+bool front_paint(Pool *pool, Frame *im, const Placed *ops, int count, Box box);
 
 // Compact disjoint translated clip groups for this list only. Complete
 // their pixels after the retained groups have been painted successfully.

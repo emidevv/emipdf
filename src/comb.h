@@ -30,7 +30,7 @@ typedef struct {
         Comb x, y;
     } mask;
     const uint64_t *inside;  // points of each pixel within the clip, or NULL
-    Byte *page;              // the first pixel
+    Byte *page[2];           // the first pixel, and that of another page that gets the same, or NULL
     ptrdiff_t across, down;  // from one pixel to the next one of a row and of a column
 } RowPicture;
 

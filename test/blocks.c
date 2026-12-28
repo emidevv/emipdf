@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Deflate streams with blocks of all kinds in a random order, whole and damaged, read in
-// every way that flate.h has and compared: test-blocks FIRST LAST are two seeds.
+// Deflate streams with blocks of all kinds in a random order, whole and damaged, alone and as the
+// passages of a text, read in every way that flate.h has and compared: test-blocks FIRST LAST
+// are two seeds.
 #include "flate.h"
 #include <stdio.h>
 #include <string.h>
@@ -229,13 +230,14 @@ static void flush(void)
     put(65535, 16);
 }
 
-// A stream of about this length. If it is flushed, it has neither a last block nor a checksum.
-static void write_stream(size_t want, int only, bool flushed)
+// A stream of about this length, for a text that is not shorter. If it is flushed, it has neither a last
+// block nor a checksum.
+static void write_stream(size_t want, size_t text, int only, bool flushed)
 {
     plain.len = coded.len = 0;
     put(0x78, 8);
     put(0x01, 8);
-    while (coded.len < want || plain.len < 40000) {
+    while (coded.len < want || plain.len < text) {
         const Style style = only < 0 ? (Style)below(STYLES) : (Style)only;
         const uint32_t size = !below(3)    ? between(1, 3000)
                               : !below(10) ? between(200000, 1700000)
@@ -292,34 +294,35 @@ typedef enum { START, FINE, LEND, WINDOW, FLOWS, WHOLE = FLOWS, APPEND, WAYS } W
 static const char *const ways[WAYS] = {"flate_start",  "flate_fine", "flate_lend",
                                        "flate_window", "flate",      "flate_append"};
 
-static bool read_flow(Bytes in, size_t limit, Pool *pool, Way way, Buffer *out)
+static bool read_flow(const Passage *in, int passages, size_t limit, Pool *pool, Way way, Buffer *out)
 {
-    int most = 1 << 30, n = 0;
-    FlateFlow *f = way == START  ? flate_start(&in, 1, limit, pool, &most)
-                   : way == FINE ? flate_fine(&in, 1, limit, pool, &most)
-                   : way == LEND ? flate_lend(in, limit, pool, &most)
-                                 : flate_window(in, limit, pool);
+    FlateFlow *f = way == START  ? flate_start(in, passages, limit, pool)
+                   : way == FINE ? flate_fine(in, passages, limit, pool)
+                   : way == LEND ? flate_lend(in, passages, limit, pool)
+                                 : flate_window(in->data, limit, pool);
     if (!f) return false;
     // Some memory is given back late.
     Buffer kept[6] = {{0}};
     bool ok = true;
-    for (Bytes part = {.len = 1}; ok && part.len; ++n) {
+    for (Bytes part = {.len = 1}; ok && part.len;) {
         Buffer *b = kept + below(6);
+        bool first = false;
         flate_recycle(f, b);
         if (way == WINDOW) ok = flate_borrow(f, &part, b);
         else {
-            ok = flate_next(f, b, NULL);
+            ok = flate_next(f, b, &first);
             part = bytes(b);
         }
+        if (ok && first && out->len) need(append(out, " ", 1, ALL));
         if (ok) need(append(out, part.data, part.len, ALL));
     }
     for (int i = 0; i < 6; ++i) flate_recycle(f, kept + i);
-    return flate_end(f) && ok && n <= most + 1;
+    return flate_end(f) && ok;
 }
 
 static bool read_way(Bytes in, size_t limit, Pool *pool, Way way, Buffer *out)
 {
-    if (way < FLOWS) return read_flow(in, limit, pool, way, out);
+    if (way < FLOWS) return read_flow(&(Passage){in, true}, 1, limit, pool, way, out);
     if (way == WHOLE) return flate(in, out, limit, pool);
     need(append(out, "front", 5, ALL));
     if (!flate_append(in, out, limit + 5, pool) || memcmp(out->data, "front", 5)) return false;
@@ -348,12 +351,61 @@ static int compare(Bytes in, const Buffer *want, bool right, Pool *pool, uint64_
     return wrong;
 }
 
+// Many passages, long and short, packed and plain, are one text with a blank between each two.
+static int run_text(uint64_t seed, Pool *pool)
+{
+    enum { MANY = 48 };
+    Passage in[MANY];
+    size_t at[MANY];
+    Buffer all = {0}, want = {0};
+    const int n = between(2, MANY), style = below(2) ? -1 : (int)below(NESTED);
+    for (int i = 0; i < n; ++i) {
+        const size_t length = !below(8) ? between(900, 3000) << 10 : below(3) ? between(1, 3000) : between(1, 300) << 10;
+        const bool packed = in[i].packed = below(4) > 0;
+        write_stream(packed ? length : 0, packed ? 1 : 2 * length, style, packed && !below(6));
+        const Bytes data = in[i].data = packed ? bytes(&coded) : bytes(&plain);
+        at[i] = all.len;
+        need(append(&all, data.data, data.len, ALL) && (!i || append(&want, " ", 1, ALL)) &&
+             append(&want, plain.data, plain.len, ALL));
+    }
+    for (int i = 0; i < n; ++i) in[i].data.data = all.data + at[i];
+    int wrong = 0;
+    for (int round = 0; round < 3; ++round) {
+        size_t limit = want.len;
+        bool right = pool_threads(pool) > 1;
+        if (round == 1) limit -= (size_t)n;
+        if (round == 2) {
+            // Something in a packed one is wrong.
+            const Passage *hurt = in + below((uint32_t)n);
+            if (!hurt->packed) break;
+            all.data[(size_t)(hurt->data.data - all.data) + below((uint32_t)hurt->data.len)] ^= (Byte)(1u << below(8));
+            Buffer out = {0};
+            right &= flate_send(hurt->data, gather, &out, ALL) && want.len >= out.len;
+            discard(&out);
+            if (right) break;  // it does not matter
+        }
+        for (int way = START; way < WINDOW; ++way) {
+            Buffer out = {0};
+            const bool ok = read_flow(in, n, limit, pool, way, &out), good = right && round != 1;
+            if (ok != good || (ok && (out.len != want.len || memcmp(out.data, want.data, out.len)))) {
+                printf("seed %llu: %s, %d passages, round %d: %s\n", (unsigned long long)seed, ways[way], n, round,
+                       ok ? good ? "other bytes" : "takes what is wrong" : "fails");
+                ++wrong;
+            }
+            discard(&out);
+        }
+    }
+    discard(&all);
+    discard(&want);
+    return wrong;
+}
+
 static int run(uint64_t seed, Pool *pool)
 {
     state = seed * UINT64_C(0x9e3779b97f4a7c15) + 1;
     for (int i = 0; i < 5; ++i) any();
     const bool flushed = !below(6);
-    write_stream((size_t)between(600, below(4) ? 2500 : 9000) << 10, below(3) ? -1 : (int)below(NESTED), flushed);
+    write_stream((size_t)between(600, below(4) ? 2500 : 9000) << 10, 40000, below(3) ? -1 : (int)below(NESTED), flushed);
     if (!flushed && !below(3))
         for (int i = below(40); i > 0; --i) put(below(2) ? '\n' : between(1, 254), 8);  // something behind the end
     int wrong = 0;
@@ -378,7 +430,7 @@ int main(int argc, char **argv)
     const uint64_t last = argc > 2 ? strtoull(argv[2], NULL, 10) : first;
     Pool *pool = pool_create();
     int wrong = 0;
-    for (uint64_t seed = first; seed <= last; ++seed) wrong += run(seed, pool);
+    for (uint64_t seed = first; seed <= last; ++seed) wrong += run(seed, pool) + run_text(seed, pool);
     pool_drop(pool);
     discard(&plain);
     discard(&coded);

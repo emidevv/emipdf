@@ -38,7 +38,52 @@ def check(work, binary):
     a = draw(".5 0 0 .5 0 0 cm 4 4 m 84 10 l 10 82 l h W n 2 0 0 2 0 0 cm 1 0 0 rg 4 5 28 35 re f")
     b = draw("4 5 28 35 re W n 1 0 0 rg 2 2 m 42 5 l 5 41 l h f")
     assert a == b
+    count += boxes(work, binary) + mosaics(work, binary)
     print(count + 1, "clip intersections with parity, CTM changes, patterns and alpha passed")
+
+
+def boxes(work, binary):
+    """A box in nothing but boxes takes all pixels that it touches, whatever is painted before and behind it."""
+    from pdfwriter import stream
+
+    curve, dot = "4 4 m 53 5 41 68 20 40 c 2 14 l h f ", "40 4 2 2 re f "
+    outer = "q 2.2 2.2 43.1 43.3 re W n "
+    states = "/ExtGState << /G << /ca .6 >> /M << /BM /Multiply >> >>"
+    ways = ["q %s Q", "q %s 0 0 1 rg 14 0 8 48 re f Q"]
+    ways += [outer + "%s Q", outer + dot + "%s Q", outer + dot + "Q " + outer + "%s Q"]
+    ways += [outer + state + "%s Q" for state in ("/G gs ", "/M gs ", dot + "/G gs ")]
+    ways += [outer + dot + "/F Do Q", outer + dot + "/G gs /F Do Q", outer + "/F Do 0 0 1 rg /F Do Q"]
+    for way in ways:
+        pictures = []
+        for box in "9.3 8.2 29.75 29.8", "9 8 30 30":
+            x, y, right, top = map(float, box.split())
+            behind = "%g %g %g %g re W n 1 0 0 rg " % (x, y, right - x, top - y) + curve
+            form = stream(curve, "/Type /XObject /Subtype /Form /BBox [%s] /Resources << >>" % box)
+            code = "0 .5 .25 rg 0 0 48 48 re f 1 0 0 rg " + (way % behind if "%s" in way else way)
+            pdf = document(code, [form], states + " /XObject << /F 4 0 R >>", size=(48, 48))
+            pictures.append(render(work, binary, pdf, 96)[2])
+        assert max(abs(x - y) for x, y in zip(*pictures)) <= 1, way
+    return len(ways)
+
+
+def mosaics(work, binary):
+    """Boxes that touch and cut larger paint leave no seam, however many they are."""
+    from pdfwriter import stream
+
+    ink, side = (0, 0, 255), 131
+    form = stream("-1 -1 3 3 re f", "/Type /XObject /Subtype /Form /BBox [0 0 1 1]")
+    inner = stream("0 0 1 1 re W n -1 -1 3 3 re f", "/Type /XObject /Subtype /Form /BBox [-1 -1 2 2]")
+    ways = ["{x:.4f} {y:.4f} {w} {w} re W n 0 0 96 96 re f", "{w} 0 0 {w} {x:.4f} {y:.4f} cm /F Do"]
+    for n in 9, 60:
+        for way in *ways, ways[1].replace("F", "G"):
+            places = [(3 + i % n * 90 / n, 3 + i // n * 90 / n) for i in range(n * n)]
+            code = "0 0 1 rg " + "\n".join("q " + way.format(x=x, y=y, w=90 / n) + " Q" for x, y in places)
+            pdf = document(code, [form, inner], "/XObject << /F 4 0 R /G 5 0 R >>", (96, 96))
+            picture = render(work, binary, pdf, side)
+            assert picture, (way, n)
+            rows = [picture[2][3 * (side * y + 5) : 3 * (side * y + side - 5)] for y in range(5, side - 5)]
+            assert set(rows) == {bytes(ink) * (side - 10)}, (way, n)
+    return 6
 
 
 def stacks(depth):

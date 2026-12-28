@@ -6,6 +6,7 @@
 // Normalized high-precision decoded image plane (top-down).
 // rgb: w * h * 3 uint16_t values in [0, 65535] (unassociated RGB; NULL if stencil or empty).
 // alpha: NULL if everywhere opaque (65535), else w * h uint16_t in [0, 65535].
+typedef struct SmallCopies SmallCopies;
 typedef struct {
     int w, h;
     bool stencil;
@@ -19,17 +20,33 @@ typedef struct {
     Byte *bits;
     size_t stride;
     uint16_t two[2][4];
+    SmallCopies *copies;  // with fewer samples, or NULL
 } DecodedImage;
+
+// Copies of a picture that is drawn more than once, for where it is small. They are made when
+// one is needed, by any thread, and go with the picture.
+typedef struct SmallCopy {
+    struct SmallCopy *next;
+    size_t bytes;
+    DecodedImage img;
+} SmallCopy;
+struct SmallCopies {
+    _Atomic(SmallCopy *) first;
+    _Atomic size_t read;  // samples, for want of a copy
+};
+extern _Atomic size_t copied_bytes;  // in all copies that are kept
 
 // Soft mask or explicit ImageMask plane of any size (top-down). Samples
 // of one bit stay packed in the same way, with the opacity of a zero and of a
 // one. One of the two is nothing.
 typedef struct {
     int w, h;
+    bool interpolate;
     uint16_t *alpha;
     Byte *bits;
     size_t stride;
     uint16_t two[2];
+    SmallCopies *copies;
 } DecodedMask;
 
 static inline uint16_t mask_sample(const DecodedMask *m, size_t x, size_t y)
@@ -40,6 +57,7 @@ void codec_forget(const File *file);
 
 void decoded_image_free(DecodedImage *img);
 void decoded_mask_free(DecodedMask *mask);
+void allow_copies(DecodedImage *img, DecodedMask *mask);
 
 // Decode a PDF Image XObject (including all filter chains, 1/2/4/8/16-bit
 // TIFF/PNG predictors, JPEG with standard 8x8 IDCT + fancy upsampling,
@@ -48,6 +66,12 @@ void decoded_mask_free(DecodedMask *mask);
 // On success returns true; if img->empty is set, nothing is painted.
 bool load_decoded_image(File *file, Obj resource, DecodedImage *img, DecodedMask *mask);
 bool load_decoded_image_direct(File *file, Obj resource, DecodedImage *img, DecodedMask *mask);
+// Whether a picture with so many bits for each sample can be decoded as a whole.
+bool codec_takes(size_t w, size_t h, size_t bits);
+// Whether a CCITTFaxDecode filter with these parameters is one of group 4, for t6_give().
+bool codec_group_4(File *file, Obj params, int w, int h, bool *aligned, bool *black);
+// A mask by itself: a stencil, or a picture of grays. Nothing if it hides nothing.
+bool load_mask(File *file, Obj mask, DecodedMask *out);
 // The two halves of a picture with an ordinary soft mask of eight bits: its
 // colours, and how much of each place is seen, a byte per sample. The mask is
 // nothing if it hides nothing. False if the mask has something special.
@@ -95,11 +119,17 @@ IccNative *codec_icc_acquire(File *f, Obj cs_obj, int *out_n);
 void codec_icc_release(IccNative *nat);
 void codec_icc_apply_u8_inplace(const IccNative *nat, Byte *buf, int count);
 
-// Load an Indexed color space palette (with optional Decode applied) into
-// 16-bit and 8-bit RGB tables. Sets *all_u8 = true when every entry is an
-// exact 8-bit multiple (q == b * 257).
-bool codec_indexed_palette(File *f, Obj cs_obj, int bpc, Obj decode_obj, uint16_t pal16[256][3], Byte pal8[256][3],
-                           bool *all_u8);
+// The colours of all samples of one component of up to eight bits, and the same as bytes. exact: these are enough.
+bool codec_palette(File *f, Obj space, int bits, Obj decode, uint16_t deep[256][3], Byte color[256][3], bool *exact);
+
+// Colours of n components in a space that has no quick way, for a picture that is read in rows. Each is reckoned
+// once: those of samples of eight bits and up to three components themselves, others only if they may be rough, on a
+// grid, and linear between its nodes. The samples have 8 or 16 bits; smaller ones go up to 255 too. All threads may
+// use a grid.
+typedef struct ColorGrid ColorGrid;
+ColorGrid *codec_grid_open(File *f, Obj space, int bits, Obj decode, bool rough, int *n);
+void codec_grid_close(ColorGrid *g);
+void codec_grid_row(const ColorGrid *g, const void *samples, bool deep, int count, uint16_t *rgb);
 
 // Convert one row of interleaved 8-bit DeviceCMYK to interleaved 8-bit RGB
 // (with optional per-channel 8-bit Decode LUT).

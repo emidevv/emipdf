@@ -48,6 +48,34 @@ typedef struct {
 void cells_lines(Cells *c, const Line *v, const float *turns, int n, Point origin, Box box, bool beyond,
                  const Color *color, double alpha);
 
+// How much of each pixel a mark covers in some rows, for those who mix the colours themselves. A row has runs of
+// whole blocks of pixels. Between them there is nothing, and of the full ones no shares are written down.
+enum { BLOCK = 8 };
+typedef struct {
+    int from, to;
+    bool full;
+} Run;
+typedef struct Cover {
+    float *share;   // for each pixel, rows of stride: all 0 before and after
+    Run *run;       // of all rows, one after the other
+    int *end;       // the end of those of each row
+    Run *part;      // blocks that edges come to in some row, and marks for them
+    Byte *touched;
+    int stride, w, h;
+    size_t floats, runs;
+    int rows;
+} Cover;
+// Room for a window of so many pixels, whole blocks in a row, without anything in it.
+bool cover_begin(Cover *c, int w, int h);
+void cover_lines(Cover *c, const Line *v, const float *turns, int n, Point origin, Box box, bool beyond, int x, int y);
+void cover_box(Cover *c, Box box, int x, int y);
+// Shares that somebody else has written, for all pixels.
+void cover_rows(Cover *c);
+// The same with 64 samples of each pixel, in rows of whole blocks.
+void cover_samples(Cover *c, const uint64_t *bits);
+void cover_end(Cover *c);
+void cover_free(Cover *c);
+
 // Filled glyphs that follow each other under one rectangular clip are a single
 // mark, LETTERS, in the space of its program: an outline, a place and a hand for
 // each, that is how it is written. An outline that is not settled has no stamp.
@@ -79,5 +107,9 @@ bool letters_bin(Arena *arena, const Placed *op, Box clip, int stripe, Box *box,
 // Whether one of them comes within a pixel of this box.
 bool letters_touch(const Placed *op, Box box);
 bool cells_letter_bins(Cells *c, const Placed *op, Box clip, const LetterBins *bins, int stripe_idx);
-// The same as ordinary fills, for painters that know nothing else.
-bool letters_apart(Arena *arena, Program *p);
+// The same as ordinary fills, for painters that know nothing else. Without all of them, groups with
+// very many letters keep these.
+Draw *letter_fill(Arena *arena, const Draw *letters, const Written *w);
+bool letters_apart(Arena *arena, Program *p, bool all);
+// Only those of the forms, patterns and masks that its marks are drawn with.
+bool letters_within(Arena *arena, const Program *p, bool all);

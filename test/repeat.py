@@ -503,6 +503,36 @@ def band_integral(start, dx, dy, period, width):
     ) / (dx * dy)
 
 
+def doubled(work, binary):
+    """A pattern painted twice with half of its ink covers like one painted once with three quarters.
+    Forty patterns that each paint the next one twice do not take 2^40 steps."""
+    size = (120, 120)
+    inks = "/ExtGState << /Half << /ca .5 >> /Most << /ca .75 >> >>"
+    whole = "0 0 120 120 re f"
+
+    def tile(code, scale, child=""):
+        return pattern("10 10", (10, 10), code, f"{scale} 0 0 {scale} 1 2", f"{inks} {child}")
+
+    child = "/Pattern << /P 5 0 R >>"
+    for scale in (0.3, 0.9, 2.3, 6):
+        leaf = tile("1 0 0 rg 0 0 5 6 re f 0 0 1 rg 5 5 4 5 re f", 0.41 * scale)
+        pages = []
+        for code in ("/Half gs 0 0 9 8 re f 0 0 9 8 re f", "/Most gs 0 0 9 8 re f"):
+            outer = tile("/Pattern cs /P scn " + code, scale, child)
+            pages.append(document("/Pattern cs /P scn " + whole, (outer, leaf), "/Pattern << /P 4 0 R >>", size))
+        twice, once = (render(work, binary, pdf, 331) for pdf in pages)
+        far = [abs(a - b) for a, b in zip(twice[2], once[2])]
+        assert max(far) <= 8 and sum(far) < len(far) / 2, scale
+    cells, share = [], 1
+    for k in range(39):
+        cells.append(tile("/Pattern cs /P scn /Half gs " + "0 0 10 10 re f " * 2, 1, f"/Pattern << /P {5 + k} 0 R >>"))
+        share = 1 - (1 - share / 2) ** 2
+    cells.append(tile("1 0 0 rg 0 0 10 10 re f", 1))
+    pdf = document("/Pattern cs /P scn " + whole, cells, "/Pattern << /P 4 0 R >>", size)
+    light = render(work, binary, pdf, 31)[2]
+    assert min(light[::3]) == 255 and max(abs(v - 255 * (1 - share)) for v in light[1::3] + light[2::3]) < 2, share
+
+
 def hatch_map(work, binary):
     """5,000 disjoint areas, alternating inks, phases, fills and strokes."""
     bases = [(1, 0, 0, 1), (0.8, 0.6, -0.6, 0.8), (0.6, -0.8, 0.8, 0.6), (-1, 0.35, 0.4, 0.7)]
@@ -601,6 +631,7 @@ if __name__ == "__main__":
         picture_cells(Path(work), sys.argv[1], vertical=True)
         blended_patterns(Path(work), sys.argv[1])
         nested_check(Path(work), sys.argv[1])
+        doubled(Path(work), sys.argv[1])
         stencil_colours(Path(work), sys.argv[1])
         dense_check(Path(work), sys.argv[1])
         occluded(Path(work), sys.argv[1])

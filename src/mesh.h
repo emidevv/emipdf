@@ -15,8 +15,11 @@ bool shade_pattern(File *file, Frame *im, const Placed *op);
 // as a pattern within the mark.
 bool shade_window(File *file, BlendPixel *out, int w, int h, const Placed *op, Obj shading, Matrix ctm, bool pattern);
 
-// Prepared type 1-3 shading for parallel strip compositing without touching File.
+// A shading of type 1 to 3 that threads can paint in parts, without the file. The arena has to live as long. Marks
+// often share a shading: what is loaded for one of them serves the others, too, until all are dropped together.
 typedef struct ShadeStrip ShadeStrip;
-ShadeStrip *shade_strip_prepare(File *file, const Placed *op, Obj shading, Matrix ctm, bool pattern, int w, int h);
-bool shade_strip_paint(ShadeStrip *ss, BlendPixel *out, int slot, int wx, int wy, int ww, int wh);
-void shade_strip_drop(ShadeStrip *ss);
+enum { LAST_SHADES = 16 };
+ShadeStrip *shade_strip_prepare(File *file, Arena *arena, const Placed *op, Obj shading, Matrix ctm, bool pattern,
+                                int w, int h, const ShadeStrip *last[LAST_SHADES]);
+bool shade_strip_paint(const ShadeStrip *s, BlendPixel *out, int slot, int wx, int wy, int ww, int wh);
+void shade_strip_drop(ShadeStrip *s);

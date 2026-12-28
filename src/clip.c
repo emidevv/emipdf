@@ -2,30 +2,18 @@
 #include "clip.h"
 #include "blend.h"
 #include "dash.h"
-#include "decimal.h"
-#include "flate.h"
 #include "mark.h"
+#include "points.h"
 #include "samples.h"
 #include "rect.h"
+#include "sheet.h"
 #include <limits.h>
 #include <string.h>
 
 // A clip may wrap an arbitrary sequence of vector paints. Keep the
 // boundaries in device space until after intersection and compositing.
 // The caller supplies no File*, so marks needing resource lookup stay with their respective renderers.
-enum { BAND = 16 };
-typedef struct {
-    double r, g, b, a;
-} Pixel;
-
-static bool covers_window(Box b, Box window)
-{
-    // Translating the MediaBox and cancelling that translation in the
-    // content can round a page edge inwards. Allow roundoff in device
-    // space only, independent of how large the PDF coordinates are.
-    const double eps = 1e-9;
-    return b.x0 <= window.x0 + eps && b.y0 <= window.y0 + eps && b.x1 >= window.x1 - eps && b.y1 >= window.y1 - eps;
-}
+enum { BAND = 16, MOST_SIDES = 1 << 23 };  // rows, and sides in a scene
 
 static bool covers(const Placed *op, Box window)
 {
@@ -34,22 +22,6 @@ static bool covers(const Placed *op, Box window)
     return d->kind == FILL && plain(d->ink) && d->clip && axial(op->ctm) && path_box(d->path, &b) &&
            contains(op->bounds, window) && covers_window(mapped_box(op->ctm, b), window);
 }
-
-// A stack consists of a uniform covering paint at each clip, possibly
-// followed by other vector marks. Only the part outside the next clip
-// can show through. When several stacks overlap, the outer shape of a
-// later stack hides all earlier marks inside it, even at subpixel edges.
-typedef struct Detail {
-    const Placed *op;
-    const Clip *root;
-    const struct Detail *previous;
-} Detail;
-typedef struct {
-    const Clip *clip;
-    Color ink;
-    const Detail *marks;
-    const Placed *first;
-} Coat;
 
 // General clips. Keep the actual boundary of a region, split at vertices
 // and edge crossings. At each height the intervals are disjoint. Clipping
@@ -75,15 +47,28 @@ typedef struct {
     Stream input[2];
     Crossing *v;
     int n, cap;
-    int64_t work;
+    int64_t work;           // that it may still do
+    _Atomic int64_t *more;  // where it gets more, if several of them share what may be done
 } Sweep;
 
-static bool append_side(Budget *budget, Outline *p, Side edge)
+// A sweep can be far too much work, so that it is counted. When it is stopped, more has been done than
+// was allowed for sure: LATITUDE is more than all threads together can have in hand.
+enum { PORTION = 1 << 11, LATITUDE = 1 << 18 };
+static bool spend(Sweep *s, int64_t work)
+{
+    if ((s->work -= work) >= 0) return true;
+    if (!s->more) return false;
+    const int64_t portion = PORTION - s->work;
+    s->work = PORTION;
+    return atomic_fetch_sub(s->more, portion) > -LATITUDE;
+}
+
+static bool push_side(Outline *p, Side edge)
 {
     if (p->n == p->cap) {
-        if (p->cap >= (1 << 22)) return false;
+        if (p->cap >= 1 << 22) return false;
         int cap = p->cap ? p->cap * 2 : 16;
-        Side *v = budget_resize(budget, p->v, (size_t)cap * sizeof *v);
+        Side *v = mem_resize(p->v, (size_t)cap, sizeof *v);
         if (!v) return false;
         p->cap = cap;
         p->v = v;
@@ -91,8 +76,6 @@ static bool append_side(Budget *budget, Outline *p, Side edge)
     p->v[p->n++] = edge;
     return true;
 }
-
-static bool push_side(Outline *p, Side edge) { return append_side(NULL, p, edge); }
 
 static int by_y(const void *p, const void *q)
 {
@@ -165,7 +148,7 @@ static bool slab(Sweep *s, double y, double *bottom)
                 break;
             }
             // A clip of very many sides that end above the mark takes time too.
-            if (--s->work < 0) return false;
+            if (!spend(s, 1)) return false;
             ++r->next;
             if (e->end <= y) continue;
             if (e->end < z) z = e->end;
@@ -181,7 +164,7 @@ static bool slab(Sweep *s, double y, double *bottom)
         }
     }
     s->n = n;
-    if ((s->work -= n + 1) < 0 || !(z > y)) return false;
+    if (!spend(s, n + 1) || !(z > y)) return false;
     Crossing *v = s->v;
     // Probe just inside the slab. This breaks ties consistently at
     // computed intersections that round back to the current ordinate.
@@ -198,7 +181,7 @@ static bool slab(Sweep *s, double y, double *bottom)
                 --j;
             } while (j && later(v[j - 1], key));
             v[j] = key;
-            if ((s->work -= i - j) < 0) return false;
+            if (!spend(s, i - j)) return false;
         }
     for (int i = 1; i < n; ++i) {
         double rate = v[i - 1].e->slope - v[i].e->slope;
@@ -270,52 +253,6 @@ static inline void boundary(Pixel *line, int w, double x0, double x1, double h, 
     change(line + x, c, h * (1 - prev));
 }
 
-typedef double Channels __attribute__((vector_size(32), aligned(8)));
-// A first difference is the difference of two neighboring premultiplied
-// colors, hence in [-1,1] after all sectors have contributed. Accumulate
-// modulo 4 with thirty fractional bits. The partial sums need no bound.
-typedef uint32_t Delta __attribute__((vector_size(16), aligned(4)));
-typedef int32_t SignedDelta __attribute__((vector_size(16), aligned(4)));
-
-static inline Delta pack_delta(Channels c)
-{
-    // The ink is already scaled by 2^30. Each tent's area
-    // and each difference of input colors has magnitude at most one.
-    Channels rounded = c + 0x1.8p52;
-    typedef uint64_t Bits __attribute__((vector_size(32)));
-    Bits bits;
-    memcpy(&bits, &rounded, sizeof bits);
-    return __builtin_convertvector(bits, Delta);
-}
-
-// The two coordinates have already been ordered and bounded by
-// the caller. The element after the last column holds its remainder.
-static inline void span(Delta *p, double lo, double hi, double h, const Channels *color)
-{
-    int i = (int)lo, j = (int)hi;
-    if (i == j) {
-        double f = .5 * (lo + hi) - i;
-        // Preserve the sum across the two columns, even near a tie.
-        Delta right = pack_delta(*color * (h * f));
-        p[0] += pack_delta(*color * h) - right;
-        p[1] += right;
-    } else {
-        double t = i + 1. - lo, u = hi - j;
-        double l = .5 * t * t, r = .5 * u * u;
-        Channels c = *color * (h / (hi - lo));
-        p[0] += pack_delta(c * l);
-        if (j == i + 1) {
-            p[1] += pack_delta(c * ((hi - lo) - l - r));
-        } else {
-            p[1] += pack_delta(c * (.5 + t - l));
-            Delta whole = pack_delta(c);
-            for (int x = 2; x < j - i; ++x) p[x] += whole;
-            p[j - i] += pack_delta(c * (.5 + u - r));
-        }
-        p[j - i + 1] += pack_delta(c * r);
-    }
-}
-
 typedef struct {
     Delta *pixels;
     Pixel ink;
@@ -360,18 +297,17 @@ static void paint_side(const Sheet *dst, const Side *e, double y, double z, int 
     }
 }
 
-static bool cut(Sweep *s, const Outline *parent, const Outline *path, int rule, Outline *out, const Sheet *prior,
-                double limit, Outline *removed)
+static bool cut(Sweep *s, const Outline *parent, const Outline *path, int rule, Outline *out, double limit,
+                Outline *removed)
 {
     out->n = 0;
-    bool subtract = prior || removed;
     if (removed) removed->n = 0;
-    if (!parent->n || (!path->n && !subtract)) return true;
+    if (!parent->n || (!path->n && !removed)) return true;
     s->n = 0;
     s->input[0] = (Stream){parent->v, 0, parent->n};
     s->input[1] = (Stream){path->v, 0, path->n};
-    double y = subtract ? parent->v->y : fmax(parent->v->y, path->v->y);
-    while (y < limit && (s->n || (s->input[0].next < parent->n && (subtract || s->input[1].next < path->n)))) {
+    double y = removed ? parent->v->y : fmax(parent->v->y, path->v->y);
+    while (y < limit && (s->n || (s->input[0].next < parent->n && (removed || s->input[1].next < path->n)))) {
         double z = limit;
         if (!slab(s, y, &z)) return false;
         int inside = 0, winding = 0;
@@ -383,13 +319,9 @@ static bool cut(Sweep *s, const Outline *parent, const Outline *path, int rule, 
             else winding += sign / 2;
             bool next = inside && (winding & rule);
             if (on != next && !save_side(out, a, y, z, next ? 1 : -1, 0)) return false;
-            if (subtract) {
+            if (removed) {
                 bool gone = inside && !next;
-                if (lost != gone) {
-                    int dir = gone ? 1 : -1;
-                    if (prior) paint_side(prior, a->e, y, z, dir);
-                    else if (!save_side(removed, a, y, z, dir, 1)) return false;
-                }
+                if (lost != gone && !save_side(removed, a, y, z, gone ? 1 : -1, 1)) return false;
                 lost = gone;
             }
             on = next;
@@ -554,18 +486,19 @@ typedef struct {
     const Linear *linear;
     const Group *group;
     Blend mode;
-    double left, right;
+    Box box;           // around its sides
+    const Side *side;  // sorted by y
+    int n, op;         // the place of the mark in the run
 } Material;
 typedef struct {
     Sweep sweep;
     Builder flat;
-    Outline raw, near, mark, scene;
+    Outline raw, near, mark;
     Material *ink;
-    Color *rgb;  // opaque boxes need no group, blend or tile bounds
     Group *last;
-    Arena groups;
-    bool composite, varying, translucent, boxes;
-    int count, cap;
+    Arena arena;  // for groups, shadings and the sides of all marks
+    bool composite, varying, translucent;
+    int count, cap, sides, op;
     const Clip **path;
     int path_cap;
     size_t calls;
@@ -581,6 +514,8 @@ typedef struct {
     Outline cache, temp;
     Box bounds;
     Matrix base;
+    bool curbed;  // by more than upright boxes
+    int boxes;    // so many clips from the outermost to the cached leaf are upright boxes
 } Scope;
 
 // An outline with one side on its left and one on its right at every height is
@@ -663,8 +598,19 @@ static bool clipped(Drawing *d, const Outline *parent, Box b, Path path, Matrix 
     const int inside = around(parent, all, &d->near);
     if (inside == -2) return false;
     if (!inside || (inside == 1 && two_chains(raw, out))) return true;
-    return cut(&d->sweep, &d->near, raw, even ? 1 : -1, out, NULL, b.y1, NULL);
+    return cut(&d->sweep, &d->near, raw, even ? 1 : -1, out, b.y1, NULL);
 }
+
+static bool box_clip(Drawing *d, const Outline *parent, Box b, Matrix m, Box box, Outline *out)
+{
+    Vertex v[4] = {
+        {{box.x0, box.y0}, MOVE}, {{box.x1, box.y0}, LINE}, {{box.x1, box.y1}, LINE}, {{box.x0, box.y1}, LINE}};
+    return clipped(d, parent, b, (Path){v, 4}, m, false, NULL, out);
+}
+
+// Whether there are only upright boxes around what lies in the clip that was resolved last. As everywhere, one more
+// box in these takes all pixels that it touches.
+static bool only_boxes(const Scope *s, const Clip *c) { return !s->curbed && (!c || s->boxes == c->depth); }
 
 static const Outline *resolve_clip(Drawing *d, Scope *scope, const Clip *leaf)
 {
@@ -685,10 +631,16 @@ static const Outline *resolve_clip(Drawing *d, Scope *scope, const Clip *leaf)
         c = c->parent;
     }
     const Outline *region = c ? &scope->cache : scope->root;
+    if (!c) scope->boxes = 0;
     while (n) {
         c = d->path[--n];
-        Matrix m = concat(scope->base, c->ctm);
-        if (!clipped(d, region, scope->bounds, c->path, m, c->even, NULL, &scope->temp)) return NULL;
+        const Matrix m = concat(scope->base, c->ctm);
+        Box b;
+        const bool whole = only_boxes(scope, c->parent) && matrix_ok(m) && axial(m) && path_box(c->path, &b);
+        if (!(whole ? box_clip(d, region, scope->bounds, IDENTITY, clip_area(m, b), &scope->temp)
+                    : clipped(d, region, scope->bounds, c->path, m, c->even, NULL, &scope->temp)))
+            return NULL;
+        scope->boxes += whole;
         Outline swap = scope->cache;
         scope->cache = scope->temp;
         scope->temp = swap;
@@ -705,16 +657,8 @@ static void release_scope(Scope *s)
     mem_free(s->temp.v);
 }
 
-static bool box_clip(Drawing *d, const Outline *parent, Box b, Matrix m, Box box, Outline *out)
+static bool record(Drawing *d, const Outline *r, Ink ink, const Group *group, const Linear *g)
 {
-    Vertex v[4] = {
-        {{box.x0, box.y0}, MOVE}, {{box.x1, box.y0}, LINE}, {{box.x1, box.y1}, LINE}, {{box.x0, box.y1}, LINE}};
-    return clipped(d, parent, b, (Path){v, 4}, m, false, NULL, out);
-}
-
-static bool record(Drawing *d, const Scope *scope, const Outline *r, Ink ink, const Linear *g)
-{
-    double alpha = ink.alpha;
     if (!r->n) return true;
     if (d->count == d->cap) {
         int cap = d->cap ? 2 * d->cap : 32;
@@ -723,24 +667,24 @@ static bool record(Drawing *d, const Scope *scope, const Outline *r, Ink ink, co
         d->cap = cap;
         d->ink = p;
     }
-    Color c = ink.color;
-    Pixel color = {c.r * alpha, c.g * alpha, c.b * alpha, alpha};
-    Material *paint = d->ink + d->count;
-    *paint = (Material){color, g, scope->group, ink.mode, INFINITY, -INFINITY};
+    d->sides += r->n;
+    if (d->sides > MOST_SIDES) d->sweep.work = -1;
+    Side *side = d->sides <= MOST_SIDES ? take(&d->arena, (size_t)r->n, sizeof *side) : NULL;
+    if (!side) return false;
+    memcpy(side, r->v, (size_t)r->n * sizeof *side);
+    Box b = {INFINITY, side->y, -INFINITY, -INFINITY};
+    for (Side *e = side; e < side + r->n; ++e) {
+        const double x = at_y(e, e->end);
+        e->tag = 2;  // wherever such an outline is cut out of another one, it is inside between two of them
+        b = (Box){fmin(b.x0, fmin(e->x, x)), b.y0, fmax(b.x1, fmax(e->x, x)), fmax(b.y1, e->end)};
+    }
+    const Color c = ink.color;
+    const double alpha = ink.alpha;
+    const Pixel color = {c.r * alpha, c.g * alpha, c.b * alpha, alpha};
     if (g) d->varying = true;
     if (alpha != 1) d->translucent = true;
-    if (g || scope->group || ink.mode != NORMAL) d->composite = true;
-    for (int i = 0; i < r->n; ++i) {
-        Side e = r->v[i];
-        double x = at_y(&e, e.end);
-        if (e.x < paint->left) paint->left = e.x;
-        if (x < paint->left) paint->left = x;
-        if (e.x > paint->right) paint->right = e.x;
-        if (x > paint->right) paint->right = x;
-        e.tag = d->count;
-        if (!push_side(&d->scene, e)) return false;
-    }
-    ++d->count;
+    if (g || group || ink.mode != NORMAL) d->composite = true;
+    d->ink[d->count++] = (Material){color, g, group, ink.mode, b, side, r->n, d->op};
     return true;
 }
 
@@ -806,7 +750,7 @@ static int trim(const Linear *g, const Point *p, int n, Point *q, int end, int d
 
 static bool shading(Drawing *d, const Scope *s, const Outline *r, const Draw *op, Matrix m)
 {
-    Linear *g = take(&d->groups, 1, sizeof *g);
+    Linear *g = take(&d->arena, 1, sizeof *g);
     if (!g || !linear_load(g, m, op->resource) || op->ink.mode != NORMAL) return false;
     Box b = s->bounds;
     Point rect[4] = {{b.x0, b.y0}, {b.x1, b.y0}, {b.x1, b.y1}, {b.x0, b.y1}};
@@ -816,7 +760,7 @@ static bool shading(Drawing *d, const Scope *s, const Outline *r, const Draw *op
         lo = fmin(lo, t);
         hi = fmax(hi, t);
     }
-    if (lo >= 0 && hi <= 1) return record(d, s, r, op->ink, g);
+    if (lo >= 0 && hi <= 1) return record(d, r, op->ink, s->group, g);
     for (int i = 0; i < 3; ++i) {
         if (i < 2 && !g->extend[i]) continue;
         Point mid[8], pts[12];
@@ -832,7 +776,7 @@ static bool shading(Drawing *d, const Scope *s, const Outline *r, const Draw *op
         Ink ink = op->ink;
         ink.color = i == 0 ? g->start : g->end;
         if (!clipped(d, r, b, (Path){v, n}, IDENTITY, false, NULL, &d->mark) ||
-            !record(d, s, &d->mark, ink, i == 2 ? g : NULL))
+            !record(d, &d->mark, ink, s->group, i == 2 ? g : NULL))
             return false;
     }
     return true;
@@ -840,7 +784,7 @@ static bool shading(Drawing *d, const Scope *s, const Outline *r, const Draw *op
 
 static bool local_image(const Samples *a)
 {
-    if (!a || a->keyed || a->w < 1 || a->h < 1 || (size_t)a->w * a->h > 16384 || (a->n != 1 && a->n != 3) ||
+    if (!a || a->keyed || a->interpolate || a->w < 1 || a->h < 1 || (size_t)a->w * a->h > 16384 || (a->n != 1 && a->n != 3) ||
         (a->bits != 1 && a->bits != 2 && a->bits != 4 && a->bits != 8) ||
         a->stride < (size_t)(a->w * a->n * a->bits + 7) / 8 || !a->raw.data || a->stride > a->raw.len / a->h)
         return false;
@@ -881,7 +825,8 @@ static bool image_marks(Drawing *d, const Scope *s, const Outline *r, const Draw
                     ink.color = a->n == 1 ? (Color){c[0], c[0], c[0]} : (Color){c[0], c[1], c[2]};
                 }
                 Box b = {(double)begin / a->w, 1 - (y + 1.) / a->h, (double)x / a->w, 1 - (double)y / a->h};
-                if (!box_clip(d, r, s->bounds, m, b, &d->mark) || !record(d, s, &d->mark, ink, NULL)) return false;
+                if (!box_clip(d, r, s->bounds, m, b, &d->mark) || !record(d, &d->mark, ink, s->group, NULL))
+                    return false;
             }
             prev = sample;
             begin = x;
@@ -904,18 +849,20 @@ static bool add_mark(Drawing *d, Scope *scope, const Draw *op, Matrix m, int dep
         const Program *p = op->child;
         if (depth >= 48 || !p || !p->complete) return false;
         if (!p->group && (!plain(op->ink) || op->stroke_alpha != 1)) return false;
-        Matrix base = concat(m, p->matrix);
+        const Matrix base = concat(m, p->matrix);
+        const bool whole = only_boxes(scope, op->clip) && matrix_ok(base) && axial(base);
         Outline window = {0};
-        Scope child = {.root = &window, .base = base, .bounds = scope->bounds, .group = scope->group};
+        Scope child = {.root = &window, .base = base, .bounds = scope->bounds, .group = scope->group, .curbed = !whole};
         Group *group = NULL;
         if (p->group) {
-            group = take(&d->groups, 1, sizeof *group);
+            group = take(&d->arena, 1, sizeof *group);
             if (!group) return false;
             *group = (Group){scope->group, d->last, 0, p->isolated, p->knockout, op->ink.alpha, op->ink.mode};
             d->last = group;
             child.group = group;
         }
-        bool ok = matrix_ok(base) && box_clip(d, r, child.bounds, base, p->box, &window);
+        bool ok = matrix_ok(base) && box_clip(d, r, child.bounds, whole ? IDENTITY : base,
+                                              whole ? clip_area(base, p->box) : p->box, &window);
         for (const Draw *o = p->first; ok && window.n && o; o = o->next)
             ok = add_mark(d, &child, o, concat(base, o->ctm), depth + 1);
         if (group) group->end = d->count;
@@ -934,23 +881,143 @@ static bool add_mark(Drawing *d, Scope *scope, const Draw *op, Matrix m, int dep
         if (!clipped(d, r, scope->bounds, op->path, m, op->even, pen, &d->mark)) return false;
         r = &d->mark;
     }
-    return record(d, scope, r, op->ink, NULL);
+    return record(d, r, op->ink, scope->group, NULL);
 }
 
-static bool place_marks(Drawing *d, const Placed *ops, int count)
+// ---- What can be seen ----
+// The page in small tiles. An opaque mark that covers one of them hides what lies below it there.
+enum { TILES = 64 };
+typedef struct {
+    int w, h, tile, bands;      // of the page, of a tile, and rows of tiles
+    _Atomic int (*top)[TILES];  // the highest mark that covers each tile
+    int (*known)[TILES];        // the same for the marks of earlier rounds
+} Cover;
+
+static bool cover_new(Cover *c, const Frame *im)
 {
-    int i = 0;
-    while (i < count) {
-        Box b = ops[i].bounds;
+    *c = (Cover){im->w, im->h, (im->w + TILES - 1) / TILES, (im->h + BAND - 1) / BAND, NULL, NULL};
+    c->top = mem_zero((size_t)c->bands, sizeof *c->top);
+    c->known = mem_new((size_t)c->bands, sizeof *c->known);
+    return c->top && c->known;
+}
+
+static void cover_known(Cover *c)
+{
+    for (int y = 0; y < c->bands; ++y)
+        for (int x = 0; x < TILES; ++x) c->known[y][x] = atomic_load(c->top[y] + x);
+}
+
+// Tiles from one on, those that have a part between two places, and those behind a place
+static inline uint64_t tiles_from(int k) { return k <= 0 ? UINT64_MAX : k < TILES ? UINT64_MAX << k : 0; }
+
+// The edges of the page are no part of a tile, even if they are rounded.
+static inline double in_tiles(const Cover *c, double x)
+{ return x <= 1e-9 ? -1 : x >= c->w - 1e-9 ? TILES : x / c->tile; }
+
+static inline uint64_t tiles_between(const Cover *c, double x, double z)
+{ return tiles_from((int)floor(in_tiles(c, x))) & ~tiles_from((int)floor(in_tiles(c, z)) + 1); }
+
+static inline uint64_t tiles_behind(const Cover *c, double x) { return tiles_from((int)ceil(in_tiles(c, x))); }
+
+// Sides begin and end at some height. Between them, two by two, the outline is level.
+static uint64_t level_tiles(const Cover *c, double *x, int n)
+{
+    uint64_t all = 0;
+    for (int i = 1; i < n; ++i)
+        for (int j = i; j && x[j - 1] > x[j]; --j) {
+            const double t = x[j];
+            x[j] = x[j - 1];
+            x[j - 1] = t;
+        }
+    for (int i = 0; i < n; i += 2) all |= tiles_between(c, x[i], i + 1 < n ? x[i + 1] : INFINITY);
+    return all;
+}
+
+// A mark covers a tile on its inner side that no part of its outline comes into.
+static void cover_tiles(Cover *c, const Material *m)
+{
+    enum { LIVE = 32 };
+    const Side *const end = m->side + m->n, *next = m->side, *live[LIVE];
+    double at[2 * LIVE], y = fmax(m->box.y0, 0);
+    int count = 0, band = (int)y / BAND;
+    uint64_t inside = 0, touched = 0;
+    while (y < c->h && (count || next < end)) {
+        int changes = 0, kept = 0;
+        for (int i = 0; i < count; ++i) {
+            if (live[i]->end > y) live[kept++] = live[i];
+            else at[changes++] = at_y(live[i], live[i]->end);
+        }
+        count = kept;
+        for (; next < end && next->y <= y; ++next) {
+            if (next->end <= y) continue;
+            if (count == LIVE) return;
+            live[count++] = next;
+            at[changes++] = next->x;
+        }
+        if (y > band * BAND) touched |= level_tiles(c, at, changes);
+        else
+            for (int i = 0; i < count; ++i) inside ^= tiles_behind(c, at_y(live[i], y));
+        const double limit = fmin((band + 1) * BAND, c->h);
+        double z = next < end ? fmin(limit, next->y) : limit;
+        for (int i = 0; i < count; ++i) z = fmin(z, live[i]->end);
+        for (int i = 0; i < count; ++i) {
+            const double a = at_y(live[i], y), b = at_y(live[i], z);
+            touched |= tiles_between(c, fmin(a, b), fmax(a, b));
+        }
+        y = z;
+        if (y < limit) continue;
+        for (uint64_t all = inside & ~touched; all; all &= all - 1) {
+            _Atomic int *top = c->top[band] + __builtin_ctzll(all);
+            int old = atomic_load(top);
+            while (old < m->op && !atomic_compare_exchange_weak(top, &old, m->op)) {}
+        }
+        inside = touched = 0;
+        ++band;
+    }
+}
+
+static void cover_marks(Cover *c, const Drawing *d)
+{
+    for (int k = 0; c->top && k < d->count; ++k) {
+        const Material *m = d->ink + k;
+        if (m->color.a == 1 && !m->group && m->mode == NORMAL && m->box.x1 - m->box.x0 >= c->tile &&
+            m->box.y1 - m->box.y0 >= BAND)
+            cover_tiles(c, m);
+    }
+}
+
+// Whether nothing of a mark can be seen below those that are known.
+static bool hidden(const Cover *c, const Placed *op, int k, Box clip)
+{
+    Box b = op->bounds;
+    (void)mark_bounds(*op, &b);
+    b = intersect(b, clip);
+    if (!nonempty(b) || b.x0 < 0 || b.y0 < 0) return false;
+    for (int y = (int)b.y0 / BAND; y < c->bands && y * BAND < b.y1; ++y)
+        for (int x = (int)b.x0 / c->tile; x < TILES && x * c->tile < b.x1; ++x)
+            if (c->known[y][x] <= k) return false;
+    return true;
+}
+
+static bool place_marks(Drawing *d, const Cover *cover, const Placed *ops, int begin, int end)
+{
+    for (int i = begin; i < end;) {
+        const Box b = ops[i].bounds;
+        const Matrix base = ops[i].base;
+        const Clip *last = NULL;
+        Box clip = b;
         Side page[2] = {{b.y0, b.y1, b.x0, 0, 1}, {b.y0, b.y1, b.x1, 0, -1}};
         Outline root = {page, nonempty(b) ? 2 : 0, 2};
-        Scope s = {.root = &root, .base = ops[i].base, .bounds = b};
+        Scope s = {.root = &root, .base = base, .bounds = b};
         bool ok = true;
         do {
-            ok = add_mark(d, &s, ops[i].draw, ops[i].ctm, 0);
+            const Clip *own = ops[i].draw->clip;
+            if (cover && own && own != last) clip = outline_box(own->path, concat(base, own->ctm));
+            last = own;
+            d->op = i;
+            ok = (cover && hidden(cover, ops + i, i, own ? clip : b)) || add_mark(d, &s, ops[i].draw, ops[i].ctm, 0);
             ++i;
-        } while (ok && i < count && !memcmp(&s.base, &ops[i].base, sizeof(Matrix)) &&
-                 !memcmp(&b, &ops[i].bounds, sizeof(Box)));
+        } while (ok && i < end && !memcmp(&base, &ops[i].base, sizeof base) && !memcmp(&b, &ops[i].bounds, sizeof b));
         release_scope(&s);
         if (!ok) return false;
     }
@@ -964,98 +1031,79 @@ static void drop_drawing(Drawing *d)
     mem_free(d->raw.v);
     mem_free(d->near.v);
     mem_free(d->mark.v);
-    mem_free(d->scene.v);
     mem_free(d->ink);
-    mem_free(d->rgb);
-    reset(&d->groups);
+    reset(&d->arena);
     mem_free(d->sweep.v);
 }
 
-// Each mark is cut by its clips on its own. The threads take shares of them,
-// and what they have made is joined in order. How the marks are shared out
-// depends on nothing but the marks.
-enum { SHARES = 48, SHARE = 1024 };  // vertices
+// Each mark is cut by its clips on its own. The threads take shares of them. The last ones are
+// placed first, so that what they hide need not be cut. How the marks are shared out depends on
+// nothing but the marks.
+enum { SHARES = 256, SHARE = 1024, ROUND = 8 };  // vertices in one, and how many are placed at first
 typedef struct {
     const Placed *ops;
+    Cover *cover;
     int n, first[SHARES + 1];
-    Drawing part[SHARES], *whole;
-    int sides[SHARES + 1], marks[SHARES + 1];  // where those of each begin in the whole
+    int from;  // the first share of this round
+    Drawing part[SHARES];
     bool ok[SHARES];
     _Atomic int bad;  // the first share that failed
 } Shares;
 
-static bool place_share(void *arg, int i, int slot)
+static bool place_share(void *arg, int job, int slot)
 {
     (void)slot;
     Shares *s = arg;
+    const int i = s->from + job;
     int bad = atomic_load(&s->bad);
     if (i > bad) return true;
-    s->ok[i] = place_marks(s->part + i, s->ops + s->first[i], s->first[i + 1] - s->first[i]);
+    s->ok[i] = place_marks(s->part + i, s->cover, s->ops, s->first[i], s->first[i + 1]);
+    if (s->ok[i]) cover_marks(s->cover, s->part + i);
     while (!s->ok[i] && i < bad && !atomic_compare_exchange_weak(&s->bad, &bad, i));
     return true;
 }
 
-// The groups stay in the arenas of the shares.
-static bool join_share(void *arg, int i, int slot)
+// The groups and sides stay in the arenas of the shares.
+static bool join_shares(Drawing *d, Shares *s)
 {
-    (void)slot;
-    const Shares *s = arg;
-    const Drawing *p = s->part + i;
-    const int marks = s->marks[i];
-    Side *v = s->whole->scene.v + s->sides[i];
-    for (int j = 0; j < p->scene.n; ++j) {
-        v[j] = p->scene.v[j];
-        v[j].tag += marks;
-    }
-    for (Group *g = p->last; g; g = g->before) g->end += marks;
-    if (p->count) memcpy(s->whole->ink + marks, p->ink, (size_t)p->count * sizeof *p->ink);
-    return true;
-}
-
-static bool join_shares(Pool *pool, Drawing *d, Shares *s)
-{
-    size_t sides = 0, marks = 0, calls = 0;
-    int64_t work = d->sweep.work;
-    for (int i = 0; i < s->n; ++i) {
-        Drawing *p = s->part + i;
-        work -= d->sweep.work - p->sweep.work;
-        if (!s->ok[i]) {
-            if (p->sweep.work < 0) d->sweep.work = -1;
-            return false;
-        }
-        s->sides[i] = (int)sides;
-        s->marks[i] = (int)marks;
-        if (sides > 1 << 22) return false;
-        sides += (size_t)p->scene.n;
-        marks += (size_t)p->count;
-        calls += p->calls;
-    }
-    if ((d->sweep.work = work) < 0 || sides > 1 << 22 || calls > 2000000) return false;
-    if (!marks) return true;
-    d->scene.v = mem_new(sides, sizeof *d->scene.v);
-    d->ink = mem_new(marks, sizeof *d->ink);
-    if (!d->scene.v || !d->ink) return false;
-    d->scene.n = d->scene.cap = (int)sides;
-    d->count = d->cap = (int)marks;
+    size_t marks = 0, calls = 0;
+    const int64_t work = d->sweep.work;
     for (int i = 0; i < s->n; ++i) {
         const Drawing *p = s->part + i;
+        d->sweep.work -= work - p->sweep.work;
         d->composite |= p->composite;
         d->varying |= p->varying;
         d->translucent |= p->translucent;
+        marks += (size_t)p->count;
+        calls += p->calls;
     }
-    s->whole = d;
-    return parallel(pool, s->n, join_share, s);
+    if (calls > 2000000) d->sweep.work = -1;
+    if (d->sweep.work < 0) return false;
+    d->ink = mem_new(marks + 1, sizeof *d->ink);
+    if (!d->ink) return false;
+    for (int i = 0; i < s->n; ++i) {
+        const Drawing *p = s->part + i;
+        for (Group *g = p->last; g; g = g->before) g->end += d->count;
+        if (p->count) memcpy(d->ink + d->count, p->ink, (size_t)p->count * sizeof *p->ink);
+        d->count += p->count;
+    }
+    return true;
 }
 
-static bool place_shares(Pool *pool, Drawing *d, const Placed *ops, int count, Shares **shares)
+static bool place_shares(Pool *pool, Drawing *d, Cover *cover, const Placed *ops, int count, Shares **shares)
 {
     int64_t weight = 0, done = 0;
     for (int i = 0; i < count; ++i) weight += 4 + ops[i].draw->path.n;
-    int n = weight / SHARE < SHARES ? (int)(weight / SHARE) : SHARES;
+    const int n = weight / SHARE < SHARES ? (int)(weight / SHARE) : SHARES;
     Shares *s = n > 3 && count > 3 ? mem_zero(1, sizeof *s) : NULL;
-    if (!s) return place_marks(d, ops, count);
+    if (!s) {
+        const bool ok = place_marks(d, NULL, ops, 0, count);
+        if (ok) cover_marks(cover, d);
+        return ok;
+    }
     *shares = s;
     s->ops = ops;
+    s->cover = cover;
     for (int i = 0; i < count; ++i) {
         // The mark that reaches the next part of the weight opens a share.
         if (s->n < n && done * n >= weight * s->n) {
@@ -1066,7 +1114,18 @@ static bool place_shares(Pool *pool, Drawing *d, const Placed *ops, int count, S
     }
     s->first[s->n] = count;
     atomic_store(&s->bad, s->n);
-    return parallel(pool, s->n, place_share, s) && join_shares(pool, d, s);
+    for (int end = s->n; end; end = s->from) {
+        const int most = s->n - end > ROUND ? s->n - end : ROUND;
+        s->from = end > most ? end - most : 0;
+        cover_known(cover);
+        if (!parallel(pool, end - s->from, place_share, s)) return false;
+        for (int i = s->from; i < end; ++i) d->sides += s->part[i].sides;
+        if (d->sides > MOST_SIDES) d->sweep.work = -1;
+        const int bad = atomic_load(&s->bad);
+        if (bad < s->n) d->sweep.work = s->part[bad].sweep.work;
+        if (bad < s->n || d->sweep.work < 0) return false;
+    }
+    return join_shares(d, s);
 }
 
 static void drop_shares(Shares *s)
@@ -1083,20 +1142,6 @@ static inline Pixel over(Pixel front, Pixel back)
 
 static inline Pixel difference(Pixel a, Pixel b) { return (Pixel){a.r - b.r, a.g - b.g, a.b - b.b, a.a - b.a}; }
 
-// Quantize once after compositing. Round nearest with ties to even.
-// Storing normalized intensities in float before the last rounding
-// avoids breaking half-level ties on double summation noise.
-static inline Byte quantize(double x) { return x <= 0 ? 0 : x < 1 ? (Byte)lrint(255. * (float)x) : 255; }
-
-static inline void apply_pixel(Byte *dst, Pixel p)
-{
-    if (p.a <= 0) return;
-    double bg = (1 - p.a) / 255.;
-    dst[0] = quantize(p.r + bg * dst[0]);
-    dst[1] = quantize(p.g + bg * dst[1]);
-    dst[2] = quantize(p.b + bg * dst[2]);
-}
-
 static void apply_row(Byte *dst, const Pixel *line, int w)
 {
     Pixel p = {0};
@@ -1105,24 +1150,6 @@ static void apply_row(Byte *dst, const Pixel *line, int w)
         apply_pixel(dst, p);
     }
 }
-
-static void apply_deltas(Byte *dst, const Delta *line, int w)
-{
-    Delta sum = {0};
-    for (int x = 0; x < w; ++x, dst += 3) {
-        sum += line[x];
-        Channels value = __builtin_convertvector((SignedDelta)sum, Channels) * 0x1p-30;
-        Pixel c;
-        memcpy(&c, &value, sizeof c);
-        apply_pixel(dst, c);
-    }
-}
-
-typedef struct {
-    Drawing *d;
-    Frame *im;
-    int first_band;
-} Raster;
 
 // At a point between boundaries, every active object has unit shape.
 // Evaluate each group in order, preserving its initial backdrop for
@@ -1207,8 +1234,9 @@ static Moments moments(double a, double b)
     return (Moments){area, x, flip ? area - y : y};
 }
 
-static bool composite_interval(Sweep *s, const int *live, int n, const Drawing *drawing, Pixel *line, int w,
-                               const Side *l, const Side *r, double y, double z, const Byte *dst, int origin)
+enum { BLENDING = 4 };  // steps of a sweep take as long as blending one mark
+static bool composite_interval(Sweep *s, const int *live, int n, bool varying, const Drawing *drawing, Pixel *line,
+                               int w, const Side *l, const Side *r, double y, double z, const Byte *dst, int origin)
 {
     double a = at_y(l, y), b = at_y(l, z), c = at_y(r, y), d = at_y(r, z);
     double left = fmax(0, fmin(a, b)), right = fmin(w, fmax(c, d));
@@ -1230,7 +1258,7 @@ static bool composite_interval(Sweep *s, const int *live, int n, const Drawing *
                         Moments u = moments(a - x, b - x), v = moments(c - x, d - x);
                         double f = u.area - v.area;
                         if (f <= 0) continue;
-                        if ((s->work -= 1) < 0) return false;
+                        if (!spend(s, 1)) return false;
                         Point pos = {origin + x + (u.x - v.x) / f, y + h * (u.y - v.y) / f};
                         double t = fmax(0, fmin(1, parameter(lin, pos)));
                         Pixel res = {(float)(lin->start.r + t * (lin->end.r - lin->start.r)),
@@ -1241,7 +1269,7 @@ static bool composite_interval(Sweep *s, const int *live, int n, const Drawing *
                         change(line + x + 1, res, -area);
                     }
                 }
-                if ((s->work -= (in1 - in0)) < 0) return false;
+                if (!spend(s, in1 - in0)) return false;
                 double dr = lin->end.r - lin->start.r, dg = lin->end.g - lin->start.g, db = lin->end.b - lin->start.b;
                 double base_t = lin->dy * ym + lin->offset;
                 if (lin->dx == 0) {
@@ -1271,7 +1299,7 @@ static bool composite_interval(Sweep *s, const int *live, int n, const Drawing *
     for (int x = x0; x < right; ++x) {
         double area;
         Point pos = {0};
-        if (drawing->varying) {
+        if (varying) {
             Moments u = moments(a - x, b - x), v = moments(c - x, d - x);
             double f = u.area - v.area;
             if (f <= 0) continue;
@@ -1282,8 +1310,8 @@ static bool composite_interval(Sweep *s, const int *live, int n, const Drawing *
             if (area <= 0) continue;
         }
         const Byte *bg = dst + 3 * x;
-        if (drawing->varying || !last || memcmp(last, bg, 3)) {
-            if ((s->work -= n) < 0) return false;
+        if (varying || !last || memcmp(last, bg, 3)) {
+            if (!spend(s, BLENDING * n)) return false;
             BlendPixel base = {bg[0] / 255.f, bg[1] / 255.f, bg[2] / 255.f, 1};
             int i = 0;
             BlendPixel p = group_color(drawing->ink, live, n, &i, NULL, base, pos);
@@ -1296,19 +1324,34 @@ static bool composite_interval(Sweep *s, const int *live, int n, const Drawing *
     return true;
 }
 
+// The topmost of the active paints that hides all below it, or -1. varying: whether one that is seen has not the same
+// colour everywhere.
+static int topmost_opaque(const Drawing *d, const int *live, int n, bool *varying)
+{
+    *varying = false;
+    for (int k = n - 1; k >= 0; --k) {
+        const Material *m = d->ink + live[k];
+        *varying |= m->linear != NULL;
+        if (!m->group && m->mode == NORMAL && m->color.a == 1) return k;
+    }
+    return -1;
+}
+
 // The crossing of a normalized region simply toggles its paint. Keep
 // active paints in display-list order and stop at the first opaque one.
 static bool compose(Sweep *s, int *live, const Drawing *d, Pixel *line, int w, double y, double z, const Byte *dst,
                     int origin)
 {
-    int n = 0;
+    const Side edge = {.x = w};
+    int n = 0, low = 0;
     Pixel old = {0};
     for (int i = 0; i < s->n; ++i) {
         const Side *e = s->v[i].e;
         int k = e->tag, j = n;
         while (j && live[j - 1] > k) --j;
-        if ((s->work -= n - j) < 0) return false;
-        if (j && live[j - 1] == k) {
+        if (!spend(s, n - j)) return false;
+        const bool ends = j && live[j - 1] == k;
+        if (ends) {
             memmove(live + j - 1, live + j, (size_t)(n - j) * sizeof(int));
             --n;
         } else {
@@ -1316,16 +1359,28 @@ static bool compose(Sweep *s, int *live, const Drawing *d, Pixel *line, int w, d
             live[j] = k;
             ++n;
         }
-        if (d->composite) {
-            if (n && i + 1 < s->n && !composite_interval(s, live, n, d, line, w, e, s->v[i + 1].e, y, z, dst, origin))
-                return false;
-            continue;
-        }
         Pixel c = {0};
-        if (n) {
+        if (d->composite) {
+            // Nothing of it is seen.
+            if (old.a == 1 && j <= low) {
+                low += ends ? -1 : 1;
+                continue;
+            }
+            bool varying;
+            low = topmost_opaque(d, live, n, &varying);
+            const int first = low < 0 ? 0 : low;
+            if (!spend(s, BLENDING * (n - first))) return false;
+            if (low >= 0 && !varying) {
+                int at = 0;
+                const BlendPixel p = group_color(d->ink, live + low, n - low, &at, NULL, (BlendPixel){0}, (Point){0});
+                c = (Pixel){p.r, p.g, p.b, 1};
+            } else if (n && !composite_interval(s, live + first, n - first, varying, d, line, w, e,
+                                                i + 1 < s->n ? s->v[i + 1].e : &edge, y, z, dst, origin))
+                return false;
+        } else if (n) {
             c = d->ink[live[n - 1]].color;
             for (int a = n - 2; a >= 0 && c.a < 1; --a) {
-                if (--s->work < 0) return false;
+                if (!spend(s, 1)) return false;
                 c = over(c, d->ink[live[a]].color);
             }
         }
@@ -1334,7 +1389,7 @@ static bool compose(Sweep *s, int *live, const Drawing *d, Pixel *line, int w, d
             old = c;
         }
     }
-    return n == 0;
+    return true;
 }
 
 // With opaque sources only the last active paint contributes. Each
@@ -1345,11 +1400,11 @@ typedef struct {
     uint64_t top;
 } ActiveSet;
 
+static bool indexed(const Drawing *d) { return !d->composite && !d->translucent && d->count <= 1 << 18; }
+
 static inline int highest(uint64_t a) { return 63 - __builtin_clzll(a); }
 
-static Pixel solid(Color c);
-
-static bool opaque_row(const Sweep *s, ActiveSet *set, const Drawing *d, Pixel *line, int w, double y, double z)
+static void opaque_row(const Sweep *s, ActiveSet *set, const Drawing *d, Pixel *line, int w, double y, double z)
 {
     int owner = -1;
     Pixel old = {0};
@@ -1371,2718 +1426,297 @@ static bool opaque_row(const Sweep *s, ActiveSet *set, const Drawing *d, Pixel *
             int j = (g << 6) + highest(set->group[g]);
             owner = (j << 6) + highest(set->bits[j]);
         }
-        Pixel c = owner < 0 ? (Pixel){0} : d->boxes ? solid(d->rgb[owner]) : d->ink[owner].color;
+        Pixel c = owner < 0 ? (Pixel){0} : d->ink[owner].color;
         boundary(line, w, at_y(e, y), at_y(e, z), z - y, difference(c, old));
         old = c;
     }
-    return !set->top;
+    // Some go on beyond the last column.
+    while (set->top) {
+        const int g = highest(set->top), j = (g << 6) + highest(set->group[g]);
+        set->bits[j] = 0;
+        set->group[g] ^= UINT64_C(1) << (j & 63);
+        if (!set->group[g]) set->top ^= UINT64_C(1) << g;
+    }
 }
 
-// Every new slab scans the active crossings again. Count both ends of
-// each side in its own band, rather than averaging the load over the
-// page. Narrow marks visit only the horizontal tiles they overlap.
-// Rectangular grids share many event ordinates and need no estimate.
-enum { LOADS = 64, LOAD_SIDES = 1 << 13 };
-typedef struct {
-    double length, change;
-    int events;
-} Load;
+// A scene is swept tile by tile: BAND rows, and the columns next to each other in which there are marks, or some
+// of them if there are many sides.
+enum { MANY = 256, MOST = 1 << 19 };  // sides in a band
+enum { SPAN = 16 };                   // columns
+typedef struct Strip Strip;
 typedef struct {
     const Drawing *d;
-    const Frame *im;
-    int height;
-    Load (*part)[LOADS];
-} Loads;
+    const Cover *cover;
+    Frame *im;
+    int first_band;
+    _Atomic int64_t *left;  // of the work, if that is only to be measured in one row of each tile
+    Strip *strips;          // one for each thread
+} Raster;
 
-static bool weigh_sides(void *arg, int part, int slot)
+// Whether something of a mark can be seen in some columns of a band
+static bool seen(const Cover *c, int band, const Material *m, double left, double right)
 {
-    (void)slot;
-    const Loads *l = arg;
-    const Drawing *d = l->d;
-    const int height = l->height;
-    Load band[LOADS] = {0};
-    for (int i = part * LOAD_SIDES; i < d->scene.n && i < (part + 1) * LOAD_SIDES; ++i) {
-        const Side *e = d->scene.v + i;
-        const Material *m = d->ink + e->tag;
-        double width = fmax(1. / 32., fmin(1., 2. * (m->right - m->left) / l->im->w));
-        double y = fmax(0, e->y), z = fmin(l->im->h, e->end);
-        if (z <= y) continue;
-        int a = (int)y / height, b = ((int)ceil(z) - 1) / height;
-        ++band[a].events;
-        ++band[b].events;
-        if (a == b) {
-            band[a].length += width * (z - y);
-        } else {
-            band[a].length += width * ((a + 1) * height - y);
-            band[b].length += width * (z - b * height);
-            band[a + 1].change += width;
-            band[b].change -= width;
+    left = fmax(left, m->box.x0);
+    right = fmin(right, m->box.x1);
+    if (!c->top || left >= right) return left < right;
+    for (int i = (int)left / c->tile; i * c->tile < right; ++i)
+        if (atomic_load_explicit(c->top[band] + i, memory_order_relaxed) <= m->op) return true;
+    return false;
+}
+
+typedef struct {
+    int mark, first, n;
+} Run;
+
+struct Strip {
+    Sweep sweep;
+    Run *run;             // the marks that can be seen in a band, and one more
+    Byte *used;           // by them: SPAN columns each
+    Outline sides, part;  // of these marks, and those for some columns
+    double *ends;         // of sides to the left of these
+    int room;
+    ActiveSet set;
+    int *live;
+    Pixel *line;
+};
+
+static int by_size(const void *p, const void *q)
+{
+    const double a = *(const double *)p, b = *(const double *)q;
+    return (a > b) - (a < b);
+}
+
+// Takes the sides of one mark for a tile. Those to the right of it do not count. Of those to the left only one thing
+// does: at which heights the mark is inside there, which is where their number is odd. They are replaced by as few as
+// tell this, as the tiles come from the left to the right.
+static bool take_sides(Strip *s, Run *a, Box tile)
+{
+    Side *v = s->sides.v + a->first;
+    double *y = s->ends;
+    int n = 0, ends = 0;
+    for (int i = 0; i < a->n; ++i) {
+        Side e = v[i];
+        const double top = fmax(e.y, tile.y0), low = fmin(e.end, tile.y1), x0 = at_y(&e, top), x1 = at_y(&e, low);
+        if (fmax(x0, x1) <= tile.x0) {
+            y[ends++] = top;
+            y[ends++] = low;
+            continue;
         }
+        v[n++] = e;
+        if (fmin(x0, x1) >= tile.x1) continue;
+        e.x -= tile.x0;
+        e.tag = a->mark;
+        if (!push_side(&s->part, e)) return false;
     }
-    memcpy(l->part[part], band, sizeof band);
+    qsort(y, (size_t)ends, sizeof *y, by_size);
+    int odd = 0;
+    for (int i = 0; i < ends; ++i) {
+        if (odd && y[odd - 1] == y[i]) --odd;
+        else y[odd++] = y[i];
+    }
+    for (int i = 0; i + 1 < odd; i += 2) {
+        v[n++] = (Side){y[i], y[i + 1], -INFINITY, 0, 0};
+        if (!push_side(&s->part, (Side){y[i], y[i + 1], 0, 0, a->mark})) return false;
+    }
+    a->n = n;
     return true;
 }
 
-static bool affordable(Pool *pool, const Drawing *d, const Frame *im)
+// Marks can be far smaller than a tile. Leaves only the row that is the most work for a sweep, which grows with
+// the sides in a row and with the ends of sides, and returns how many rows like it the tile is worth.
+static double busiest_row(const Outline *part, Box *tile)
 {
-    if (d->boxes || d->scene.n < 2048 || d->count < 16) return true;
-    const int parts = (d->scene.n - 1) / LOAD_SIDES + 1, height = ((im->h - 1) / (LOADS * BAND) + 1) * BAND;
-    Loads l = {d, im, height, mem_new((size_t)parts, sizeof *l.part)};
-    if (!l.part) return false;
-    (void)parallel(parts > 1 ? pool : NULL, parts, weigh_sides, &l);
-    double steps = (im->h / (2. * BAND)) * d->scene.n, live = 0;
-    for (int i = 0; i * height < im->h; ++i) {
-        Load band = {0};
-        for (int k = 0; k < parts; ++k) {
-            band.length += l.part[k][i].length;
-            band.change += l.part[k][i].change;
-            band.events += l.part[k][i].events;
-        }
-        int rows = im->h - i * height < height ? im->h - i * height : height;
-        live += band.change;
-        double active = live + band.length / rows;
-        steps += active * (rows + band.events);
+    const int rows = (int)(tile->y1 - tile->y0);
+    int change[BAND + 1] = {0}, ends[BAND] = {0}, at = 0, live = 0;
+    double all = 0, most = 0;
+    for (const Side *e = part->v; e < part->v + part->n; ++e) {
+        const int a = (int)fmax(e->y - tile->y0, 0), b = (int)fmin(ceil(e->end - tile->y0), rows) - 1;
+        ++change[a];
+        --change[b + 1];
+        ends[b] += e->end < tile->y1;
     }
-    mem_free(l.part);
-    return steps <= 2000000. + 20000. * d->count;
+    for (int k = 0; k < rows; ++k) {
+        const double work = (double)(live += change[k]) * (ends[k] + 1);
+        all += work;
+        if (work <= most) continue;
+        most = work;
+        at = k;
+    }
+    tile->y0 += at;
+    tile->y1 = tile->y0 + 1;
+    return all / most;
+}
+
+static bool sweep_tile(const Raster *r, Strip *s, Box tile)
+{
+    const Drawing *d = r->d;
+    const int x = (int)tile.x0, width = (int)tile.x1 - x;
+    order_by_y(s->part.v, s->part.n);
+    s->sweep.n = 0;
+    s->sweep.input[0] = (Stream){s->part.v, 0, s->part.n};
+    const double times = r->left ? busiest_row(&s->part, &tile) : 1;
+    const int64_t most = r->left ? (int64_t)(atomic_load(r->left) / times) : 0;
+    if (r->left) s->sweep.work = most;
+    for (int row = (int)tile.y0; row < tile.y1; ++row) {
+        Byte *dst = r->im->data + ((size_t)row * r->im->w + x) * 3;
+        memset(s->line, 0, ((size_t)width + 1) * sizeof *s->line);
+        for (double y = row; y < row + 1;) {
+            double z = row + 1;
+            if (!slab(&s->sweep, y, &z) ||
+                (s->live && !compose(&s->sweep, s->live, d, s->line, width, y, z, dst, x)))
+                return false;
+            if (!s->live) opaque_row(&s->sweep, &s->set, d, s->line, width, y, z);
+            y = z;
+        }
+        if (!r->left) apply_row(dst, s->line, width);
+    }
+    return !r->left || atomic_fetch_sub(r->left, (int64_t)((most - s->sweep.work) * times)) >= 0;
+}
+
+static bool strip_new(Strip *s, const Drawing *d, int width)
+{
+    s->run = mem_new((size_t)d->count + 1, sizeof *s->run);
+    s->used = mem_new((size_t)width / SPAN + 1, sizeof *s->used);
+    s->line = mem_new((size_t)width + 1, sizeof *s->line);
+    if (!indexed(d)) s->live = mem_new((size_t)d->count, sizeof *s->live);
+    else {
+        s->set.bits = mem_zero((size_t)(d->count + 63) / 64, sizeof *s->set.bits);
+        s->set.group = mem_zero((size_t)(d->count + 4095) / 4096, sizeof *s->set.group);
+    }
+    return s->run && s->used && s->line && (s->live || (s->set.bits && s->set.group));
+}
+
+static void strip_drop(Strip *s)
+{
+    mem_free(s->sweep.v);
+    mem_free(s->run);
+    mem_free(s->used);
+    mem_free(s->sides.v);
+    mem_free(s->part.v);
+    mem_free(s->ends);
+    mem_free(s->set.bits);
+    mem_free(s->set.group);
+    mem_free(s->live);
+    mem_free(s->line);
+}
+
+// The marks that can be seen in a band, with their sides there. Returns from where to where they reach.
+static bool strip_sides(const Raster *r, Strip *s, int y, Box *band)
+{
+    const Drawing *d = r->d;
+    int runs = 0, longest = 0;
+    double left = INFINITY, right = -INFINITY;
+    s->sides.n = 0;
+    memset(s->used, 0, (size_t)r->im->w / SPAN + 1);
+    for (int k = 0; k < d->count; ++k) {
+        const Material *m = d->ink + k;
+        if (m->box.y0 >= band->y1 || m->box.y1 <= band->y0 || !seen(r->cover, y, m, 0, r->im->w)) continue;
+        const int x = (int)fmax(0, m->box.x0) / SPAN, end = (int)fmin(r->im->w, m->box.x1) / SPAN;
+        memset(s->used + x, 1, (size_t)(end - x + 1));
+        const int before = s->sides.n;
+        for (const Side *e = m->side; e < m->side + m->n && e->y < band->y1 && s->sides.n < MOST; ++e)
+            if (e->end > band->y0 && !push_side(&s->sides, *e)) return false;
+        if (s->sides.n == before) continue;
+        s->run[runs++] = (Run){k, before, s->sides.n - before};
+        longest = longest > s->sides.n - before ? longest : s->sides.n - before;
+        left = fmin(left, m->box.x0);
+        right = fmax(right, m->box.x1);
+    }
+    s->run[runs] = (Run){-1, s->sides.n, 0};
+    if (s->room < longest) {
+        mem_free(s->ends);
+        s->ends = mem_new((size_t)longest, 2 * sizeof *s->ends);
+        s->room = s->ends ? longest : 0;
+        if (!s->ends) return false;
+    }
+    if (runs) {
+        band->x0 = fmax(0, floor(left));
+        band->x1 = fmin(r->im->w, ceil(right));
+    }
+    return s->sides.n < MOST;
+}
+
+static bool sweep_strip(const Raster *r, Strip *s, int y, Box band)
+{
+    const int n = s->sides.n, end = ((int)band.x1 + SPAN - 1) / SPAN;
+    const int columns = n < MANY ? 1 : n / 16 < TILES ? n / 16 : TILES;
+    for (int x = (int)band.x0 / SPAN, stop; x < end; x = stop) {
+        const int most = (end - (int)band.x0 / SPAN - 1) / columns + 1;
+        for (stop = x; stop < end && stop - x < most && s->used[stop];) ++stop;
+        if (stop == x) {
+            ++stop;
+            continue;
+        }
+        const Box part = {fmax(x * SPAN, band.x0), band.y0, fmin(stop * SPAN, band.x1), band.y1};
+        s->part.n = 0;
+        for (Run *a = s->run; a->mark >= 0; ++a)
+            if (seen(r->cover, y, r->d->ink + a->mark, part.x0, part.x1) && !take_sides(s, a, part)) return false;
+        double top = band.y1, bottom = band.y0;
+        for (int i = 0; i < s->part.n; ++i) {
+            top = fmin(top, s->part.v[i].y);
+            bottom = fmax(bottom, s->part.v[i].end);
+        }
+        const Box tile = {part.x0, fmax(part.y0, floor(top)), part.x1, fmin(part.y1, ceil(bottom))};
+        if (s->part.n && !sweep_tile(r, s, tile)) return false;
+    }
+    return true;
 }
 
 static bool raster_band(void *arg, int job, int slot)
 {
-    (void)slot;
-    Raster *r = arg;
-    Drawing *d = r->d;
-    int w = r->im->w, first = (r->first_band + job) * BAND, end = first + BAND;
-    if (end > r->im->h) end = r->im->h;
-    // Bound a tile by whole paint extents, never by individual
-    // crossings: sides to its left can still determine winding inside.
-    // Avoid revisiting the rest of the row at every vertex of a tiny
-    // shape. For scattered marks the mean span is a useful tile size.
-    Side *all = d->scene.v;
-    int a = 0, n = 0;
-    while (a < d->scene.n && all[a].end <= first) ++a;
-    double widths = 0, min_x = INFINITY, max_x = -INFINITY;
-    int limit = a;
-    for (; limit < d->scene.n && all[limit].y < end; ++limit) {
-        if (all[limit].end <= first) continue;
-        if (!d->boxes) {
-            const Material *m = d->ink + all[limit].tag;
-            widths += m->right - m->left;
-            if (m->left < min_x) min_x = m->left;
-            if (m->right > max_x) max_x = m->right;
-        }
-        ++n;
-    }
-    if (!n) return true;
-    int x0 = 0, x1 = w;
-    if (!d->boxes && min_x < max_x) {
-        if (min_x > 0) x0 = (int)floor(min_x);
-        if (max_x < w) x1 = (int)ceil(max_x);
-        if (x0 >= x1) return true;
-    }
-    int span_w = x1 - x0, tile = span_w;
-    if (!d->boxes && n > 256 && widths < .35 * n * span_w) {
-        tile = (int)(widths / n) + 1;
-        if (tile < 32) tile = 32;
-        if (tile * 32 < span_w) tile = (span_w + 31) / 32;
-    }
-    Sweep sweep = {.work = 50000000};
-    Side *part = (tile < span_w || x0 > 0) ? mem_new((size_t)n, sizeof *part) : NULL;
-    Pixel *line = mem_new((size_t)tile + 1, sizeof *line);
-    bool indexed = !d->composite && !d->translucent && d->count <= (1 << 18);
-    ActiveSet set = {0};
-    int *live = NULL;
-    if (indexed) {
-        set.bits = mem_zero((d->count + 63) / 64, sizeof(uint64_t));
-        set.group = mem_zero((d->count + 4095) / 4096, sizeof(uint64_t));
-    } else live = mem_new((size_t)d->count, sizeof *live);
-    bool ok = (indexed ? set.bits && set.group : live != NULL) && line;
-    if ((tile < span_w || x0 > 0) && !part) ok = false;
-    for (int x = x0; ok && x < x1; x += tile) {
-        int width = tile < x1 - x ? tile : x1 - x;
-        sweep.n = 0;
-        sweep.input[0] = (Stream){all + a, 0, limit - a};
-        if (part) {
-            int k = 0;
-            for (int i = a; i < limit; ++i) {
-                if (all[i].end <= first) continue;
-                const Material *m = d->ink + all[i].tag;
-                if (m->right <= x || m->left >= x + width) continue;
-                part[k] = all[i];
-                part[k++].x -= x;
-            }
-            if (!k) continue;
-            sweep.input[0] = (Stream){part, 0, k};
-        }
-        for (int row = first; ok && row < end; ++row) {
-            Byte *dst = r->im->data + ((size_t)row * w + x) * 3;
-            memset(line, 0, (width + 1) * sizeof *line);
-            for (double y = row; y < row + 1;) {
-                double z = row + 1;
-                if (!slab(&sweep, y, &z) || !(indexed ? opaque_row(&sweep, &set, d, line, width, y, z)
-                                                      : compose(&sweep, live, d, line, width, y, z, dst, x))) {
-                    ok = false;
-                    break;
-                }
-                y = z;
-            }
-            if (ok) apply_row(dst, line, width);
-        }
-    }
-    mem_free(part);
-    mem_free(sweep.v);
-    mem_free(line);
-    mem_free(live);
-    mem_free(set.group);
-    mem_free(set.bits);
-    return ok;
-}
-
-// When each covering paint is opaque and extends the previous clip,
-// the last color seen at a point is final as soon as the point leaves
-// the visible region. Resolve that difference during intersection.
-// Only two generations of geometry need to be kept alive.
-// Look ahead a bounded distance to share the same flattened paths
-// across workers. An index into each sorted table skips all sides that
-// have already ended. Each band retains only its current intersection.
-enum { BLOCK = 128, MAX_BANDS = 128 };
-typedef struct {
-    Outline shape;
-    int pos[MAX_BANDS];
-} Layer;
-
-typedef struct {
-    Outline current, next;
-    Sweep sweep;
-    Sheet dst;
-    double left, right;
-    int last;
-} Strip;
-
-typedef struct {
-    Layer *layers;
-    Strip *strips;
-    Builder *flat;
-    const Coat *ops;
-    Frame *im;
-    Box box;
-    Matrix base;
-    int first, height, bands, begin, count;
-} Stack;
-
-static bool prepare_layer(void *ctx, int job, int slot)
-{
-    Stack *s = ctx;
-    const Clip *c = s->ops[s->begin + job].clip;
-    Layer *l = s->layers + job;
-    Outline *p = &l->shape;
-    if (!shape_edges(p, s->flat + slot, c->path, concat(s->base, c->ctm), s->box, NULL)) return false;
-    int j = 0;
-    for (int i = 0; i < s->bands; ++i) {
-        double y = s->first + i * s->height;
-        while (j < p->n && p->v[j].end <= y) ++j;
-        l->pos[i] = j;
-    }
-    return true;
-}
-
-static void measure_strip(Strip *b)
-{
-    double left = INFINITY, right = -INFINITY;
-    for (int i = 0; i < b->current.n; ++i) {
-        const Side *e = b->current.v + i;
-        double x = e->x, u = at_y(e, e->end);
-        if (x < left) left = x;
-        if (u < left) left = u;
-        if (x > right) right = x;
-        if (u > right) right = u;
-    }
-    b->left = left;
-    b->right = right;
-}
-
-// If every side misses the open bounding box the winding is
-// constant across it, unless an omitted horizontal edge spans the
-// box. That would require endpoints on both sides within this band.
-// Otherwise it is enough to count one horizontal section.
-static bool contains_strip(const Outline *p, Strip *b, int rule)
-{
-    int winding = 0, ends = 0;
-    double top = b->dst.first, end = b->last;
-    for (int i = 0; i < p->n && p->v[i].y < end; ++i) {
-        const Side *e = p->v + i;
-        if (e->end <= top) continue;
-        if (b->left > b->right) measure_strip(b);
-        double x = e->y <= top ? at_y(e, top) : e->x;
-        double u = at_y(e, e->end < end ? e->end : end);
-        bool left = x <= b->left && u <= b->left;
-        if (!left && (x < b->right || u < b->right)) return false;
-        if (left && e->y <= top) winding += e->tag / 2;
-        if (e->y > top || e->end < end) {
-            ends |= left ? 1 : 2;
-            if (ends == 3) return false;
-        }
-    }
-    return (winding & rule) != 0;
-}
-
-// If a band is cut by two noncrossing sides, intersect by clamping
-// each boundary x(y) to [L(y), R(y)]. At each y, projecting the signed
-// endpoints this way preserves their order, including cancellations.
-// Only displacements contribute to the difference painted in this step.
-static bool projected_piece(Outline *p, const Side *src, const Side *wall, double lo, double hi, int *last,
-                            const Sheet *prior)
-{
-    if (hi <= lo) return true;
-    if (!wall) return push_side(p, (Side){lo, hi, at_y(src, lo), src->slope, src->tag});
-    if (prior) {
-        paint_side(prior, src, lo, hi, src->tag);
-        paint_side(prior, wall, lo, hi, -src->tag);
-    }
-    int *idx = last + (src->tag > 0);
-    if (*idx >= 0 && p->v[*idx].end == lo) {
-        p->v[*idx].end = hi;
-        return true;
-    }
-    *idx = p->n;
-    return push_side(p, (Side){lo, hi, at_y(wall, lo), wall->slope, src->tag});
-}
-
-static bool project(Strip *b, const Side *left, const Side *right, const Sheet *prior)
-{
-    int saved[4] = {-1, -1, -1, -1};
-    Outline *p = &b->next;
-    p->n = 0;
-    bool split = false;
-    b->sweep.work -= b->current.n;
-    if (b->sweep.work < 0) return false;
-    for (int i = 0; i < b->current.n; ++i) {
-        const Side *e = b->current.v + i;
-        double y = e->y, z = e->end;
-        double a = e->x, u = at_y(e, z);
-        double la = at_y(left, y), lz = at_y(left, z);
-        double ra = at_y(right, y), rz = at_y(right, z);
-        if (a >= la && u >= lz && a <= ra && u <= rz) {
-            if (!push_side(p, *e)) return false;
-        } else if (a <= la && u <= lz) {
-            if (!projected_piece(p, e, left, y, z, saved, prior)) return false;
-        } else if (a >= ra && u >= rz) {
-            if (!projected_piece(p, e, right, y, z, saved + 2, prior)) return false;
-        } else {
-            split = true;
-            double lo = y, hi = z;
-            if (a < la || a > ra) {
-                bool lower = a < la;
-                double d = lower ? la - a : a - ra, f = lower ? u - lz : rz - u;
-                lo = fmin(z, y + (z - y) * (d / (d + f)));
-                if (!projected_piece(p, e, lower ? left : right, y, lo, saved + (lower ? 0 : 2), prior)) return false;
-            }
-            if (u < lz || u > rz) {
-                double d = u < lz ? lz - u : u - rz, f = u < lz ? a - la : ra - a;
-                hi = z - (z - y) * (d / (d + f));
-                if (hi < lo) hi = lo;
-            }
-            if (!projected_piece(p, e, NULL, lo, hi, NULL, prior)) return false;
-            if (hi < z && !projected_piece(p, e, u < lz ? left : right, hi, z, saved + (u < lz ? 0 : 2), prior))
-                return false;
-        }
-    }
-    // Only the newly split pieces can arrive out of order.
-    if (split)
-        for (int i = 1; i < p->n; ++i) {
-            if (p->v[i - 1].y <= p->v[i].y) continue;
-            Side v = p->v[i];
-            int j = i;
-            while (j && p->v[j - 1].y > v.y) {
-                p->v[j] = p->v[j - 1];
-                --j;
-            }
-            p->v[j] = v;
-            if ((b->sweep.work -= i - j) < 0) return false;
-        }
-    return true;
-}
-
-static bool step_strip(Strip *b, Outline *path, int rule, const Sheet *prior)
-{
-    const Side *l = NULL, *r = NULL;
-    int first = b->dst.first, z = b->last;
-    for (int i = 0; i < path->n && path->v[i].y < z; ++i) {
-        const Side *e = path->v + i;
-        if (e->end <= first) continue;
-        if (e->y > first || e->end < z || r) goto general;
-        if (l) r = e;
-        else l = e;
-    }
-    if (r && l->tag == -r->tag) {
-        if (at_y(l, first) > at_y(r, first)) {
-            const Side *t = l;
-            l = r;
-            r = t;
-        }
-        if (at_y(l, z) <= at_y(r, z)) return project(b, l, r, prior);
-    }
-general:
-    // Only the winding within the current strip can affect its next
-    // intersection. A side that stays to its right contributes nothing.
-    // Replace full-height sides to the left by their signed sum.
-    if (b->left <= b->right) {
-        Side v[33];
-        Outline near = {v + 1, 0, 32};
-        int winding = 0;
-        for (int i = 0; i < path->n && path->v[i].y < z; ++i) {
-            const Side *e = path->v + i;
-            if (e->end <= first) continue;
-            double x = e->y < first ? at_y(e, first) : e->x;
-            double u = at_y(e, e->end < z ? e->end : z);
-            if (x >= b->right && u >= b->right) continue;
-            if (e->y <= first && e->end >= z && x <= b->left && u <= b->left) {
-                winding += e->tag / 2;
-                continue;
-            }
-            if (near.n == 32) goto all;
-            near.v[near.n++] = *e;
-        }
-        if (near.n == 1 && near.v->y <= first && near.v->end >= z) {
-            bool before = (winding & rule) != 0;
-            bool after = ((winding + near.v->tag / 2) & rule) != 0;
-            if (before != after) {
-                Side outside = {first, z, before ? -INFINITY : INFINITY, 0, 0};
-                return project(b, before ? &outside : near.v, before ? near.v : &outside, prior);
-            }
-        }
-        if (winding) {
-            *--near.v = (Side){fmin(first, path->v->y), z, b->left, 0, 2 * winding};
-            ++near.n;
-        }
-        return cut(&b->sweep, &b->current, &near, rule, &b->next, prior, z, NULL);
-    }
-all:
-    return cut(&b->sweep, &b->current, path, rule, &b->next, prior, z, NULL);
-}
-
-static bool narrow(Strip *b, Outline *path, int rule, const Sheet *prior)
-{
-    if (contains_strip(path, b, rule)) return true;
-    if (!step_strip(b, path, rule, prior)) return false;
-    Outline tmp = b->current;
-    b->current = b->next;
-    b->next = tmp;
-    b->left = INFINITY;
-    b->right = -INFINITY;
-    return true;
-}
-
-static bool finish_strip(Strip *b, Box box, const Coat *coat, const Outline *path, int rule);
-
-static bool intersect_strip(void *ctx, int job, int slot)
-{
-    (void)slot;
-    Stack *s = ctx;
-    Strip *b = s->strips + job;
-    for (int i = 0; b->current.n && i < s->count; ++i) {
-        const Layer *l = s->layers + i;
-        int skip = l->pos[job];
-        Outline path = l->shape;
-        if (skip) {
-            path.v += skip;
-            path.n -= skip;
-        }
-        const Coat *op = s->ops + s->begin + i;
-        int rule = op->clip->even ? 1 : -1;
-        if (s->begin + i && op[-1].marks) {
-            if (!finish_strip(b, s->box, op - 1, &path, rule)) return false;
-        } else if (!narrow(b, &path, rule, s->begin + i ? &b->dst : NULL)) return false;
-        Color c = op->ink;
-        b->dst.ink = (Pixel){c.r, c.g, c.b, 1};
-    }
-    return true;
-}
-
-static void complete_strip(Frame *im, Strip *b)
-{
-    int w = im->w;
-    for (int i = 0; i < b->current.n; ++i) {
-        Side *e = b->current.v + i;
-        paint_side(&b->dst, e, e->y, e->end, e->tag);
-    }
-    for (int y = b->dst.first; y < b->last; ++y)
-        apply_deltas(im->data + (size_t)y * w * 3, b->dst.pixels + (size_t)(y - b->dst.first) * (w + 1), w);
-}
-
-static bool paint_stack(Pool *pool, Frame *im, Box window, Matrix base, const Coat *ops, int count)
-{
-    int w = im->w, workers = count > BLOCK ? pool_threads(pool) : 1;
-    int start = (int)window.y0, end = (int)ceil(window.y1);
-    int rows = (1 << 22) / (w + 1);
-    if (rows > end - start) rows = end - start;
-    int block = count < BLOCK ? count : BLOCK;
-    Stack s = {.base = base, .im = im, .ops = ops};
-    s.layers = mem_zero((size_t)block, sizeof *s.layers);
-    s.flat = mem_zero((size_t)workers, sizeof *s.flat);
-    s.height = (rows + MAX_BANDS - 1) / MAX_BANDS;
-    if (s.height < BAND) s.height = BAND;
-    if (count <= BLOCK) s.height = rows;
-    int bands = (rows + s.height - 1) / s.height;
-    s.strips = mem_zero((size_t)bands, sizeof *s.strips);
-    Delta *pixels = mem_new((size_t)rows * (w + 1), sizeof *pixels);
-    bool ok = s.layers && s.strips && s.flat && pixels;
-    int64_t budget = INT64_C(4000000000);
-    for (int first = start; ok && first < end; first += rows) {
-        int last = first + rows < end ? first + rows : end;
-        s.first = first;
-        s.box = window;
-        s.box.y0 = fmax(first, window.y0);
-        s.box.y1 = fmin(last, window.y1);
-        s.bands = (last - first + s.height - 1) / s.height;
-        memset(pixels, 0, (size_t)(last - first) * (w + 1) * sizeof *pixels);
-        for (int i = 0; ok && i < s.bands; ++i) {
-            Strip *b = s.strips + i;
-            int y = first + i * s.height;
-            b->dst = (Sheet){.w = w, .first = y, .pixels = pixels + (size_t)(y - first) * (w + 1)};
-            b->last = y + s.height < last ? y + s.height : last;
-            b->left = window.x0;
-            b->right = window.x1;
-            double lo = fmax(y, window.y0), hi = fmin(b->last, window.y1);
-            b->current.n = 0;
-            ok = push_side(&b->current, (Side){lo, hi, b->left, 0, 1}) &&
-                 push_side(&b->current, (Side){lo, hi, b->right, 0, -1});
-        }
-        for (int k = 0; ok && k < count; k += block) {
-            s.begin = k;
-            s.count = count - k < block ? count - k : block;
-            const int64_t allowance = 100000000;
-            for (int i = 0; i < s.bands; ++i) s.strips[i].sweep.work = allowance;
-            ok = parallel(workers > 1 ? pool : NULL, s.count, prepare_layer, &s) &&
-                 parallel(workers > 1 ? pool : NULL, s.bands, intersect_strip, &s);
-            int remaining = 0;
-            for (int i = 0; i < s.bands; ++i) {
-                budget -= allowance - s.strips[i].sweep.work;
-                remaining += s.strips[i].current.n != 0;
-            }
-            if (budget < 0) ok = false;
-            if (!remaining) break;
-        }
-        if (ops[count - 1].marks)
-            for (int i = 0; ok && i < s.bands; ++i) ok = finish_strip(s.strips + i, s.box, ops + count - 1, NULL, 0);
-        if (ok)
-            for (int i = 0; i < s.bands; ++i) complete_strip(im, s.strips + i);
-    }
-    if (s.strips)
-        for (int i = 0; i < bands; ++i) {
-            mem_free(s.strips[i].sweep.v);
-            mem_free(s.strips[i].current.v);
-            mem_free(s.strips[i].next.v);
-        }
-    if (s.flat)
-        for (int i = 0; i < workers; ++i) clear_path(s.flat + i);
-    if (s.layers)
-        for (int i = 0; i < block; ++i) mem_free(s.layers[i].shape.v);
-    mem_free(s.layers);
-    mem_free(s.flat);
-    mem_free(s.strips);
-    mem_free(pixels);
-    return ok;
-}
-
-// A stack of star-shaped clips sharing a kernel point has one live
-// boundary per ray from that point. Split it into angular sectors. In
-// each sector we merge two polylines, keeping the nearer one. At every
-// switch they meet at the ordinary Cartesian line intersection. There is
-// no angular sampling, and no need to intersect the distant sides again.
-//
-// The ink just outside a boundary is fixed when it is introduced. Its
-// inside ink is known when it is cut away, or at the end of the stack.
-// Integrate that color difference once, on the actual exposed segment.
-// The radial seams cancel between adjacent sectors.
-enum { FACE = 16, SECTORS = 4 * FACE, ARC_LEVEL = 2 };
-typedef struct {
-    Point a, b, c, d;
-    int pieces;
-} Arc;
-// Most sectors reject a piece from its chord alone. Keep shared
-// endpoints together and fetch controls only for surviving curves.
-typedef struct {
-    Point p;
-    int pieces;
-    bool chord_inside;
-} ArcEnd;
-typedef struct {
-    Point b, c;
-} Controls;
-typedef struct {
-    int first[SECTORS];
-    int n, cap, ink, last, steps;
-    ArcEnd *v;
-    Controls *controls;
-} FanPath;
-typedef struct {
-    Point p;
-    int outside;
-} Knot;
-typedef struct {
-    Delta *diff;
-    int lo, hi;
-} FanRow;
-typedef struct {
-    Point start, end, normal, cap[2];
-    double limit;
-    Knot *old, *next;
-    Point *points;
-    Budget *scratch;
-    int n, knots, room;
-    FanRow *row;
-    Arena pixels;
-    Outline marks;
-    int64_t work;
-} Sector;
-typedef struct {
-    Strip *v;
-    int count;
-    bool live;
-    int64_t work;
-} Parts;
-typedef struct {
-    Lexer code;
-    Matrix base;
-} FanCode;
-typedef struct {
-    const Coat *ops;
-    const FanCode *slice;
-    Budget *scratch;
-    Frame *im;
-    Point origin;
-    Box box;
-    Matrix base;
-    FanPath *path;
-    Sector *sector;
-    Channels *color;
-    Delta *lines;
-    int begin, count, depth, total, offset, block;
-    bool mixed, more;
-    struct FanReader *reader;
-    Sheet extra;
-    Parts tail;
-    int last;
-} Fan;
-
-static bool fan_marks(Fan *f);
-static bool read_tail(Fan *f, int first, int end);
-static void drop_parts(Parts *p);
-
-// A partial paint, or the remaining stack when the kernel disappears,
-// needs the actual area on which this color would have been visible.
-static inline bool needs_outline(const Fan *f, int k)
-{
-    if (f->slice) return k == f->depth;
-    return k && (f->ops[k - 1].marks || (k == f->depth && k < f->total));
-}
-
-static inline double cross(Point a, Point b) { return a.x * b.y - a.y * b.x; }
-static inline double dot(Point a, Point b) { return a.x * b.x + a.y * b.y; }
-static inline Point sub(Point a, Point b) { return (Point){a.x - b.x, a.y - b.y}; }
-static inline Point middle(Point a, Point b) { return (Point){.5 * (a.x + b.x), .5 * (a.y + b.y)}; }
-static inline Point between(Point a, Point b, double t)
-{ return (Point){a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t}; }
-
-static Point ray(int sector)
-{
-    double t = (sector % FACE) * (2. / FACE) - 1;
-    switch (sector / FACE) {
-    case 0: return (Point){1, t};
-    case 1: return (Point){-t, 1};
-    case 2: return (Point){-1, -t};
-    default: return (Point){t, -1};
-    }
-}
-
-static int sector_of(Point p)
-{
-    double t;
-    int face;
-    if (fabs(p.x) >= fabs(p.y)) {
-        face = p.x > 0 ? 0 : 2;
-        t = p.y / p.x;
-    } else {
-        face = p.y > 0 ? 1 : 3;
-        t = -p.x / p.y;
-    }
-    return (face * FACE + (int)((1 + t) * (FACE / 2))) % SECTORS;
-}
-
-// Match flatten()'s chord criterion at 1/512 device pixel.
-static inline bool flat_arc(Arc e)
-{
-    double x = 3 * e.b.x - 2 * e.a.x - e.d.x, y = 3 * e.b.y - 2 * e.a.y - e.d.y;
-    double u = 3 * e.c.x - e.a.x - 2 * e.d.x, v = 3 * e.c.y - e.a.y - 2 * e.d.y;
-    return x * x + y * y <= 1. / 16384 && u * u + v * v <= 1. / 16384;
-}
-
-// On [t,t+h] the two errors in flat_arc are -h^2 times P''/2
-// at t+h/3 and t+2h/3. Its norm is convex so bounding the two
-// endpoints certifies all chords, including non-dyadic steps.
-static int uniform_pieces(Point a, Point b, Point c, Point d)
-{
-    Point p = {3 * (a.x - 2 * b.x + c.x), 3 * (a.y - 2 * b.y + c.y)};
-    Point q = {3 * (b.x - 2 * c.x + d.x), 3 * (b.y - 2 * c.y + d.y)};
-    double hi = fmax(dot(p, p), dot(q, q));
-    if (!(hi < 0x1p26)) return 0;
-    return (int)sqrt(sqrt(hi * 16384.)) + 1;
-}
-
-static inline void split_arc(Arc e, Arc *l, Arc *r)
-{
-    Point a = middle(e.a, e.b), b = middle(e.b, e.c), c = middle(e.c, e.d);
-    Point d = middle(a, b), g = middle(b, c), m = middle(d, g);
-    *l = (Arc){e.a, a, d, m, e.pieces / 2};
-    *r = (Arc){m, g, c, e.d, e.pieces / 2};
-}
-
-static inline bool index_piece(FanPath *p, Point d, int pieces, bool inside)
-{
-    // Keep each indexed piece plus a sector strictly below a half
-    // turn so that cross products suffice for all angular comparisons.
-    ArcEnd *e = p->v + p->n;
-    double turn = cross(e->p, d);
-    if (p->n == p->cap || turn <= 0 || dot(e->p, d) < -2 * turn) return false;
-    int i = p->last, j = sector_of(d);
-    while (i != j) {
-        i = (i + 1) % SECTORS;
-        if (++p->steps > SECTORS) return false;
-        p->first[i] = p->n;
-    }
-    p->last = j;
-    e->pieces = pieces;
-    e->chord_inside = inside;
-    p->v[++p->n].p = d;
-    return true;
-}
-
-static bool index_arc(FanPath *p, Arc e, int level)
-{
-    if (level && !flat_arc(e)) {
-        Arc l, r;
-        split_arc(e, &l, &r);
-        return index_arc(p, l, level - 1) && index_arc(p, r, level - 1);
-    }
-    // Check each indexed arc after subdivision. A whole cubic may
-    // span half a turn even though every child is angularly monotone.
-    if (cross(e.a, e.d) <= 1e-10 || cross(e.a, e.c) < 0 || cross(e.b, e.d) < 0 || cross(e.a, e.b) < 0 ||
-        cross(e.b, e.c) < 0 || cross(e.c, e.d) < 0)
-        return false;
-    e.pieces = uniform_pieces(e.a, e.b, e.c, e.d);
-    Point chord = sub(e.d, e.a);
-    bool inside = e.pieces == 1 || (cross(chord, sub(e.b, e.a)) <= 0 && cross(chord, sub(e.c, e.a)) <= 0);
-    if (!index_piece(p, e.d, e.pieces, inside)) return false;
-    if (e.pieces != 1) p->controls[p->n - 1] = (Controls){e.b, e.c};
-    return true;
-}
-
-// Between paints allow only operations that leave no visible state.
-// In particular an empty marked content sequence can have a properties
-// dictionary, and an empty graphics save cannot pop an outer clip.
-static bool fan_begin(Lexer *s, Builder *path)
-{
-    while (spaces(s) && s->p < s->end) {
-        if (quick_op(s, 'q')) {
-            while (!quick_op(s, 'Q')) {
-                double x, y, z;
-                if (!quick_number(s, &x) || x < 0) return false;
-                if (quick_op(s, 'w')) continue;
-                if (x > 1) return false;
-                if (quick_op(s, 'g') || quick_op(s, 'G')) continue;
-                if (!quick_pair(s, &y, &z) || y < 0 || y > 1 || z < 0 || z > 1) return false;
-                Obj op = token(s);
-                if (!word(op, "rg") && !word(op, "RG")) return false;
-            }
-        } else if (*s->p == 'B') {
-            Obj op = token(s);
-            if (word(op, "BT")) {
-                if (!word(token(s), "ET")) return false;
-            } else if (!word(op, "BX") || !word(token(s), "EX")) return false;
-        } else if (*s->p == '/') {
-            Obj tag = token(s), op = object(s);
-            if (tag.kind != NAME) return false;
-            if (word(op, "ri") || word(op, "MP")) continue;
-            if (op.kind == DICT || op.kind == NAME) {
-                if (!word(token(s), "BDC")) return false;
-            } else if (!word(op, "BMC")) return false;
-            if (!word(token(s), "EMC")) return false;
-        } else {
-            Matrix m;
-            if (!quick_pair(s, &m.a, &m.b)) return false;
-            if (path && quick_op(s, 'm')) return vertex(path, MOVE, m.a, m.b);
-            if (!quick_pair(s, &m.c, &m.d)) return false;
-            if (path && s->p < s->end) {
-                Lexer at = *s;
-                if (word(token(&at), "re")) {
-                    *s = at;
-                    return rectangle(path, m.a, m.b, m.c, m.d);
-                }
-            }
-            if (!quick_pair(s, &m.e, &m.f) || !word(token(s), "cm") || m.a != 1 || m.d != 1 || m.b || m.c || m.e || m.f)
-                return false;
-        }
-    }
-    return !path && s->p == s->end;
-}
-
-static bool read_rectangle(Lexer *s, Box *box, bool *reverse)
-{
-    Point a, b;
-    if (!quick_pair(s, &a.x, &a.y)) return false;
-    if (quick_op(s, 'm')) {
-        Vertex v[4] = {{a, MOVE}};
-        for (int i = 1; i < 4; ++i) {
-            if (!quick_pair(s, &v[i].p.x, &v[i].p.y) || !quick_op(s, 'l')) return false;
-            v[i].verb = LINE;
-        }
-        quick_op(s, 'h');
-        if (!path_box((Path){v, 4}, box)) return false;
-        if (reverse) *reverse = cross(sub(v[1].p, a), sub(v[2].p, a)) < 0;
-    } else {
-        if (!quick_pair(s, &b.x, &b.y) || !word(token(s), "re") || !b.x || !b.y) return false;
-        *box = (Box){a.x, a.y, a.x + b.x, a.y + b.y};
-        if (reverse) *reverse = (b.x < 0) != (b.y < 0);
-    }
-    return true;
-}
-
-static bool fan_cover(Lexer *s, Matrix base, Box window)
-{
-    Box box;
-    return axial(base) && read_rectangle(s, &box, NULL) && covers_window(mapped_box(base, box), window);
-}
-
-// The initial fill color and the last paint covering the full window
-// can differ. Carry both over a split between setup and content streams.
-typedef struct {
-    Color fill, ground;
-} Paper;
-
-static bool fan_setup(Lexer *s, Matrix *base, Box window, Paper *paper)
-{
-    Matrix ctm = IDENTITY, page = *base;
-    for (int i = 0; i < 64; ++i) {
-        Lexer p = *s;
-        double v[6];
-        int n = 0;
-        while (n < 6 && quick_number(&p, v + n)) ++n;
-        if (n == 6 && word(token(&p), "cm")) {
-            ctm = concat(ctm, (Matrix){v[0], v[1], v[2], v[3], v[4], v[5]});
-            *base = concat(page, ctm);
-            if (!matrix_ok(ctm) || !matrix_ok(*base)) return false;
-        } else if ((n == 1 && quick_op(&p, 'g')) || (n == 3 && word(token(&p), "rg"))) {
-            for (int j = 0; j < n; ++j)
-                if (v[j] < 0 || v[j] > 1) return false;
-            paper->fill = n == 1 ? (Color){v[0], v[0], v[0]} : (Color){v[0], v[1], v[2]};
-        } else {
-            p = *s;
-            if (!fan_cover(&p, *base, window)) break;
-            Obj op = token(&p);
-            if (word(op, "W") || word(op, "W*")) {
-                if (!quick_op(&p, 'n')) return false;
-            } else if (word(op, "f") || word(op, "f*")) paper->ground = paper->fill;
-            else break;
-        }
-        *s = p;
-    }
-    return true;
-}
-
-// A slice must describe exactly one closed contour, its clip and one
-// covering, opaque DeviceRGB fill. Control points and traversal order are
-// checked by the same angular indexer used for interpreted paths.
-static bool fan_slice(Lexer s, Builder *b, Matrix base, Box window, Color *ink, bool *even)
-{
-    if (!fan_begin(&s, b)) return false;
-    while (spaces(&s) && s.p < s.end && *s.p != 'h' && *s.p != 'W') {
-        Point a, c, d;
-        if (!quick_pair(&s, &a.x, &a.y)) return false;
-        if (quick_op(&s, 'l')) {
-            if (!vertex(b, LINE, a.x, a.y)) return false;
-            continue;
-        }
-        if (!quick_pair(&s, &c.x, &c.y)) return false;
-        if (quick_op(&s, 'v')) {
-            d = c;
-            c = a;
-            a = b->v[b->n - 1].p;
-        } else if (quick_op(&s, 'y')) d = c;
-        else if (!quick_pair(&s, &d.x, &d.y) || !quick_op(&s, 'c')) return false;
-        if (!cubic(b, a, c, d)) return false;
-    }
-    if (quick_op(&s, 'h') && !close_path(b)) return false;
-    Obj clip = token(&s);
-    if ((!word(clip, "W") && !word(clip, "W*")) || !quick_op(&s, 'n') || !spaces(&s) || s.p == s.end) return false;
-    if (even) *even = word(clip, "W*");
-    bool cs = *s.p == '/';
-    if (cs && (!name(token(&s), "DeviceRGB") || !word(token(&s), "cs"))) return false;
-    if (!quick_pair(&s, &ink->r, &ink->g) || !quick_number(&s, &ink->b) || ink->r < 0 || ink->r > 1 || ink->g < 0 ||
-        ink->g > 1 || ink->b < 0 || ink->b > 1)
-        return false;
-    Obj color = token(&s);
-    if (cs ? !word(color, "sc") && !word(color, "scn") : !word(color, "rg")) return false;
-    Box box;
-    if (!read_rectangle(&s, &box, NULL)) return false;
-    // In a turned coordinate system, a fill which contains every
-    // control point of the new clip covers the whole surviving area.
-    if (!axial(base) || !covers_window(mapped_box(base, box), window)) {
-        box = mapped_box(IDENTITY, box);
-        for (int i = 0; i < b->n; ++i) {
-            Point q = b->v[i].p;
-            if (q.x < box.x0 || q.x > box.x1 || q.y < box.y0 || q.y > box.y1) return false;
-        }
-    }
-    Obj fill = token(&s);
-    return s.p == s.end && (word(fill, "f") || word(fill, "f*"));
-}
-
-static bool prepare_fan(Fan *f, int job, Builder *builder)
-{
-    int k = f->begin + job;
-    Color ink;
-    Matrix m = f->base;
-    Path path;
-    if (f->slice) {
-        builder->n = 0;
-        FanCode layer = f->slice[k - f->offset];
-        m = layer.base;
-        if (!fan_slice(layer.code, builder, m, f->box, &ink, NULL)) return false;
-        path = view_path(builder);
-    } else {
-        const Coat *op = f->ops + k;
-        path = op->clip->path;
-        m = concat(m, op->clip->ctm);
-        ink = op->ink;
-    }
-    int n = path.n;
-    if (n < 3 || !matrix_ok(m)) return false;
-    // At most four indexed pieces replace the three vertices of a
-    // cubic. Reuse each slot across blocks, regardless of path length.
-    FanPath *out = f->path + job;
-    size_t need = (size_t)n + (n - 1) / 3;
-    if (need > INT_MAX) return false;
-    if (need > (size_t)out->cap) {
-        size_t stride = sizeof(ArcEnd) + sizeof(Controls) + sizeof(Point);
-        if (need + 1 > f->scratch->limit / stride) return false;
-        ArcEnd *v = budget_resize(f->scratch, out->v, (need + 1) * stride);
-        if (!v) return false;
-        out->v = v;
-        out->cap = (int)need;
-        out->controls = (Controls *)(v + need + 1);
-    }
-    Point *q = (Point *)(out->controls + out->cap);
-    int dir = 0;
-    for (int i = 0; i < n; ++i) {
-        Vertex a = path.v[i];
-        if ((a.verb == MOVE) != (i == 0)) return false;
-        if (a.verb == CURVE && (i < 3 || path.v[i - 1].verb != CONTROL || path.v[i - 2].verb != CONTROL)) return false;
-        if (a.verb == CONTROL &&
-            (i + 1 == n || (path.v[i + 1].verb != CURVE &&
-                            (i + 2 == n || path.v[i + 1].verb != CONTROL || path.v[i + 2].verb != CURVE))))
-            return false;
-        Point p = map(m, a.p.x, a.p.y);
-        q[i] = sub(p, f->origin);
-        double r = dot(q[i], q[i]);
-        if (!(r > 1e-8 && r < 1e12)) return false;
-    }
-    // Require one consistently oriented turn, including ALL controls.
-    // The pairwise cross products on a cubic then have the same sign,
-    // so de Casteljau subdivision preserves the order of the rays.
-    for (int i = 0; i < n; ++i) {
-        Point a = q[i], b = q[i + 1 == n ? 0 : i + 1];
-        if (a.x == b.x && a.y == b.y) continue;
-        double d = cross(a, b);
-        if (!dir) dir = d > 0 ? 1 : -1;
-        if (dir * d <= 1e-10) return false;
-    }
-    if (!dir) return false;
-    out->n = out->steps = 0;
-    out->v[0].p = q[dir > 0 ? 0 : n - 1];
-    out->last = sector_of(out->v[0].p);
-    for (int j = 0; j < n;) {
-        int i = dir > 0 ? j : n - 1 - j;
-        int next = j + 1 == n ? (dir > 0 ? 0 : n - 1) : i + dir;
-        Point a = q[i], b = q[next];
-        if (j + 1 < n && path.v[next].verb == CONTROL) {
-            if (j + 3 >= n || path.v[i + 2 * dir].verb != CONTROL) return false;
-            Point u = q[i + 2 * dir], d = q[i + 3 * dir];
-            Arc e = {a, b, u, d, 0};
-            if (!index_arc(out, e, ARC_LEVEL)) return false;
-            j += 3;
-        } else {
-            if ((a.x != b.x || a.y != b.y) && !index_piece(out, b, 1, true)) return false;
-            ++j;
-        }
-    }
-    f->color[k + 1] = f->mixed && needs_outline(f, k + 1) ? (Channels){0} : (Channels){ink.r, ink.g, ink.b, 1};
-    return out->steps == SECTORS;
-}
-
-static bool index_fan(void *arg, int job, int slot)
-{
-    (void)slot;
-    Fan *f = arg;
-    int first = job * BAND, end = first + BAND;
-    if (end > f->count) end = f->count;
-    Builder b = {0};
-    bool ok = true;
-    for (int i = first; ok && i < end; ++i) {
-        ok = prepare_fan(f, i, &b);
-        if (!ok && f->slice) {
-            // The common center may have left this path. Stop at
-            // this layer and reparse it with the general clip sweep.
-            f->path[i].n = -1;
-            ok = true;
-            break;
-        }
-    }
-    clear_path(&b);
-    return ok;
-}
-
-// Sector sizes depend on the actual distribution of the vertices.
-// Keep two reusable fronts and one incoming polyline. A merge can add
-// at most one intersection between consecutive input angles, so twice
-// the sum of their sizes also bounds all new knots.
-static inline bool front_space(Sector *s, int n)
-{
-    if (n <= s->knots) return true;
-    int cap = n > 2 * s->knots ? n : 2 * s->knots;
-    Knot *a = budget_resize(s->scratch, s->old, (size_t)cap * sizeof *a);
-    if (!a) return false;
-    s->old = a;
-    Knot *b = budget_resize(s->scratch, s->next, (size_t)cap * sizeof *b);
-    if (!b) return false;
-    s->next = b;
-    s->knots = cap;
-    return true;
-}
-
-static inline bool chord_space(Sector *s, int n)
-{
-    if (n <= s->room) return true;
-    if (n > s->work) return false;
-    int cap = n > 2 * s->room ? n : 2 * s->room;
-    Point *p = budget_resize(s->scratch, s->points, (size_t)cap * sizeof *p);
-    if (!p) return false;
-    s->points = p;
-    s->room = cap;
-    return true;
-}
-
-// Retain just the chords that meet this wedge. Its limiting rays can
-// cut the start and end chords, but cannot split any interior chord.
-static bool adaptive_chords(Sector *s, Arc e, int *n, int level)
-{
-    if (!flat_arc(e)) {
-        if (level >= 18) return false;
-        Arc l, r;
-        split_arc(e, &l, &r);
-        if (cross(s->start, l.d) > 0 && !adaptive_chords(s, l, n, level + 1)) return false;
-        if (cross(s->end, r.a) < 0 && !adaptive_chords(s, r, n, level + 1)) return false;
-        return true;
-    }
-    if (!chord_space(s, *n + 2)) return false;
-    if (!*n) s->points[(*n)++] = e.a;
-    s->points[(*n)++] = e.d;
-    return true;
-}
-
-static inline Point arc_point(Point a, Point b, Point c, Point d, double t)
-{ return (Point){a.x + t * (b.x + t * (c.x + t * d.x)), a.y + t * (b.y + t * (c.y + t * d.y))}; }
-
-static inline bool fan_chords(Sector *s, Arc e, int *n)
-{
-    if (!e.pieces) return adaptive_chords(s, e, n, ARC_LEVEL);
-    Point b = {3 * (e.b.x - e.a.x), 3 * (e.b.y - e.a.y)};
-    Point c = {3 * (e.c.x - e.b.x) - b.x, 3 * (e.c.y - e.b.y) - b.y};
-    Point d = {e.d.x - e.a.x - b.x - c.x, e.d.y - e.a.y - b.y - c.y};
-    double step = 1. / e.pieces;
-    int first = 0, last = e.pieces;
-    Point a = e.a, z = e.d;
-    // The chord predicts where a limiting ray cuts a long uniform
-    // subdivision. Only discard points after evaluating the actual
-    // curve at that knot and checking the sign. Angular monotonicity
-    // then certifies the entire discarded range.
-    if (e.pieces >= 8) {
-        double x = cross(s->start, e.a), y = cross(s->end, e.d);
-        if (!*n && x < 0) {
-            int k = (int)(e.pieces * x / (x - cross(s->start, e.d))) - 1;
-            if (k > 0) {
-                Point p = arc_point(e.a, b, c, d, k * step);
-                if (cross(s->start, p) <= 0) {
-                    a = p;
-                    first = k;
-                }
-            }
-        }
-        if (y > 0) {
-            int k = e.pieces - (int)(e.pieces * y / (y - cross(s->end, e.a))) + 1;
-            if (k < e.pieces && k > first) {
-                Point p = arc_point(e.a, b, c, d, k * step);
-                if (cross(s->end, p) >= 0) {
-                    z = p;
-                    last = k;
-                }
-            }
-        }
-    }
-    if (!chord_space(s, *n + 1 + (last - first))) return false;
-    Point *v = s->points;
-    if (!*n) v[(*n)++] = a;
-    Point *p = v + *n;
-    for (int i = first + 1; i < last; ++i) p[i - first - 1] = arc_point(e.a, b, c, d, i * step);
-    *n += last - first;
-    v[*n - 1] = z;
-    return true;
-}
-
-static inline Point on_ray(Point a, Point b, Point r)
-{
-    double l = cross(r, a), h = cross(r, b);
-    return between(a, b, l / (l - h));
-}
-
-// Only rows reached by an exposed edge need differences. Allocate
-// each at first use from a sector-local arena. The interior of a
-// solid span is reconstructed by apply_deltas.
-static bool start_row(Sector *s, FanRow *row)
-{
-    size_t n = (size_t)(row->hi - row->lo + 2);
-    row->diff = take(&s->pixels, n, sizeof *row->diff);
-    if (!row->diff) return false;
-    memset(row->diff, 0, n * sizeof *row->diff);
-    return true;
-}
-
-// Integrate a line segment in a single scanline. First differences
-// are the integrals of unit tents centered on the pixel boundaries.
-// Between the first and last partial columns, every tent has area 1.
-static inline bool fan_span(Sector *s, int row, double a, double b, double h, const Channels *color)
-{
-    double lo = a < b ? a : b, hi = a < b ? b : a;
-    int i = (int)lo, j = (int)hi;
-    FanRow *entry = s->row + row;
-    if (i < entry->lo || j > entry->hi || (!entry->diff && !start_row(s, entry))) return false;
-    span(entry->diff + (i - entry->lo), lo, hi, h, color);
-    return true;
-}
-
-static inline bool fan_edge(const Fan *f, Sector *s, Point a, Point b, int outer, int inner)
-{
-    if (outer == inner || a.y == b.y) return true;
-    Channels ink = (f->color[inner] - f->color[outer]) * 0x1p30;
-    bool up = a.y > b.y;
-    if (up) {
-        Point tmp = a;
-        a = b;
-        b = tmp;
-    } else ink = -ink;
-    double x = a.x + f->origin.x, y = a.y + f->origin.y;
-    double u = b.x + f->origin.x, z = b.y + f->origin.y;
-    if (!(y >= -1e-7 && z <= f->im->h + 1e-7 && x >= -1e-7 && x <= f->im->w + 1e-7 && u >= -1e-7 &&
-          u <= f->im->w + 1e-7))
-        return false;
-    if (y < 0) y = 0;
-    if (z > f->im->h) z = f->im->h;
-    if (y >= z) return true;
-    if (f->mixed) {
-        int a1 = needs_outline(f, inner) ? inner : 0;
-        int b1 = needs_outline(f, outer) ? outer : 0;
-        if (a1 || b1) {
-            double slope = (u - x) / (z - y);
-            if (!(fabs(slope) < 1e15)) return false;
-            if (a1 && !append_side(s->scratch, &s->marks, (Side){y, z, x, slope, up ? a1 : -a1})) return false;
-            if (b1 && !append_side(s->scratch, &s->marks, (Side){y, z, x, slope, up ? -b1 : b1})) return false;
-        }
-    }
-    int j = (int)y;
-    double dx = (u - x) / (z - y);
-    double start = y, first = x;
-    for (;;) {
-        double to = j + 1.;
-        bool last = to >= z;
-        double x1 = last ? u : first + (to - start) * dx;
-        if (!fan_span(s, j, x, x1, (last ? z : to) - y, &ink)) return false;
-        if (last) return true;
-        x = x1;
-        y = to;
-        ++j;
-    }
-}
-
-static inline bool same_point(Point a, Point b) { return fabs(a.x - b.x) <= 1e-10 && fabs(a.y - b.y) <= 1e-10; }
-
-static inline bool add_knot(Knot *v, int *n, Point p, int outside)
-{
-    Point prev = v[*n - 1].p;
-    if (same_point(prev, p)) return true;
-    if (cross(prev, p) <= 0) return false;
-    v[(*n)++] = (Knot){p, outside};
-    return true;
-}
-
-// The supporting plane also bounds which end of a long chain can
-// change. Along one straight side the plane test is linear. Skip all
-// existing vertices before the first possible cut (or after the last).
-static int unaffected(const Sector *s, Point a, Point b, bool start)
-{
-    double x = dot(s->normal, a) - s->limit;
-    if (x <= 0) return 0;
-    double y = dot(s->normal, b) - s->limit;
-    Point bound = y >= 0 ? b : between(a, b, x / (x - y));
-    int lo = 1, hi = s->n - 1;
-    while (lo < hi) {
-        int mid = (lo + hi) / 2;
-        if (cross(s->old[mid].p, bound) > 0) lo = mid + 1;
-        else hi = mid;
-    }
-    return start ? lo : s->n - 1 - lo;
-}
-
-// Join corresponding vertices to triangulate the oriented difference
-// of two chains. Interior diagonals cancel. If every triangle has the
-// same orientation, that difference has only one sign on every ray,
-// even when the vertex angles do not interleave.
-static inline int strip_order(const Knot *old, int prior, const Point *v, int n)
-{
-    Point a = old[0].p, b = v[0];
-    Point delta = sub(b, a);
-    int sign = dot(a, a) > dot(b, b) ? 1 : -1;
-    int paired = prior < n ? prior : n;
-    for (int i = 1; i < paired; ++i) {
-        Point c = old[i].p, d = v[i];
-        Point next = sub(d, c);
-        if (cross(sub(c, a), delta) * sign <= 0 || cross(sub(d, b), next) * sign <= 0) return 0;
-        delta = next;
-        a = c;
-        b = d;
-    }
-    // Fan the remaining sides to the other chain's final vertex.
-    for (int i = paired; i < prior; ++i) {
-        Point c = old[i].p;
-        if (cross(sub(c, a), sub(b, a)) * sign <= 0) return 0;
-        a = c;
-    }
-    for (int i = paired; i < n; ++i) {
-        Point d = v[i];
-        if (cross(sub(d, b), sub(d, a)) * sign <= 0) return 0;
-        b = d;
-    }
-    return sign;
-}
-
-static bool install_front(Sector *s, int m)
-{
-    if (m < 2) return false;
-    int prior = s->n;
-    Knot *old = s->old, *out = s->next;
-    s->old = out;
-    s->next = old;
-    s->n = m;
-    // When the ends survive a local cut the old half-plane remains
-    // conservative. Keep it instead of reducing a long chain again.
-    if (m > 16 && out[0].p.x == old[0].p.x && out[0].p.y == old[0].p.y && out[m - 1].p.x == old[prior - 1].p.x &&
-        out[m - 1].p.y == old[prior - 1].p.y)
-        return true;
-    // A supporting half-plane of the live chain. A new Bezier whose
-    // controls all lie beyond it cannot remove anything in this wedge.
-    Point chord = sub(out[m - 1].p, out[0].p);
-    s->normal = (Point){chord.y, -chord.x};
-    double limit = 0;
-    for (int z = 0; z < m; ++z) {
-        double d = dot(s->normal, out[z].p);
-        if (d > limit) limit = d;
-    }
-    s->limit = limit * (1 + 1e-12);
-    // Where that supporting line meets the two limiting rays.
-    double a = dot(s->normal, s->start), b = dot(s->normal, s->end);
-    if (a <= 0 || b <= 0) return false;
-    s->cap[0] = (Point){s->start.x * (s->limit / a), s->start.y * (s->limit / a)};
-    s->cap[1] = (Point){s->end.x * (s->limit / b), s->end.y * (s->limit / b)};
-    return limit > 0;
-}
-
-// Walk the knots of both chains by angle. Between successive events
-// the two line segments can switch their order at most once. Preserve
-// a surviving side across any number of unrelated vertices.
-static bool merge_fan(const Fan *f, Sector *s, Point *v, int n, int k)
-{
-    if (!front_space(s, 2 * (s->n + n))) return false;
-    Knot *old = s->old, *out = s->next;
-    int m = 1;
-#if defined(__APPLE__) && defined(__aarch64__)
-    if (n >= 4 && s->n >= 4) {
-#else
-    if (s->n == n && n >= 4) {
-#endif
-        int order = strip_order(old, s->n, v, n);
-        if (order < 0) return true;
-        if (order > 0) {
-            for (int q = 1; q < s->n; ++q)
-                if (!fan_edge(f, s, old[q - 1].p, old[q].p, old[q].outside, k)) return false;
-            for (int q = 0; q < n; ++q) out[q] = (Knot){v[q], k};
-            return install_front(s, n);
-        }
-    }
-    Point lost = old[0].p;
-    bool replace = dot(v[0], v[0]) < dot(lost, lost);
-    out[0] = (Knot){replace ? v[0] : lost, 0};
-    int i = 1, j = 1, end = s->n, keep = 0;
-    if (n <= 3 && s->n > 16) {
-        int first = unaffected(s, v[0], v[1], true);
-        int tail = unaffected(s, v[n - 1], v[n - 2], false);
-        // The support plane need not be tight. Trim surviving vertices
-        // right up to a change of side or the next corner. Between
-        // adjacent vertices both boundaries are straight.
-        Point a = sub(v[1], v[0]), b = sub(v[n - 1], v[n - 2]);
-        if (!replace) {
-            if (first < 1) first = 1;
-            while (first < s->n - tail && (n == 2 || cross(old[first].p, v[1]) > 0) &&
-                   cross(a, sub(old[first].p, v[0])) > 1e-10)
-                ++first;
-            if (first == s->n - tail && n == 2) return true;
-        }
-        int last = s->n - tail - 1;
-        while (last >= first && (n == 2 || cross(old[last].p, v[1]) < 0) &&
-               cross(b, sub(old[last].p, v[n - 2])) > 1e-10)
-            --last;
-        if (last + 2 < s->n) tail = s->n - last - 2;
-        if (first > 1) {
-            if (replace) return false;
-            // Delay the prefix copy: a local splice usually preserves
-            // both ends and only needs the last point before the cut.
-            out[first - 1] = old[first - 1];
-            i = m = keep = first;
-            lost = old[i - 1].p;
-        }
-        end -= tail;
-    }
-    while (i < end && j < n) {
-        Point a = old[i - 1].p, b = old[i].p, c = v[j - 1], d = v[j];
-        int ink = old[i].outside;
-        double order = cross(b, d);
-        bool at_old = j + 1 == n || (i + 1 < s->n && order >= 0);
-        bool at_new = i + 1 == s->n || (j + 1 < n && order <= 0);
-        bool next = at_old ? cross(sub(d, c), sub(b, c)) < 0 : cross(sub(b, a), sub(d, a)) > 0;
-        if (next != replace) {
-            Point delta = sub(d, c);
-            double l = cross(delta, sub(a, c)), r = cross(delta, sub(b, c));
-            if (l == r) return false;
-            double t = l / (l - r);
-            Point meet = between(a, b, fmax(0, fmin(1, t)));
-            if (replace) {
-                if (!fan_edge(f, s, lost, meet, ink, k)) return false;
-            } else lost = meet;
-            if (!add_knot(out, &m, meet, replace ? k : ink)) return false;
-            replace = next;
-        }
-        if (at_old) {
-            if (replace) {
-                if (!fan_edge(f, s, lost, b, ink, k)) return false;
-                lost = b;
-            } else if (!add_knot(out, &m, b, ink)) return false;
-            ++i;
-        }
-        if (at_new) {
-            if (replace && !add_knot(out, &m, d, k)) return false;
-            ++j;
-        }
-    }
-    if (i != end) return false;
-    if (i < s->n) {
-        if (replace || s->n - i > s->knots - m) return false;
-        if (keep && m + s->n - i > 16) {
-            if (i != m) memmove(old + m, old + i, (size_t)(s->n - i) * sizeof *old);
-            memcpy(old + keep, out + keep, (size_t)(m - keep) * sizeof *old);
-            s->n += m - i;
-            return true;
-        }
-        memcpy(out + m, old + i, (size_t)(s->n - i) * sizeof *old);
-        m += s->n - i;
-    } else if (j != n) return false;
-    if (keep) memcpy(out, old, (size_t)keep * sizeof *old);
-    return install_front(s, m);
-}
-
-// For an outward-bowing arc the chord is an inner bound on every
-// ray. Test the ends of that chord *within* the sector. At each seam
-// it suffices to check which side contains the support point. Interior
-// vertices can be compared directly with the supporting line.
-static bool beyond_front(const Sector *s, const FanPath *p, int first, int last)
-{
-    if (s->limit == INFINITY) return false;
-    for (int j = first;;) {
-        if (!p->v[j].chord_inside) return false;
-        Point a = p->v[j].p, d = p->v[j + 1].p;
-        Point chord = sub(d, a);
-        if (j == first && cross(chord, sub(s->cap[0], a)) < 0) return false;
-        if (j == last) return cross(chord, sub(s->cap[1], a)) >= 0;
-        if (dot(s->normal, d) < s->limit) return false;
-        if (++j == p->n) j = 0;
-    }
-}
-
-static bool sector_rows(Fan *f, Sector *s, int job);
-
-static bool sweep_fan(void *arg, int job, int slot)
-{
-    (void)slot;
-    Fan *f = arg;
-    Sector *s = f->sector + job;
-    if (!f->begin && !sector_rows(f, s, job)) return false;
-    for (int i = 0; i < f->count; ++i) {
-        const FanPath *p = f->path + i;
-        int first = p->first[job], last = p->first[(job + 1) % SECTORS];
-        if (beyond_front(s, p, first, last)) continue;
-        int n = 0;
-        for (int j = first;;) {
-            Point a = p->v[j].p, d = p->v[j + 1].p;
-            if (cross(s->start, d) > 0 && cross(s->end, a) < 0) {
-                if (p->v[j].pieces == 1) {
-                    if (!chord_space(s, n + 2)) return false;
-                    if (!n) s->points[n++] = a;
-                    s->points[n++] = d;
-                } else {
-                    Controls c = p->controls[j];
-                    Arc e = {a, c.b, c.c, d, p->v[j].pieces};
-                    if (!fan_chords(s, e, &n)) return false;
-                }
-            }
-            if (j == last) break;
-            if (++j == p->n) j = 0;
-        }
-        Point *v = s->points;
-        while (n > 2 && cross(s->start, v[1]) <= 0) {
-            ++v;
-            --n;
-        }
-        while (n > 2 && cross(s->end, v[n - 2]) >= 0) --n;
-        if (n < 2 || (s->work -= n + s->n) < 0 || !(cross(s->start, v[1]) > cross(s->start, v[0])) ||
-            !(cross(s->end, v[n - 1]) > cross(s->end, v[n - 2])))
-            return false;
-        v[0] = on_ray(v[0], v[1], s->start);
-        v[n - 1] = on_ray(v[n - 2], v[n - 1], s->end);
-        // A seam can land within roundoff of an existing vertex.
-        // Keep the seam point, never a zero-length side: its cross
-        // product cannot classify a vertex on the other chain.
-        while (n > 2 && same_point(v[0], v[1])) {
-            v[1] = v[0];
-            ++v;
-            --n;
-        }
-        while (n > 2 && same_point(v[n - 2], v[n - 1])) {
-            v[n - 2] = v[n - 1];
-            --n;
-        }
-        // Trimming to the wedge tightens the test for long sides.
-        for (int j = 0; j < n; ++j) {
-            if (dot(s->normal, v[j]) < s->limit) {
-                if (!merge_fan(f, s, v, n, p->ink)) return false;
-                break;
-            }
-        }
-    }
-    if (!f->more && f->begin + f->count == f->depth)
-        for (int j = 1; j < s->n; ++j)
-            if (!fan_edge(f, s, s->old[j - 1].p, s->old[j].p, s->old[j].outside, f->depth)) return false;
-    return true;
-}
-
-static Point window_edge(Box b, Point r)
-{
-    double x = r.x < 0 ? -b.x0 : b.x1, y = r.y < 0 ? -b.y0 : b.y1;
-    double t = x * fabs(r.y) < y * fabs(r.x) ? x / fabs(r.x) : y / fabs(r.y);
-    return (Point){t * r.x, t * r.y};
-}
-
-// Bound each row by the two ray half-planes, with one extra pixel for
-// the first difference. Neighboring workers never write the same row.
-static bool sector_rows(Fan *f, Sector *s, int job)
-{
-    int w = f->im->w, h = f->im->h;
-    s->start = ray(job);
-    s->end = ray((job + 1) % SECTORS);
-    s->work = 20000000;
-    s->scratch = f->scratch;
-    if (!front_space(s, 32) || !chord_space(s, 32)) return false;
-    s->row = mem_zero((size_t)h, sizeof *s->row);
-    if (!s->row) return false;
-    // The inherited window is the initial live boundary. A sector is
-    // contained in one quadrant, hence contains at most one corner.
-    Box box = {f->box.x0 - f->origin.x, f->box.y0 - f->origin.y, f->box.x1 - f->origin.x, f->box.y1 - f->origin.y};
-    s->old[s->n++] = (Knot){window_edge(box, s->start), 0};
-    for (int i = 0; i < 4; ++i) {
-        Point q = {i & 1 ? box.x1 : box.x0, i & 2 ? box.y1 : box.y0};
-        if (cross(s->start, q) > 0 && cross(q, s->end) > 0) s->old[s->n++] = (Knot){q, 0};
-    }
-    s->old[s->n++] = (Knot){window_edge(box, s->end), 0};
-    s->limit = INFINITY;
-    for (int j = 0; j < h; ++j) {
-        double y = j - f->origin.y;
-        double lo = 0, hi = w;
-        for (int i = 0; i < 2; ++i) {
-            Point r = i ? (Point){-s->end.x, -s->end.y} : s->start;
-            double x = fmax(r.x * y, r.x * (y + 1));
-            if (r.y > 0) hi = fmin(hi, f->origin.x + x / r.y);
-            else if (r.y < 0) lo = fmax(lo, f->origin.x + x / r.y);
-            else if (x < 0) hi = -1;
-        }
-        FanRow *row = s->row + j;
-        if (lo > hi) {
-            row->hi = -1;
-            continue;
-        }
-        row->lo = (int)fmax(0, lo - 1);
-        row->hi = (int)fmin(w, ceil(hi) + 1);
-    }
-    return true;
-}
-
-static bool finish_fan(void *arg, int job, int slot)
-{
-    Fan *f = arg;
-    int w = f->im->w;
-    Delta *line = f->lines + (size_t)slot * w;
-    int last = (job + 1) * BAND;
-    if (last > f->im->h) last = f->im->h;
-    for (int j = job * BAND; j < last; ++j) {
-        memset(line, 0, (size_t)w * sizeof *line);
-        for (int k = 0; k < SECTORS; ++k) {
-            FanRow row = f->sector[k].row[j];
-            if (!row.diff) continue;
-            for (int i = row.lo; i < w && i <= row.hi + 1; ++i) line[i] += row.diff[i - row.lo];
-        }
-        if (f->extra.pixels && j >= f->extra.first && j < f->last) {
-            const Delta *extra = f->extra.pixels + (size_t)(j - f->extra.first) * (w + 1);
-            for (int x = 0; x < w; ++x) line[x] += extra[x];
-        }
-        apply_deltas(f->im->data + (size_t)j * w * 3, line, w);
-    }
-    return true;
-}
-
-// A sweep is ordered within each wedge. Once all wedges are claimed,
-// workers can already parse and index the next block in a second buffer.
-// No new vertex or color can be read by the previous block.
-typedef struct {
-    Fan *now, *ahead;
-} FanJobs;
-
-static bool fan_jobs(void *arg, int job, int slot)
-{
-    FanJobs *jobs = arg;
-    return job < SECTORS ? sweep_fan(jobs->now, job, slot) : index_fan(jobs->ahead, job - SECTORS, slot);
-}
-
-// A bounding-box center can miss the kernel of a concave path.
-// Clip a convex polygon by the oriented half-planes of the control
-// polygons. Stop at the last usable kernel and let the ordinary sweep
-// continue from that outline. This is just an origin hint. index_arc
-// and index_piece still certify every traversal from the chosen point.
-static int shared_origin(Fan *f)
-{
-    Box b = f->box;
-    enum { SIDES = 32 };
-    int depth = 0, n = 4, work = 64000000;
-    Point hull[SIDES], out[2 * SIDES];
-    hull[0] = (Point){b.x0, b.y0};
-    hull[1] = (Point){b.x1, b.y0};
-    hull[2] = (Point){b.x1, b.y1};
-    hull[3] = (Point){b.x0, b.y1};
-    // A stream has no materialized control points. Take a small
-    // cross-section from the end back for a candidate, keeping the
-    // default origin when it satisfies all the sampled constraints.
-    // The full index must still validate every edge, including those
-    // between the probes. For placed paths, try every layer.
-    Builder flat = {0};
-    Point original = f->origin;
-    bool centered = f->slice != NULL;
-    int step = f->slice ? (f->depth + BLOCK - 1) / BLOCK : 1;
-    for (; depth < f->depth; depth += step) {
-        Path path;
-        Matrix m = f->base;
-        if (f->slice) {
-            Color ink;
-            flat.n = 0;
-            FanCode layer = f->slice[f->depth - 1 - depth];
-            m = layer.base;
-            if (!fan_slice(layer.code, &flat, m, f->box, &ink, NULL)) break;
-            path = view_path(&flat);
-        } else {
-            const Clip *c = f->ops[depth].clip;
-            path = c->path;
-            m = concat(m, c->ctm);
-        }
-        if (path.n < 3 || (work -= path.n) < 0) break;
-        Point last = path.v[path.n - 1].p;
-        Point first = map(m, last.x, last.y), p = first;
-        double area = 0;
-        for (int i = 0; i < path.n; ++i) {
-            if (i && path.v[i].verb == MOVE) goto done;
-            Point q = path.v[i].p;
-            q = map(m, q.x, q.y);
-            area += cross(sub(p, first), sub(q, first));
-            p = q;
-        }
-        for (int i = 0; i < path.n; ++i) {
-            Point q = path.v[i].p;
-            q = map(m, q.x, q.y);
-            Point d = area > 0 ? sub(q, p) : sub(p, q);
-            Linear line = {.dx = -d.y, .dy = d.x, .offset = -cross(d, p) - 1e-8};
-            p = q;
-            Point corner = {d.y > 0 ? b.x1 : b.x0, d.x < 0 ? b.y1 : b.y0};
-            if (!d.x && !d.y) continue;
-            if (centered && parameter(&line, original) < 0) centered = false;
-            if (parameter(&line, corner) >= 0) continue;
-            if ((work -= n) < 0) goto done;
-            int k = 0;
-            while (k < n && parameter(&line, hull[k]) >= 0) ++k;
-            if (k == n) continue;
-            n = trim(&line, hull, n, out, 0, 1);
-            if (n < 3 || n > SIDES + 1) goto done;
-            // Many fine facets can survive as the boundary moves.
-            // Replace the smallest ear by its chord. This can only
-            // shrink the kernel, and keeps work per half-plane bounded.
-            if (n > SIDES) {
-                int least = 0;
-                double best = INFINITY;
-                for (int j = 0; j < n; ++j) {
-                    Point a = out[j ? j - 1 : n - 1], z = out[j + 1 < n ? j + 1 : 0];
-                    double area2 = fabs(cross(sub(a, out[j]), sub(z, out[j])));
-                    if (area2 < best) {
-                        best = area2;
-                        least = j;
-                    }
-                }
-                --n;
-                memmove(out + least, out + least + 1, (size_t)(n - least) * sizeof *out);
-            }
-            b = (Box){INFINITY, INFINITY, -INFINITY, -INFINITY};
-            for (int j = 0; j < n; ++j) {
-                Point a = hull[j] = out[j];
-                if (a.x < b.x0) b.x0 = a.x;
-                if (a.y < b.y0) b.y0 = a.y;
-                if (a.x > b.x1) b.x1 = a.x;
-                if (a.y > b.y1) b.y1 = a.y;
-            }
-        }
-        Point center = {0};
-        for (int i = 0; i < n; ++i) {
-            center.x += hull[i].x;
-            center.y += hull[i].y;
-        }
-        f->origin = (Point){center.x / n, center.y / n};
-    }
-done:
-    clear_path(&flat);
-    if (centered) f->origin = original;
-    return depth < f->depth ? depth : f->depth;
-}
-
-static bool angular(const Fan *f)
-{
-    for (int k = 0; k < f->depth; ++k) {
-        const Clip *c = f->ops[k].clip;
-        Matrix m = concat(f->base, c->ctm);
-        Path path = c->path;
-        if (path.n < 3) return false;
-        Point p = path.v[path.n - 1].p;
-        p = sub(map(m, p.x, p.y), f->origin);
-        int dir = 0;
-        for (int i = 0; i < path.n; ++i) {
-            Point q = path.v[i].p;
-            q = sub(map(m, q.x, q.y), f->origin);
-            if (p.x != q.x || p.y != q.y) {
-                double d = cross(p, q);
-                if (!dir) dir = d > 0 ? 1 : -1;
-                if (dir * d <= 1e-10) return false;
-            }
-            p = q;
-        }
-    }
-    return true;
-}
-
-// The decoder and painter share the existing workers. While a flow
-// owns the pool, let workers finishing a compressed fragment claim
-// sectors of the current window as well. A ticket represents a worker,
-// not a sector, so the queue need not be locked for each ray bundle.
-typedef struct {
-    Job job;
-    void *ctx;
-    int count;
-    _Atomic int next;
-} FanWork;
-
-static bool fan_worker(void *arg, int job, int slot)
-{
-    (void)job;
-    FanWork *w = arg;
-    for (;;) {
-        int i = atomic_fetch_add_explicit(&w->next, 1, memory_order_relaxed);
-        if (i >= w->count) return true;
-        if (!w->job(w->ctx, i, slot)) return false;
-    }
-}
-
-static bool fan_ahead(struct FanReader *r);
-
-static bool fan_parallel(Pool *pool, const Fan *f, int n, Job job, void *arg)
-{
-    if (!f->reader) return parallel(pool, n, job, arg);
-    Ticket worker[32];
-    int helpers = pool_threads(pool) - 1;
-    if (helpers > 32) helpers = 32;
-    if (helpers > n - 1) helpers = n - 1;
-    FanWork w = {.job = job, .ctx = arg, .count = n};
-    for (int i = 0; i < helpers; ++i) submit(pool, worker + i, fan_worker, &w, i, true);
-    // Only the owner touches the decoder. While workers process
-    // this block, it can collect the next loan and locate its layers.
-    bool ok = fan_ahead(f->reader);
-    if (!fan_worker(&w, 0, 0)) ok = false;
-    for (int i = helpers - 1; i >= 0; --i)
-        if (!receive_ticket(pool, worker + i)) ok = false;
-    return ok;
-}
-
-// At a boundary between portions of a program only the colors on the
-// surviving front and the current fill can ever be used again. Change
-// their indices while all workers are idle, before recycling the palette.
-static bool run_fan(Pool *pool, Fan *state, int layers)
-{
-    if (state->tail.v) return read_tail(state, 0, layers);
-    int live = 0;
-    if (!state->sector) {
-        state->block = pool_threads(pool) > 1 ? 512 : 192;
-#if defined(__APPLE__) && defined(__aarch64__)
-        // A streamed pass wakes a ticket per helper. On Darwin, amortize
-        // that cost over more layers, with bounded double-buffer storage.
-        int threads = pool_threads(pool);
-        if (state->reader && threads > 4) state->block = 128 * (threads < 12 ? threads : 12);
-#endif
-        state->path = mem_zero(2 * state->block, sizeof *state->path);
-        state->sector = mem_zero(SECTORS, sizeof *state->sector);
-        state->lines = mem_new((size_t)state->im->w * pool_threads(pool), sizeof *state->lines);
-        if (!state->path || !state->sector || !state->lines) return false;
-    } else {
-        for (int i = 0; i < SECTORS; ++i) live += state->sector[i].n - 1;
-        if (live > (1 << 20)) return false;
-    }
-    Channels *color = mem_new((size_t)live + layers + 1, sizeof *color);
-    if (!color) return false;
-    color[live] = state->color ? state->color[state->depth] : (Channels){0};
-    if (live)
-        for (int i = 0, k = 0; i < SECTORS; ++i) {
-            Sector *s = state->sector + i;
-            for (int j = 1; j < s->n; ++j) {
-                color[k] = state->color[s->old[j].outside];
-                s->old[j].outside = k++;
-            }
-        }
-    mem_free(state->color);
-    state->color = color;
-    state->offset = state->begin = live;
-    int depth = state->depth = live + layers;
-    Fan f = *state;
-    FanPath *storage = state->path;
-    if (!layers) return fan_parallel(pool, &f, SECTORS, sweep_fan, &f);
-    int ink = f.begin;
-    // Divide the window evenly so a short tail need not wake the
-    // entire pool for just a few layers. Keep the allocated stride
-    // in state for the next window and for cleanup.
-    int blocks = (layers + f.block - 1) / f.block;
-    f.block = (layers + blocks - 1) / blocks;
-    f.count = f.block;
-    bool ok = fan_parallel(pool, &f, (f.count + BAND - 1) / BAND, index_fan, &f);
-    while (ok && f.count) {
-        // An edge separating equal consecutive colors contributes zero.
-        for (int i = 0; i < f.count; ++i) {
-            int k = f.begin + i;
-            if (f.slice && f.path[i].n < 0) {
-                f.more = true;
-                f.count = i;
-                if ((!f.begin || i) && !fan_parallel(pool, &f, SECTORS, sweep_fan, &f)) return false;
-                return read_tail(state, k - f.offset, layers);
-            }
-            if (f.mixed || memcmp(&f.color[ink], &f.color[k], sizeof *f.color)) ink = k;
-            f.path[i].ink = ink;
-        }
-        Fan next = f;
-        next.begin += f.count;
-        next.count = depth - next.begin < f.block ? depth - next.begin : f.block;
-        next.path = f.path == storage ? storage + f.block : storage;
-        FanJobs jobs = {&f, &next};
-        ok = fan_parallel(pool, &f, SECTORS + (next.count + BAND - 1) / BAND, fan_jobs, &jobs);
-        f = next;
-    }
-    return ok;
-}
-
-static void clear_fan(Fan f)
-{
-    if (f.sector)
-        for (int i = 0; i < SECTORS; ++i) {
-            Sector *s = f.sector + i;
-            budget_resize(f.scratch, s->old, 0);
-            budget_resize(f.scratch, s->next, 0);
-            budget_resize(f.scratch, s->points, 0);
-            reset(&s->pixels);
-            budget_resize(f.scratch, s->marks.v, 0);
-            mem_free(s->row);
-        }
-    mem_free(f.sector);
-    mem_free(f.extra.pixels);
-    drop_parts(&f.tail);
-    if (f.path)
-        for (int i = 0; i < 2 * f.block; ++i) budget_resize(f.scratch, f.path[i].v, 0);
-    mem_free(f.path);
-    mem_free(f.color);
-    mem_free(f.lines);
-}
-
-static bool paint_fan(Pool *pool, Frame *im, Box box, Matrix base, const Coat *ops, int depth)
-{
-    if (depth <= BLOCK || depth > (1 << 20) || (int64_t)im->w * im->h > (1 << 22) || box.x1 - box.x0 < 1e-5 ||
-        box.y1 - box.y0 < 1e-5)
-        return false;
-    Budget scratch = {.limit = 256u << 20};
-    Fan f = {.im = im,
-             .ops = ops,
-             .scratch = &scratch,
-             .depth = depth,
-             .total = depth,
-             .base = base,
-             .box = box,
-             .origin = {.5 * (box.x0 + box.x1), .5 * (box.y0 + box.y1)}};
-    // A translated or shrinking stack can have a kernel far from the
-    // middle of the page. Intersect control hull boxes for a candidate
-    // point, then still prove angular monotonicity on every actual path.
-    Box hull = box;
-    for (int i = 0; i < depth; ++i) {
-        const Clip *c = ops[i].clip;
-        if (ops[i].marks) f.mixed = true;
-        Matrix m = concat(base, c->ctm);
-        Box b = {INFINITY, INFINITY, -INFINITY, -INFINITY};
-        for (int j = 0; j < c->path.n; ++j) {
-            if (!i && j && c->path.v[j].verb == MOVE) return false;
-            Point p = c->path.v[j].p;
-            p = map(m, p.x, p.y);
-            if (p.x < b.x0) b.x0 = p.x;
-            if (p.y < b.y0) b.y0 = p.y;
-            if (p.x > b.x1) b.x1 = p.x;
-            if (p.y > b.y1) b.y1 = p.y;
-        }
-        hull = intersect(hull, b);
-        // The last clips may have no common point. The prefix can
-        // still be swept in sectors, leaving just the tail to reveal.
-        if (!nonempty(hull)) break;
-    }
-    f.origin = (Point){.5 * (hull.x0 + hull.x1), .5 * (hull.y0 + hull.y1)};
-    if (!nonempty(hull) || !angular(&f)) {
-        depth = shared_origin(&f);
-        if (depth <= BLOCK ||
-            !(f.origin.x > box.x0 && f.origin.x < box.x1 && f.origin.y > box.y0 && f.origin.y < box.y1))
-            return false;
-        f.depth = depth;
-        if (depth < f.total) f.mixed = true;
-    }
-    bool ok = run_fan(pool, &f, depth);
-    if (ok && f.mixed) ok = fan_marks(&f);
-    // Nothing above modified the frame. All storage for the final
-    // reduction is already reserved, so fallback is safe on failure.
-    if (ok) ok = parallel(pool, (im->h + BAND - 1) / BAND, finish_fan, &f);
-    clear_fan(f);
-    return ok;
-}
-
-// Guess boundaries after fill operators. A false match (e.g. in a
-// string) makes a slice fail to parse. The ordinary interpreter then
-// starts afresh. Workers do not resolve objects or access the File.
-static const Byte *fill_end(const Byte *begin, const Byte *end)
-{
-    const Byte *p = begin;
-    while ((p = memchr(p, 'f', (size_t)(end - p)))) {
-        const Byte *op = p++;
-        if (op == begin || !white(op[-1])) continue;
-        if (p < end && *p == '*') ++p;
-        if (p == end || delim(*p)) return p;
-    }
-    return NULL;
-}
-
-// The stream reader and the ordinary interpreter feed exactly the
-// same pair of edges to the ordered sweep for a clipped rectangle.
-static bool record_box(Drawing *d, Box b, Color color)
-{
-    if (!nonempty(b)) return true;
-    if (d->count == (1 << 18)) return false;
-    if (d->count == d->cap) {
-        int cap = d->cap ? 2 * d->cap : 32;
-        Color *rgb = mem_resize(d->rgb, (size_t)cap, sizeof *rgb);
-        if (!rgb) return false;
-        d->cap = cap;
-        d->rgb = rgb;
-    }
-    int k = d->count++;
-    d->rgb[k] = color;
-    return push_side(&d->scene, (Side){b.y0, b.y1, b.x0, 0, k}) && push_side(&d->scene, (Side){b.y0, b.y1, b.x1, 0, k});
-}
-
-// An axial rectangle remains a box in device space. A path can hold
-// many such contours. Retain the fraction of each pixel it intersects,
-// including orientation, rather than a path plus a second edge list.
-// Coordinates below are offsets from the pixel corner in [0,1].
-typedef struct {
-    float left, top, right, bottom;
-    int prev;
-} BoxPiece;
-typedef struct {
-    Matrix ctm;
-    Box clip;
-    Color color;
-} BoxState;
-// Group nearby pixels so that all their lists fit in the same cache.
-enum { BIN = 1024 };
-typedef struct {
-    BoxPiece *v;
-    int n, cap;
-} BoxBin;
-typedef struct {
-    BoxState state, saved[128];
-    Matrix page;
-    int depth, contours, clips;
-    Box first;
-    bool reverse, even, probe, compound;
-    Frame im;
-    Pool *pool;
-    Buffer pending;
-    BoxBin *bins;
-    Drawing *scene;
-    int *active;
-    int used, work;
-    Budget memory;
-    Byte rgb[3];
-    size_t decoded;
-} Rectangles;
-
-static bool scatter_box(Rectangles *r, Box b, bool reverse)
-{
-    if (!nonempty(b)) return true;
-    int left = (int)b.x0, top = (int)b.y0;
-    int right = (int)ceil(b.x1), bottom = (int)ceil(b.y1);
-    if ((r->work -= (right - left) * (bottom - top)) < 0) return false;
-    for (int y = top; y < bottom; ++y) {
-        float a = y == top ? (float)(b.y0 - y) : 0;
-        float z = y + 1 == bottom ? (float)(b.y1 - y) : 1;
-        for (int x = left; x < right; ++x) {
-            float l = x == left ? (float)(b.x0 - x) : 0;
-            float h = x + 1 == right ? (float)(b.x1 - x) : 1;
-            int k = y * r->im.w + x;
-            BoxBin *bin = r->bins + k / BIN;
-            if (bin->n + 1 >= bin->cap) {
-                int cap = bin->cap ? 2 * bin->cap : 32;
-                BoxPiece *v = budget_resize(&r->memory, bin->v, (size_t)cap * sizeof *v);
-                if (!v) return false;
-                bin->v = v;
-                bin->cap = cap;
-            }
-            if (!bin->n) r->active[r->used++] = k / BIN;
-            bin->v[++bin->n] = (BoxPiece){reverse ? h : l, a, reverse ? l : h, z, k % BIN};
-        }
-    }
-    return true;
-}
-
-typedef struct {
-    float at;
-    unsigned bit;
-    int step;
-} Cut;
-
-static inline void insert_cut(Cut *v, int n, Cut e)
-{
-    while (n && v[n - 1].at > e.at) {
-        v[n] = v[n - 1];
-        --n;
-    }
-    v[n] = e;
-}
-
-// Integrate the exact winding between sorted sides. A change in x
-// toggles one pair of horizontal sides. Most pixels have only one or
-// two contributions, for which the overlap has a closed form.
-static double box_coverage(const BoxPiece *pieces, int index, bool even)
-{
-    BoxPiece a = pieces[index];
-    double area = fabs(a.right - a.left) * (a.bottom - a.top);
-    if (!a.prev) return area;
-    BoxPiece b = pieces[a.prev];
-    if (!b.prev) {
-        area += fabs(b.right - b.left) * (b.bottom - b.top);
-        double x = fmin(fmax(a.right, a.left), fmax(b.right, b.left)) -
-                   fmax(fmin(a.right, a.left), fmin(b.right, b.left));
-        double y = fmin(a.bottom, b.bottom) - fmax(a.top, b.top);
-        bool twice = even || ((a.right < a.left) != (b.right < b.left));
-        return x > 0 && y > 0 ? area - x * y * (twice ? 2 : 1) : area;
-    }
-    Cut xs[64], ys[64];
-    int n = 0;
-    while (index) {
-        if (n == 64) return -1;
-        BoxPiece p = pieces[index];
-        unsigned bit = 1u << (n / 2);
-        int sign = p.right < p.left ? -1 : 1;
-        insert_cut(xs, n, (Cut){p.left, bit, 0});
-        insert_cut(xs, n + 1, (Cut){p.right, bit, 0});
-        insert_cut(ys, n, (Cut){p.top, bit, sign});
-        insert_cut(ys, n + 1, (Cut){p.bottom, bit, -sign});
-        index = p.prev;
-        n += 2;
-    }
-    unsigned live = 0;
-    area = 0;
-    for (int i = 0; i + 1 < n; ++i) {
-        live ^= xs[i].bit;
-        if (!live || xs[i].at == xs[i + 1].at) continue;
-        double height = 0;
-        int winding = 0;
-        for (int j = 0; j + 1 < n; ++j) {
-            if (ys[j].bit & live) winding += ys[j].step;
-            if (winding & (even ? 1 : -1)) height += ys[j + 1].at - ys[j].at;
-        }
-        area += height * (xs[i + 1].at - xs[i].at);
-    }
-    return area;
-}
-
-static inline void mix_box(Byte *dst, const Byte *rgb, float a)
-{
-    if (a >= .99999f) memcpy(dst, rgb, 3);
-    else if (a > 0)
-        for (int i = 0; i < 3; ++i) dst[i] = (Byte)(dst[i] + (rgb[i] - dst[i]) * a + .5f);
-}
-
-static bool paint_boxes(void *arg, int job, int slot)
-{
-    (void)slot;
-    Rectangles *r = arg;
-    int end = (job + 1) * 8;
-    if (end > r->used) end = r->used;
-    int head[BIN] = {0}, touched[BIN];
-    for (int i = job * 8; i < end; ++i) {
-        int base = r->active[i];
-        BoxBin *bin = r->bins + base;
-        int n = 0;
-        // The pixel number becomes a link to the previous fragment.
-        for (int j = 1; j <= bin->n; ++j) {
-            BoxPiece *p = bin->v + j;
-            int k = p->prev;
-            p->prev = head[k];
-            if (!head[k]) touched[n++] = k;
-            head[k] = j;
-        }
-        for (int j = 0; j < n; ++j) {
-            int k = touched[j];
-            double a = box_coverage(bin->v, head[k], r->even);
-            if (a < -.5) return false;
-            mix_box(r->im.data + 3 * (base * BIN + k), r->rgb, (float)a);
-            head[k] = 0;
-        }
-        bin->n = 0;
-    }
-    return true;
-}
-
-static bool end_boxes(Rectangles *r, bool fill)
-{
-    Color color = r->state.color;
-    r->rgb[0] = channel((float)color.r);
-    r->rgb[1] = channel((float)color.g);
-    r->rgb[2] = channel((float)color.b);
-    if (r->contours == 1) {
-        // A single, possibly page-sized, rectangle needs no storage.
-        Box b = r->first;
-        if (fill && nonempty(b)) {
-            int right = (int)ceil(b.x1), bottom = (int)ceil(b.y1);
-            if ((r->work -= (bottom - (int)b.y0) * (right - (int)b.x0)) < 0) return false;
-            for (int y = (int)b.y0; y < bottom; ++y) {
-                double h = fmin(y + 1, b.y1) - fmax(y, b.y0);
-                for (int x = (int)b.x0; x < right; ++x) {
-                    double w = fmin(x + 1, b.x1) - fmax(x, b.x0);
-                    mix_box(r->im.data + 3 * (y * r->im.w + x), r->rgb, (float)(w * h));
-                }
-            }
-        }
-    } else if (fill) {
-        Pool *pool = r->contours > 4096 ? r->pool : NULL;
-        if (!parallel(pool, (r->used + 7) / 8, paint_boxes, r)) return false;
-    } else
-        for (int i = 0; i < r->used; ++i) r->bins[r->active[i]].n = 0;
-    r->used = r->contours = 0;
-    return true;
-}
-
-// Saved states affect only the next contour. A path is consumed
-// by one fill or n. A clip must be a single box. A fractional clip
-// shared by successive paints belongs to the geometric sweep.
-static bool box_commands(Rectangles *r, Lexer *code, bool final)
-{
-    Drawing *d = r->scene;
-    Lexer s = *code;
-    BoxState *state = &r->state;
-    for (;;) {
-        if (!spaces(&s)) return false;
-        if (s.p == s.end || (!final && s.end - s.p < 256)) break;
-        Lexer p = s;
-        Box b;
-        bool reverse;
-        if (read_rectangle(&p, &b, &reverse)) {
-            if (!final && p.p == p.end) return false;
-            s = p;
-            if (r->contours && r->probe) {
-                r->compound = true;
-                return true;
-            }
-            if (r->contours && d) return false;
-            Matrix m = concat(r->page, state->ctm);
-            if (!matrix_ok(m)) return false;
-            b = intersect(mapped_box(m, b), state->clip);
-            if (!r->contours) {
-                r->first = b;
-                r->reverse = reverse;
-            } else if ((r->contours == 1 && !scatter_box(r, r->first, r->reverse)) || !scatter_box(r, b, reverse))
-                return false;
-            ++r->contours;
-        } else if (r->contours) {
-            Obj op = token(&s);
-            if (word(op, "W") || word(op, "W*")) {
-                if (r->contours != 1) return false;
-                b = state->clip = r->first;
-                if (r->probe && ++r->clips >= 2) return true;
-                if (!r->probe && !d && nonempty(b) &&
-                    (b.x0 != floor(b.x0) || b.x1 != floor(b.x1) || b.y0 != floor(b.y0) || b.y1 != floor(b.y1)))
-                    return false;
-                op = token(&s);
-            }
-            if (!final && s.p == s.end) return false;
-            r->even = word(op, "f*");
-            bool fill = r->even || word(op, "f") || word(op, "F");
-            if (!fill && !word(op, "n")) return false;
-            if (r->probe || d) {
-                if (d && fill && !record_box(d, r->first, state->color)) return false;
-                r->contours = 0;
-            } else if (!end_boxes(r, fill)) return false;
-        } else if (quick_op(&s, 'q')) {
-            if (r->depth == 128) return false;
-            r->saved[r->depth++] = *state;
-        } else if (quick_op(&s, 'Q')) {
-            if (!r->depth) return false;
-            *state = r->saved[--r->depth];
-        } else {
-            double v[6];
-            int n = 0;
-            while (n < 6 && quick_number(&s, v + n)) ++n;
-            Obj op = token(&s);
-            if (!final && s.p == s.end) return false;
-            if (n == 1 && (word(op, "w") || word(op, "M") || word(op, "J") || word(op, "j") || word(op, "i"))) continue;
-            if (n == 6 && word(op, "cm")) {
-                Matrix m = {v[0], v[1], v[2], v[3], v[4], v[5]};
-                state->ctm = concat(state->ctm, m);
-                if (!matrix_ok(state->ctm) || !axial(state->ctm)) return false;
-            } else if ((n == 3 && word(op, "rg")) || (n == 1 && word(op, "g"))) {
-                for (int j = 0; j < n; ++j)
-                    if (v[j] < 0 || v[j] > 1) return false;
-                state->color = n == 1 ? (Color){v[0], v[0], v[0]} : (Color){v[0], v[1], v[2]};
-            } else return false;
-        }
-    }
-    *code = s;
-    return !r->probe && (!final || (!r->depth && !r->contours));
-}
-
-static void order_sides(Pool *pool, Outline *p);
-
-static bool raster_scene(Pool *pool, Frame *im, Drawing *d)
-{
-    if (!d->scene.n) return true;
-    order_sides(pool, &d->scene);
-    double lo = d->scene.v[0].y, hi = -INFINITY;
-    for (int i = 0; i < d->scene.n; ++i)
-        if (d->scene.v[i].end > hi) hi = d->scene.v[i].end;
-    int y0 = lo <= 0 ? 0 : lo >= im->h ? im->h : (int)floor(lo);
-    int y1 = hi <= 0 ? 0 : hi >= im->h ? im->h : (int)ceil(hi);
-    if (y0 >= y1) return true;
-    int b0 = y0 / BAND, b1 = (y1 + BAND - 1) / BAND;
-    Raster r = {d, im, b0};
-    return parallel(b1 - b0 <= 2 ? NULL : pool, b1 - b0, raster_band, &r);
-}
-
-enum { FAN_LIMIT = 128 << 20, FAN_WINDOW = 2 << 20 };
-
-// A split can fall inside an operator. Carry its bytes and any
-// unfinished path, never a pointer into a retired decoder window.
-static bool box_feed(void *ctx, Bytes part)
-{
-    Rectangles *r = ctx;
-    if (part.len > FAN_LIMIT - r->decoded) return false;
-    r->decoded += part.len;
-    for (size_t i = 0; i < part.len;) {
-        size_t n = part.len - i;
-        if (n > (64u << 10)) n = 64u << 10;
-        if (!append(&r->pending, part.data + i, n, 128u << 10)) return false;
-        Lexer s = lexer(bytes(&r->pending));
-        if (!box_commands(r, &s, false)) return false;
-        r->pending.len = (size_t)(s.end - s.p);
-        if (r->pending.len) memmove(r->pending.data, s.p, r->pending.len);
-        i += n;
-    }
-    return true;
-}
-
-// The streams of a page to be read piece by piece, each plain or packed by Flate.
-static bool fronts(File *file, Payload *part, int n)
-{
-    for (int i = 0; i < n; ++i)
-        if (!stream_front(file, part + i) || part[i].data.len > FAN_LIMIT) return false;
-    return true;
-}
-
-static Byte *box_page(File *file, Frame *im, Matrix page, Lexer hint, Payload *part, int n)
-{
-    Box window = {0, 0, im->w, im->h};
-    Rectangles r = {.page = page, .state = {.ctm = IDENTITY, .clip = window}, .probe = true};
-    if (!box_commands(&r, &hint, true) || !fronts(file, part, n)) return NULL;
-    Pool *pool = file_pool(file);
-    Drawing boxes = {.boxes = true};
-    bool compound = r.compound;
-    r = (Rectangles){
-        .page = page, .state = {.ctm = IDENTITY, .clip = window}, .pool = pool, .im = *im, .work = 64000000};
-    size_t cells = (size_t)im->w * im->h;
-    int bins = (int)((cells + BIN - 1) / BIN);
-    bool ok = true;
-    r.im.data = NULL;
-    if (compound) {
-        r.memory.limit = 96u << 20;
-        r.bins = mem_zero((size_t)bins, sizeof(BoxBin));
-        r.active = mem_new((size_t)bins, sizeof(int));
-        r.im.data = mem_picture(3 * cells);
-        ok = r.bins && r.active && r.im.data;
-        if (ok) memset(r.im.data, 255, 3 * cells);
-    } else r.scene = &boxes;
-    for (int i = 0; ok && i < n; ++i) {
-        if (i && !box_feed(&r, (Bytes){(const Byte *)"\n", 1})) {
-            ok = false;
-            break;
-        }
-        ok = part[i].count ? flate_send(part[i].data, box_feed, &r, FAN_LIMIT - r.decoded) : box_feed(&r, part[i].data);
-    }
-    Lexer tail = lexer(bytes(&r.pending));
-    ok = ok && box_commands(&r, &tail, true);
-    discard(&r.pending);
-    if (ok && r.scene) {
-        r.im.data = boxes.count ? mem_picture(3 * cells) : NULL;
-        if (r.im.data) memset(r.im.data, 255, 3 * cells);
-        ok = r.im.data && raster_scene(pool, &r.im, &boxes);
-    }
-    mem_free(boxes.scene.v);
-    mem_free(boxes.rgb);
-    if (r.bins)
-        for (int i = 0; i < bins; ++i) budget_resize(&r.memory, r.bins[i].v, 0);
-    mem_free(r.bins);
-    mem_free(r.active);
-    if (!ok) {
-        mem_picture_free(r.im.data);
-        return NULL;
-    }
-    return r.im.data;
-}
-
-// A prefix is only a hint to avoid a second inflate for unrelated
-// pages. Verify the complete streams and every byte of the program
-// before allowing any of the speculative work to reach the output.
-typedef struct {
-    Buffer pending;
-    FanCode *code;
-    Fan fan;
-    Paper paper;
-    Pool *pool;
-    Matrix base;
-    size_t decoded;
-    int cap, layers;
-    bool serial, tried;
-    Byte *raster;
-} FanProgram;
-
-// Collect complete layers from a borrowed range. Leave the leading
-// bytes of the next one with the caller, including a possible partial
-// operator at the very end.
-static bool fan_collect(FanProgram *data, Lexer *code, bool complete, int *count)
-{
-    Lexer s = *code;
-    if (!data->layers && !*count && !fan_setup(&s, &data->base, data->fan.box, &data->paper)) return false;
-    const Byte *end;
-    int n = *count;
-    while ((end = fill_end(s.p, s.end)) && (complete || end != s.end)) {
-        if (data->layers + n == (1 << 20)) return false;
-        if (n == data->cap) {
-            int cap = data->cap ? 2 * data->cap : 256;
-            FanCode *v = mem_resize(data->code, (size_t)cap, sizeof *v);
-            if (!v) return false;
-            data->code = v;
-            data->cap = cap;
-        }
-        // Only a leading matrix can change the coordinates of a
-        // complete layer. The layer parser rejects any other change.
-        const Byte *m = memchr(s.p, 'm', (size_t)(end - s.p));
-        if (m && m > s.p && m[-1] == 'c') {
-            Lexer pre = {s.p, end};
-            for (;;) {
-                Lexer t = pre;
-                Matrix a;
-                if (!quick_pair(&t, &a.a, &a.b) || !quick_pair(&t, &a.c, &a.d) || !quick_pair(&t, &a.e, &a.f) ||
-                    !word(token(&t), "cm"))
-                    break;
-                data->base = concat(data->base, a);
-                if (!matrix_ok(data->base)) return false;
-                pre = t;
-            }
-            s.p = pre.p;
-        }
-        data->code[n++] = (FanCode){{s.p, end}, data->base};
-        s.p = end;
-    }
-    *code = s;
-    *count = n;
-    return true;
-}
-
-static bool fan_flush(FanProgram *data, const FanCode *code, int n, bool final)
-{
-    Fan *f = &data->fan;
-    f->slice = code;
-    f->more = !final;
-    if (!data->layers) {
-        f->depth = n;
-        if (n <= BLOCK) return false;
-        Point center = f->origin;
-        if (shared_origin(f) != n ||
-            !(f->origin.x > 0 && f->origin.x < f->im->w && f->origin.y > 0 && f->origin.y < f->im->h))
-            f->origin = center;
-    }
-    data->layers += n;
-    return (n || final) && run_fan(data->pool, f, n);
-}
-
-static bool fan_portion(FanProgram *data, bool final)
-{
-    Buffer *b = &data->pending;
-    if (!b->len) return final && data->layers && fan_flush(data, NULL, 0, true);
-    Lexer s = lexer(bytes(b));
-    int n = 0;
-    if (!fan_collect(data, &s, final, &n) || (final && !fan_begin(&s, NULL)) || !fan_flush(data, data->code, n, final))
-        return false;
-    b->len = (size_t)(s.end - s.p);
-    if (b->len) memmove(b->data, s.p, b->len);
-    return true;
-}
-
-static bool fan_feed(void *ctx, Bytes part)
-{
-    FanProgram *data = ctx;
-    if (part.len > FAN_LIMIT - data->decoded) return false;
-    data->decoded += part.len;
-    size_t window = FAN_WINDOW;
-    if (data->pending.len + part.len > window && !fan_portion(data, false)) return false;
-    return append(&data->pending, part.data, part.len, window);
-}
-
-// Keep each layer in the decoder's own storage until the workers
-// finish this window. Only the layer straddling a split needs copying.
-// Its two pieces fit into the decoder's spare space in the common case.
-static bool fan_borrow(FanProgram *data, Buffer part, int *count)
-{
-    if (part.len > FAN_LIMIT - data->decoded) return false;
-    data->decoded += part.len;
-    Buffer *tail = &data->pending;
-    Lexer s = lexer(bytes(&part));
-    if (tail->len) {
-        size_t room = part.cap - part.len;
-        if (tail->len >= room || tail->len > 8192) return false;
-        size_t take = room - tail->len;
-        if (take > 8192) take = 8192;
-        if (take > part.len) take = part.len;
-        Byte *p = part.data + part.len;
-        memcpy(p, tail->data, tail->len);
-        memcpy(p + tail->len, part.data, take);
-        const Byte *limit = p + tail->len + take;
-        const Byte *end = fill_end(p, limit);
-        if (!end || end == limit || end < p + tail->len) return false;
-        Lexer seam = {p, end};
-        if (!fan_collect(data, &seam, true, count) || seam.p != end) return false;
-        s.p += end - (p + tail->len);
-        tail->len = 0;
-    }
-    return fan_collect(data, &s, false, count) && append(tail, s.p, (size_t)(s.end - s.p), FAN_WINDOW);
-}
-
-// Two disjoint sets of loans and layer indices. The painter only
-// references the current set. The owner writes the other one, with a
-// single, ordered cursor for changes of matrix and split operators.
-enum { LOANS = 2 };
-typedef struct FanReader {
-    FanProgram *data;
-    FlateFlow *flow;
-    int left, count, used;
-    Buffer part[LOANS];
-} FanReader;
-
-static bool fan_ahead(FanReader *r)
-{
-    if (!r->left || r->used == LOANS) return true;
-    Buffer *b = r->part + r->used;
-    --r->left;
-    if (!flate_next(r->flow, b, NULL)) return false;
-    if (!b->len) {
-        r->left = 0;
-        return true;
-    }
-    ++r->used;
-    return fan_borrow(r->data, *b, &r->count);
-}
-
-static bool fan_read(FanProgram *data, Bytes raw)
-{
-    int n = 0;
-    size_t room = FAN_LIMIT - data->decoded;
-    FlateFlow *flow =
-        !data->serial && !data->pending.len && raw.len >= (1u << 20) ? flate_lend(raw, room, data->pool, &n) : NULL;
-    if (!flow) return flate_send(raw, fan_feed, data, room);
-    FanReader next = {.data = data, .flow = flow, .left = n};
-    data->tried = true;
-    data->fan.reader = &next;
-    FanCode *spare = NULL;
-    int room_for_code = 0;
-    bool ok = true;
-    while (ok && (next.left || next.used)) {
-        if (!next.used) ok = fan_ahead(&next);
-        if (!ok || !next.used) break;
-        FanReader current = next;
-        next = (FanReader){.data = data, .flow = flow, .left = current.left};
-        FanCode *code = data->code;
-        int cap = data->cap;
-        data->code = spare;
-        data->cap = room_for_code;
-        ok = fan_flush(data, code, current.count, false);
-        for (int j = 0; j < current.used; ++j) flate_recycle(flow, current.part + j);
-        spare = code;
-        room_for_code = cap;
-    }
-    for (int j = 0; j < next.used; ++j) flate_recycle(flow, next.part + j);
-    mem_free(spare);
-    data->fan.reader = NULL;
-    return flate_end(flow) && ok;
-}
-
-static bool fan_streams(File *file, Payload *part, int n, FanProgram *data)
-{
-    Box window = data->fan.box;
-    Matrix page = data->base;
-    int probe = 0;
-    // Probe the first long stream. An unrelated first paint
-    // should be enough to reject a whole-page interpretation.
-    for (int i = 0; i < n; ++i)
-        if (part[probe].data.len < (16 << 10) && part[i].data.len > part[probe].data.len) probe = i;
-    if (part[probe].data.len < (16 << 10)) return false;
-    Byte p[4096];
-    size_t len = stream_peek(part + probe, p, sizeof p);
-    int clips = 0;
-    for (size_t i = 1; i + 1 < len; ++i)
-        if (p[i] == 'W' && white(p[i - 1]) && (p[i + 1] == '*' || white(p[i + 1]))) ++clips;
-    if (clips < 2) goto rectangles;
-    if (!fronts(file, part, n)) return false;
-
-    Buffer *out = &data->pending;
-    for (int i = 0; i < n; ++i) {
-        const Bytes raw = part[i].data;
-        if (!raw.len) continue;
-        if (i == probe) {
-            if (out->len) {
-                Lexer header = {out->data, out->data + out->len};
-                if (!fan_setup(&header, &data->base, window, &data->paper) || !spaces(&header) ||
-                    header.p != header.end)
-                    return false;
-                discard(out);
-            }
-            // Two W tokens alone are common in unrelated drawings.
-            // Check that the first paint has the required syntax too.
-            Matrix m = data->base;
-            Lexer sample = {p, p + len};
-            Paper paper = data->paper;
-            if (!fan_setup(&sample, &m, window, &paper)) return false;
-            sample.end = fill_end(sample.p, sample.end);
-            Builder path = {0};
-            Color ink;
-            bool valid = sample.end && fan_slice(sample, &path, m, window, &ink, NULL);
-            clear_path(&path);
-            if (!valid) goto rectangles;
-        }
-        if (out->len && !fan_feed(data, (Bytes){(const Byte *)"\n", 1})) return false;
-        if (part[i].count) {
-            if (!fan_read(data, raw)) return false;
-            mem_past(raw.data, raw.len);
-        } else {
-            for (size_t j = 0; j < raw.len; j += FAN_WINDOW / 2) {
-                size_t size = raw.len - j < FAN_WINDOW / 2 ? raw.len - j : FAN_WINDOW / 2;
-                if (!fan_feed(data, (Bytes){raw.data + j, size})) return false;
-            }
-        }
-    }
-    return fan_portion(data, true);
-rectangles:
-    data->raster = box_page(file, data->fan.im, page, (Lexer){p, p + len}, part, n);
-    return data->raster != NULL;
-}
-
-static bool fan_program(File *file, Obj contents, FanProgram *data)
-{
-    enum { PARTS = 63 };
-    Payload part[PARTS];
-    const bool list = contents.kind == ARRAY;
-    Lexer s = list ? elements(contents) : (Lexer){0};
-    int n = 0;
-    bool ok = list || contents.kind == DICT;
-    for (Obj v = list ? object(&s) : contents; ok && v.kind; v = list ? object(&s) : (Obj){0}) {
-        ok = n < PARTS && (!list || v.kind == REF) && stream_open(file, v, part + n);
-        if (!ok) break;
-        const Payload *one = part + n++;
-        ok = one->data.len <= FAN_LIMIT && (!one->count || !one->filter[one->count - 1].params.kind);
-    }
-    ok = ok && n && fan_streams(file, part, n, data);
-    while (n--) stream_close(part + n);
-    return ok;
-}
-
-bool clip_page(File *file, const Page *page, Frame *im)
-{
-    if ((int64_t)im->w * im->h > (1 << 22) || !axial(page->ctm) || field(page->dict, "Annots").kind) return false;
-    Budget scratch = {.limit = 256u << 20};
-    Box window = {0, 0, im->w, im->h};
-    Pool *pool = file_pool(file);
-    FanProgram data = {.paper.ground = {1, 1, 1},
-                       .base = page->ctm,
-                       .pool = pool,
-                       .fan = {.im = im, .box = window, .origin = {.5 * im->w, .5 * im->h}, .scratch = &scratch}};
-    FanProgram initial = data;
-    bool ok = fan_program(file, page->contents, &data);
-    if (!ok && data.tried) {
-        discard(&data.pending);
-        mem_free(data.code);
-        clear_fan(data.fan);
-        data = initial;
-        data.serial = true;
-        ok = fan_program(file, page->contents, &data);
-    }
-    if (ok) {
-        Obj cs = get(file, page->resources, "ColorSpace");
-        ok = !field(cs, "DefaultGray").kind && !field(cs, "DefaultRGB").kind;
-    }
-    discard(&data.pending);
-    mem_free(data.code);
-    if (data.raster) {
-        if (ok) im->data = data.raster;
-        else mem_picture_free(data.raster);
-    } else if (ok) {
-        size_t bytes = (size_t)im->w * im->h * 3;
-        im->data = mem_picture(bytes);
-        if (im->data) {
-            Color c = data.paper.ground;
-            Byte rgb[] = {channel((float)c.r), channel((float)c.g), channel((float)c.b)};
-            if (rgb[0] == rgb[1] && rgb[0] == rgb[2]) memset(im->data, rgb[0], bytes);
-            else
-                for (size_t j = 0; j < bytes; j += 3) memcpy(im->data + j, rgb, 3);
-        }
-        ok = im->data && parallel(pool, (im->h + BAND - 1) / BAND, finish_fan, &data.fan);
-        if (!ok) {
-            mem_picture_free(im->data);
-            im->data = NULL;
-        }
-    }
-    clear_fan(data.fan);
-    return ok;
-}
-
-typedef struct {
-    Matrix base;
-    Box box;
-    const Clip *parent;
-    int first;
-} Branch;
-
-// A Bezier curve stays inside its control hull. A changing fill
-// rectangle can therefore be equivalent to the inherited window, or
-// to the same fixed crop as on the preceding layer.
-static bool encloses(Path path, Matrix m, Box b)
-{
-    if (!matrix_ok(m) || !nonempty(b)) return false;
-    for (int i = 0; i < path.n; ++i) {
-        Point p = path.v[i].p;
-        p = map(m, p.x, p.y);
-        if (!(p.x >= b.x0 && p.x <= b.x1 && p.y >= b.y0 && p.y <= b.y1)) return false;
-    }
-    return true;
-}
-
-static bool cover_area(const Placed *op, Box window, const Box *crop, Box *box)
-{
-    const Draw *d = op->draw;
-    const Clip *c = d->clip;
-    Box b;
-    if (d->kind != FILL || !path_box(d->path, &b)) return false;
-    if (!axial(op->ctm)) {
-        if (memcmp(&c->ctm, &d->ctm, sizeof(Matrix)) || !encloses(c->path, IDENTITY, b)) return false;
-        *box = window;
-    } else {
-        *box = intersect(window, mapped_box(op->ctm, b));
-        if (covers_window(*box, window)) *box = window;
-    }
-    if (!nonempty(*box)) return false;
-    if (crop ? !memcmp(box, crop, sizeof *box) : contains(*box, window)) return true;
-    Box common = crop ? intersect(*crop, *box) : *box;
-    if (encloses(c->path, concat(op->base, c->ctm), common)) *box = crop ? *crop : window;
-    else if (crop) return false;
-    return true;
-}
-
-static bool uniform_paper(const Frame *im, Color *color)
-{
-    const Byte *p = im->data;
-    size_t bytes = (size_t)im->w * im->h * 3;
-    if (bytes < 3 || memcmp(p, p + 3, bytes - 3)) return false;
-    *color = (Color){p[0] / 255., p[1] / 255., p[2] / 255.};
-    return true;
-}
-
-// Validate all paints before flattening even the first contour. In
-// particular, a blend can be evaluated once when its entire backdrop
-// is the solid color established by the previous covering paint.
-static int plan_branches(const Frame *im, const Placed *ops, int count, Branch *branch, Coat *coats, Detail *details,
-                         int *length, const Color *paper)
-{
-    int n = 0, depth = 0;
-    Box window = {0};
-    Branch *b = NULL;
-    int left = count;
-    for (int i = 0; i < count; ++i) {
-        const Placed *op = ops + i;
-        const Draw *d = op->draw;
-        const Clip *c = d->clip;
-        if (!c || d->ink.pattern || d->ink.mask || (d->kind != FILL && d->kind != STROKE)) return 0;
-        Coat *prior = depth ? coats + depth - 1 : NULL;
-        bool same = b && !memcmp(&op->base, &b->base, sizeof(Matrix)) &&
-                    !memcmp(&op->bounds, &ops[i - 1].bounds, sizeof(Box));
-        if (same && prior->clip == c) {
-            Box area;
-            if (cover_area(op, window, &b->box, &area)) {
-                Color ink = d->ink.color;
-                if (!plain(d->ink)) {
-                    if (prior->marks) return 0;
-                    ink = blend_rgb(prior->ink, ink, d->ink.alpha, d->ink.mode);
-                }
-                *prior = (Coat){c, ink, NULL, prior->first};
-            } else {
-                if ((!plain(d->ink) && prior->marks) || (d->kind == STROKE && d->pen.dash) || !contains(b->box, window))
-                    return 0;
-                details[i] = (Detail){op, c, prior->marks};
-                prior->marks = details + i;
-            }
-            continue;
-        }
-        // A short branch followed by a sibling is another painting
-        // inside their common parent. Retire its stack entries and
-        // evaluate those marks only where that parent remains visible.
-        if (same && c->parent && c->parent != prior->clip && contains(b->box, window)) {
-            for (int k = depth - 2; k >= b->first && depth - k <= 16; --k) {
-                if (coats[k].clip == c) break;
-                if (coats[k].clip != c->parent) continue;
-                int first = (int)(coats[k + 1].first - ops);
-                if (i - first > left) break;
-                left -= i - first;
-                prior = coats + k;
-                for (int j = first; j < i; ++j) {
-                    const Draw *a = ops[j].draw;
-                    if (!plain(a->ink) || (a->kind == STROKE && a->pen.dash)) return 0;
-                    details[j] = (Detail){ops + j, prior->clip, prior->marks};
-                    prior->marks = details + j;
-                }
-                depth = k + 1;
-                break;
-            }
-        }
-        if (!same || c->parent != prior->clip) {
-            if (prior && !plain(d->ink)) return 0;
-            // A restore followed by another cover of an ancestor
-            // discards all the paints in that subtree.
-            if (same && c->parent) {
-                int k = depth;
-                while (k > b->first && coats[k - 1].clip != c) {
-                    if (--left < 0) return 0;
-                    --k;
-                }
-                if (k > b->first) {
-                    Box area;
-                    if (!cover_area(op, window, &b->box, &area)) return 0;
-                    depth = k;
-                    coats[k - 1] = (Coat){c, d->ink.color, NULL, coats[k - 1].first};
-                    continue;
-                }
-            }
-            Draw root = *d;
-            root.clip = c->parent;
-            Placed parent = *op;
-            parent.draw = &root;
-            b = branch + n++;
-            b->parent = NULL;
-            if (!rectangular_clip(&parent, &window)) {
-                b->parent = c->parent;
-                window = op->bounds;
-            }
-            b->base = op->base;
-            b->first = depth;
-            if (!prior && paper) {
-                b->box = window;
-                details[i] = (Detail){op, c, NULL};
-                coats[depth++] = (Coat){c, *paper, details + i, op};
-                continue;
-            }
-            if (!cover_area(op, window, NULL, &b->box)) return 0;
-        } else {
-            Box area;
-            if (!cover_area(op, window, &b->box, &area)) {
-                // A push changes visibility, not the current backdrop.
-                // Carry the parent's paint list under the new mark.
-                if (!contains(b->box, window) || (!plain(d->ink) && prior->marks) || (d->kind == STROKE && d->pen.dash))
-                    return 0;
-                details[i] = (Detail){op, c, prior->marks};
-                coats[depth++] = (Coat){c, prior->ink, details + i, op};
-                continue;
-            }
-        }
-        Color ink = d->ink.color;
-        if (!plain(d->ink)) {
-            Color back;
-            if (prior) {
-                if (prior->marks) return 0;
-                back = prior->ink;
-            } else if (!uniform_paper(im, &back)) return 0;
-            ink = blend_rgb(back, ink, d->ink.alpha, d->ink.mode);
-        }
-        coats[depth++] = (Coat){c, ink, NULL, op};
-    }
-    *length = depth;
-    return n;
+    const Raster *r = arg;
+    const int y = r->first_band + job;
+    Box band = {0, y * BAND, 0, fmin((y + 1) * BAND, r->im->h)};
+    Strip *s = r->strips + slot;
+    if (!s->run && !strip_new(s, r->d, r->im->w)) return false;
+    s->sweep.work = INT64_MAX;
+    return strip_sides(r, s, y, &band) && sweep_strip(r, s, y, band);
+}
+
+// How much work marks may be in any case: for each of them 2 us and what its box has in pixels, up to
+// .2 ms. When intricate clips need much more, the ordinary painters are the faster ones.
+static int64_t allowance(const Drawing *d, Box page)
+{
+    int64_t work = 0;
+    for (int k = 0; k < d->count; ++k) {
+        const Box b = intersect(d->ink[k].box, page);
+        work += 200 + (nonempty(b) ? (int64_t)fmin((b.x1 - b.x0) * (b.y1 - b.y0), 19800) : 0);
+    }
+    return work;
+}
+
+// Returns 1, or 2 if so many marks should not take that long, which is known before anything is
+// painted, or -1 without memory. A run can be more work, as this is the most exact way, as long as
+// the page has some to spare. With hundreds of runs on a page a little for each would be too much.
+static int raster_scene(Pool *pool, Frame *im, const Drawing *d, const Cover *cover, int64_t *spare, int64_t most)
+{
+    enum { SMALL = 256, LITTLE = 2048, PIXELS = 1 << 17 };  // sides
+    double y0 = im->h, y1 = 0, area = 0;
+    for (int k = 0; k < d->count; ++k) {
+        const Box b = intersect(d->ink[k].box, (Box){0, 0, im->w, im->h});
+        if (!nonempty(b)) continue;
+        y0 = fmin(y0, b.y0);
+        y1 = fmax(y1, b.y1);
+        area += (b.x1 - b.x0) * (b.y1 - b.y0);
+    }
+    if (y0 >= y1) return 1;
+    const int first = (int)y0 / BAND, bands = ((int)ceil(y1) - 1) / BAND + 1 - first;
+    if (bands <= 2 || (d->sides < LITTLE && area < PIXELS)) pool = NULL;
+    Raster r = {d, cover, im, first, NULL, mem_zero((size_t)pool_threads(pool), sizeof *r.strips)};
+    int done = r.strips ? 1 : -1;
+    if (done > 0 && d->sides >= SMALL) {
+        const int64_t more = *spare < most ? *spare : most;
+        _Atomic int64_t left = allowance(d, (Box){0, 0, im->w, im->h}) + more;
+        r.left = &left;
+        if (!parallel(pool, bands, raster_band, &r) || atomic_load(&left) < 0) done = 2;
+        const int64_t rest = atomic_load(&left);
+        if (done == 1 && rest < more) *spare -= more - rest;
+        r.left = NULL;
+    }
+    if (done == 1 && !parallel(pool, bands, raster_band, &r)) done = -1;
+    for (int i = 0; r.strips && i < pool_threads(pool); ++i) strip_drop(r.strips + i);
+    mem_free(r.strips);
+    return done;
 }
 
 static void swap_outlines(Outline *a, Outline *b)
@@ -4103,449 +1737,284 @@ static void deposit(Sheet *dst, const Outline *out, Color c)
     }
 }
 
+// ---- From the front ----
+// When many large marks overlap, sweeping all their edges together is quadratic. Opaque ones can be taken
+// off from the front instead: all that is seen of a mark is what those behind it in the list leave open.
+enum { STRIP = 4 * BAND, MOST_PEELED = 1 << 22 };  // rows, pixels
+typedef struct {
+    const Drawing *d;
+    Delta *pixels;
+    int w, h;
+    _Atomic int64_t left;  // of the work
+} Peel;
+
+static bool peel_strip(void *arg, int job, int slot)
+{
+    (void)slot;
+    Peel *p = arg;
+    const int top = job * STRIP, bottom = p->h - top < STRIP ? p->h : top + STRIP;
+    Sheet dst = {.w = p->w, .first = top, .pixels = p->pixels + (size_t)top * (p->w + 1)};
+    Outline open = {0}, visible = {0}, rest = {0};
+    Sweep sweep = {.more = &p->left};
+    bool ok = push_side(&open, (Side){top, bottom, 0, 0, 1}) && push_side(&open, (Side){top, bottom, p->w, 0, -1});
+    for (int k = p->d->count; ok && open.n && k--;) {
+        const Material *m = p->d->ink + k;
+        if (m->box.y0 >= bottom || m->box.y1 <= top) continue;
+        const Outline mark = {(Side *)(uintptr_t)m->side, m->n, 0};
+        ok = cut(&sweep, &open, &mark, 1, &visible, bottom, &rest);
+        deposit(&dst, &visible, (Color){m->color.r, m->color.g, m->color.b});
+        swap_outlines(&open, &rest);
+    }
+    atomic_fetch_add(&p->left, sweep.work);
+    mem_free(open.v);
+    mem_free(rest.v);
+    mem_free(visible.v);
+    mem_free(sweep.v);
+    return ok;
+}
+
+static bool peel(Pool *pool, Frame *im, const Drawing *d)
+{
+    const size_t room = (size_t)(im->w + 1) * im->h;
+    if (d->composite || d->translucent || room > MOST_PEELED) return false;
+    Peel p = {.d = d, .pixels = mem_zero(room, sizeof *p.pixels), .w = im->w, .h = im->h};
+    p.left = SOME_WORK + allowance(d, (Box){0, 0, im->w, im->h});
+    const bool ok = p.pixels && parallel(pool, (im->h - 1) / STRIP + 1, peel_strip, &p) && atomic_load(&p.left) >= 0;
+    for (int y = 0; ok && y < im->h; ++y)
+        apply_deltas(im->data + (size_t)y * im->w * 3, p.pixels + (size_t)y * (im->w + 1), im->w);
+    mem_free(p.pixels);
+    return ok;
+}
+
+// Clips in each other share what they cut: of the open area what lies in a clip is taken aside while its marks are
+// painted, and the rest waits outside.
+enum { ROWS = 256, MOST_LEVELS = 16, MOST_KEPT = 1 << 20 };  // sides that wait outside
+typedef struct {
+    const Clip *clip;
+    Outline outside;
+    bool box;  // upright, as all around it
+} Level;
 typedef struct {
     Sheet dst;
     Sweep sweep;
     Builder flat;
-    Outline raw, extra, rest, next, strip;
-} Exposure;
+    Box strip;
+    Outline open, raw, part, rest;
+    Level level[MOST_LEVELS + 1];  // the first one is around all clips
+    int depth, kept;
+} Front;
 
-static void clear_exposure(Exposure *e)
+// What of the open area lies in an outline becomes the part, and what does not the rest.
+static bool divide(Front *f, Path path, Matrix m, bool even, const Pen *pen)
 {
-    clear_path(&e->flat);
-    mem_free(e->sweep.v);
-    mem_free(e->raw.v);
-    mem_free(e->extra.v);
-    mem_free(e->rest.v);
-    mem_free(e->next.v);
-    mem_free(e->strip.v);
+    return spend(&f->sweep, path.n) && shape_edges(&f->raw, &f->flat, path, m, f->strip, pen) &&
+           spend(&f->sweep, f->raw.n) &&
+           cut(&f->sweep, &f->open, &f->raw, even ? 1 : -1, &f->part, f->strip.y1, &f->rest);
 }
 
-// A temporary subtree can only be seen in the part of its parent
-// left uncovered by the next child. Intersect the paint with just
-// the clips below that parent. All ancestors are already in the strip.
-static bool extra_shape(Exposure *e, const Detail *mark, Box box)
+static bool enter_clip(Front *f, Matrix base, const Clip *c)
 {
-    const Placed *op = mark->op;
+    if (c == f->level[f->depth].clip) return true;
+    if (!enter_clip(f, base, c->parent)) return false;
+    Matrix m = concat(base, c->ctm);
+    Path path = c->path;
+    Box b;
+    Vertex v[4];
+    const bool box = f->level[f->depth].box && matrix_ok(m) && axial(m) && path_box(path, &b);
+    if (box) {
+        b = clip_area(m, b);
+        const double x[] = {b.x0, b.x1, b.x1, b.x0}, y[] = {b.y0, b.y0, b.y1, b.y1};
+        for (int i = 0; i < 4; ++i) v[i] = (Vertex){{x[i], y[i]}, i ? LINE : MOVE};
+        path = (Path){v, 4};
+        m = IDENTITY;
+    }
+    Level *l = f->level + ++f->depth;
+    l->clip = c;
+    l->box = box;
+    l->outside.n = 0;
+    if (!f->open.n) return true;
+    if (!divide(f, path, m, c->even, NULL) || (f->kept += f->rest.n) > MOST_KEPT) return false;
+    swap_outlines(&f->open, &f->part);
+    swap_outlines(&l->outside, &f->rest);
+    return true;
+}
+
+static bool leave_clip(Front *f)
+{
+    Outline *in = &f->open, *out = &f->level[f->depth--].outside, *all = &f->rest;
+    f->kept -= out->n;
+    if (!in->n) swap_outlines(in, out);
+    if (!out->n) return true;
+    all->n = 0;
+    bool ok = true;
+    for (int i = 0, k = 0; ok && (i < in->n || k < out->n);)
+        ok = push_side(all, k == out->n || (i < in->n && in->v[i].y <= out->v[k].y) ? in->v[i++] : out->v[k++]);
+    out->n = 0;
+    swap_outlines(in, all);
+    return ok;
+}
+
+typedef struct {
+    const Placed *ops;
+    int count;
+    Box box;  // around all of them, in whole pixels
+    Delta *pixels;
+    int w;
+    const Pool *pool;
+    _Atomic int64_t left;  // of the work
+} Fronts;
+
+static bool front_strip(void *arg, int job, int slot)
+{
+    (void)slot;
+    Fronts *p = arg;
+    const int row = job * ROWS;
+    const double top = p->box.y0 + row, bottom = fmin(p->box.y1, top + ROWS);
+    Front f = {.sweep = {.more = &p->left}};
+    f.strip = intersect(p->ops->bounds, (Box){p->box.x0, top, p->box.x1, bottom});
+    if (!nonempty(f.strip)) return true;
+    f.level[0].box = true;
+    f.dst = (Sheet){.w = p->w, .first = (int)top, .pixels = p->pixels + (size_t)row * (p->w + 1)};
+    const Box s = f.strip;
+    bool ok = push_side(&f.open, (Side){s.y0, s.y1, s.x0, 0, 1}) && push_side(&f.open, (Side){s.y0, s.y1, s.x1, 0, -1});
+    for (int i = p->count; ok && i-- && (f.open.n || f.depth);) {
+        const Placed *op = p->ops + i;
+        const Draw *d = op->draw;
+        ok = i % 64 || !pool_weary(p->pool);
+        const Clip *common = clip_common(f.level[f.depth].clip, d->clip);
+        while (ok && f.level[f.depth].clip != common) ok = leave_clip(&f);
+        ok = ok && enter_clip(&f, op->base, d->clip);
+        if (!ok || !f.open.n) continue;
+        const Color c = d->ink.color;
+        if (covers(op, s)) {
+            deposit(&f.dst, &f.open, c);
+            f.open.n = 0;
+            continue;
+        }
+        ok = divide(&f, d->path, op->ctm, d->even, d->kind == STROKE ? &d->pen : NULL);
+        deposit(&f.dst, &f.part, c);
+        swap_outlines(&f.open, &f.rest);
+    }
+    if (ok) atomic_fetch_add(&p->left, f.sweep.work);
+    else atomic_store(&p->left, INT64_MIN / 2);
+    clear_path(&f.flat);
+    mem_free(f.sweep.v);
+    mem_free(f.open.v);
+    mem_free(f.raw.v);
+    mem_free(f.part.v);
+    mem_free(f.rest.v);
+    for (int i = 0; i <= MOST_LEVELS; ++i) mem_free(f.level[i].outside.v);
+    return ok;
+}
+
+// What a clip lets through, about. A ring in the box of the one before it is a hole, or it adds nothing.
+static double clip_size(const Clip *c, Matrix m)
+{
+    const Path path = c->path;
+    double area = 0, twice = 0, around = 0;
+    Point start = {0}, last = {0};
+    Box box = {0}, ring = {0};
+    for (int i = 0; i <= path.n; ++i) {
+        const bool ends = i == path.n || path.v[i].verb == MOVE;
+        const Point p = i < path.n ? map(m, path.v[i].p.x, path.v[i].p.y) : start, q = ends ? start : p;
+        twice += last.x * q.y - last.y * q.x;
+        if (ends) {
+            if (!nonempty(ring) || !contains(box, ring)) {
+                area += fabs(twice);
+                around = twice;
+                box = ring;
+            } else if (c->even || (twice > 0) != (around > 0)) area -= fabs(twice);
+            twice = 0;
+            start = p;
+            ring = (Box){p.x, p.y, p.x, p.y};
+        } else ring = (Box){fmin(ring.x0, p.x), fmin(ring.y0, p.y), fmax(ring.x1, p.x), fmax(ring.y1, p.y)};
+        last = p;
+    }
+    return fmax(area, 0) / 2;
+}
+
+static bool front_mark(const Placed *op, const Placed *first)
+{
     const Draw *d = op->draw;
-    const Pen *pen = d->kind == STROKE ? &d->pen : NULL;
-    if (!shape_edges(&e->raw, &e->flat, d->path, op->ctm, box, pen)) return false;
-    if (d->clip == mark->root) return true;
-    Side sides[] = {{box.y0, box.y1, box.x0, 0, 1}, {box.y0, box.y1, box.x1, 0, -1}};
-    Outline frame = {sides, 2, 2};
-    if (!cut(&e->sweep, &frame, &e->raw, d->even ? 1 : -1, &e->extra, NULL, box.y1, NULL)) return false;
-    for (const Clip *c = d->clip; c != mark->root && e->extra.n; c = c->parent) {
-        if (!c || --e->sweep.work < 0 ||
-            !shape_edges(&e->raw, &e->flat, c->path, concat(op->base, c->ctm), box, NULL) ||
-            !cut(&e->sweep, &e->extra, &e->raw, c->even ? 1 : -1, &e->rest, NULL, box.y1, NULL))
-            return false;
-        swap_outlines(&e->extra, &e->rest);
-    }
-    swap_outlines(&e->extra, &e->raw);
-    for (int j = 0; j < e->raw.n; ++j) e->raw.v[j].tag *= 2;
-    return true;
+    return (d->kind == FILL || (d->kind == STROKE && !fine_dash(op) && !dotted_stroke(op))) && plain(d->ink) &&
+           !d->ink.pattern && !d->ink.mask && (!d->clip || d->clip->depth <= MOST_LEVELS) &&
+           !memcmp(&op->base, &first->base, sizeof(Matrix)) && !memcmp(&op->bounds, &first->bounds, sizeof(Box));
 }
 
-// Glyphs, strokes and other partial fills compete only over this
-// exposed strip. Subtract each from the strip before the next paint.
-static bool finish_coat(Exposure *e, Outline *area, const Coat *coat, Box box)
+// Whether all clips that two marks have in common are upright boxes
+static bool boxes_around(const Placed *a, const Placed *b)
 {
-    for (const Detail *m = coat->marks; m && area->n; m = m->previous) {
-        const Draw *d = m->op->draw;
-        if (!extra_shape(e, m, box) ||
-            !cut(&e->sweep, area, &e->raw, d->even ? 1 : -1, &e->extra, NULL, box.y1, &e->rest))
-            return false;
-        // Only the first partial paint may blend with the solid ground.
-        Color ink = d->ink.color;
-        if (!plain(d->ink)) ink = blend_rgb(coat->ink, ink, d->ink.alpha, d->ink.mode);
-        deposit(&e->dst, &e->extra, ink);
-        swap_outlines(area, &e->rest);
-    }
-    deposit(&e->dst, area, coat->ink);
-    return true;
+    Draw common = {.clip = clip_common(a->draw->clip, b->draw->clip)};
+    Placed outer = *a;
+    outer.draw = &common;
+    Box box;
+    return rectangular_clip(&outer, &box);
 }
 
-// The strip sweep is also the fallback for a mixed stack. Only the
-// part lost to this cut needs its parent's extra paints. Keep the
-// remainder live for the following clip, or finish it at end of input.
-static bool finish_strip(Strip *b, Box box, const Coat *coat, const Outline *path, int rule)
+int front_run(const Frame *im, const Placed *v, int from, int end, int *seen, Box *box)
 {
-    if (path && contains_strip(path, b, rule)) return true;
-    Exposure e = {.sweep = b->sweep, .dst = b->dst};
-    bool ok = true;
-    if (path) {
-        ok = cut(&e.sweep, &b->current, path, rule, &b->next, NULL, b->last, &e.strip);
-        swap_outlines(&b->current, &b->next);
-        b->left = INFINITY;
-        b->right = -INFINITY;
+    enum { TIMES = 16, SMALL = 128 };
+    const Placed *ops = v + from;
+    const Clip *last = NULL;
+    int n = 0, within = 0;
+    bool curbed = false;
+    *seen = 1;
+    if (rectangular_clip(ops, box)) return 0;
+    for (; from + n < end && front_mark(ops + n, ops); ++n) {
+        const Clip *c = ops[n].draw->clip;
+        if (c != last) curbed = !rectangular_clip(ops + n, box);
+        last = c;
+        within += curbed;
     }
-    box.y0 = fmax(box.y0, b->dst.first);
-    box.y1 = fmin(box.y1, b->last);
-    if (ok) ok = finish_coat(&e, path ? &e.strip : &b->current, coat, box);
-    if (!path) b->current.n = 0;
-    b->sweep = e.sweep;
-    e.sweep.v = NULL;
-    clear_exposure(&e);
-    return ok;
-}
-
-// When the live outline has many more vertices than the next clip
-// (e.g. glyphs cropped by moving polygons), reuse the strip sweep on
-// just its remaining rows. A strip missed by the next boundary can
-// retain its geometry through many layers without copying any edges.
-static bool start_parts(Parts *p, const Outline *area, int64_t work)
-{
-    int top = (int)area->v[0].y, end = top;
-    for (int i = 0; i < area->n; ++i)
-        if (area->v[i].end > end) end = (int)ceil(area->v[i].end);
-    if (end <= top) return false;
-    int height = (end - top + MAX_BANDS - 1) / MAX_BANDS;
-    int count = (end - top + height - 1) / height;
-    Strip *strips = mem_zero((size_t)count, sizeof *strips);
-    if (!strips) return false;
-    *p = (Parts){strips, count, true, work};
-    for (int k = 0; k < count; ++k) {
-        Strip *b = strips + k;
-        b->dst.first = top + k * height;
-        b->last = b->dst.first + height;
-        b->left = INFINITY;
-        b->right = -INFINITY;
-    }
-    int room = 1 << 20;
-    for (int i = 0; i < area->n; ++i) {
-        const Side *a = area->v + i;
-        for (int k = ((int)a->y - top) / height; k < count && strips[k].dst.first < a->end; ++k) {
-            Strip *b = strips + k;
-            double y = fmax(a->y, b->dst.first), z = fmin(a->end, b->last);
-            Side part = {y, z, at_y(a, y), a->slope, a->tag};
-            if (--room < 0 || !push_side(&b->current, part)) return false;
+    if (n) *seen = n;
+    if (n <= TIMES || 2 * within <= n || (from && !boxes_around(ops - 1, ops)) ||
+        (from + n < end && !boxes_around(ops + n - 1, ops + n)))
+        return 0;
+    const Box page = {0, 0, im->w, im->h};
+    Box all = {INFINITY, INFINITY, -INFINITY, -INFINITY};
+    double sum = 0;
+    int full = 0;
+    // Many marks come back to a long clip from others in it.
+    struct {
+        const Clip *clip;
+        Box box;
+        double area;
+    } deep[MOST_LEVELS + 1] = {{0}}, *in = deep;
+    for (int i = 0; i < n; ++i) {
+        const Draw *d = ops[i].draw;
+        const Clip *c = d->clip;
+        if (c && (in = deep + c->depth)->clip != c) {
+            const Matrix m = concat(ops->base, c->ctm);
+            in->clip = c;
+            in->box = intersect(page, outline_box(c->path, m));
+            in->area = clip_size(c, m);
         }
+        Box b = c ? in->box : page;
+        if (!c && mark_bounds(ops[i], &b)) b = intersect(b, page);
+        if (!nonempty(b)) continue;
+        all = hull(all, b);
+        if (!c || !(covers(ops + i, b) || same_outline(d, c))) continue;
+        ++full;
+        sum += fmin(in->area, (b.x1 - b.x0) * (b.y1 - b.y0));
     }
-    return true;
+    *box = (Box){floor(all.x0), floor(all.y0), ceil(all.x1), ceil(all.y1)};
+    // Many small ones leave open too many pieces.
+    const double times = n < TIMES * SMALL ? TIMES : (double)n / SMALL;
+    return 3 * full >= n && nonempty(all) && sum > times * (all.x1 - all.x0) * (all.y1 - all.y0) ? n : 0;
 }
 
-static bool narrow_parts(Parts *p, const Outline *raw, int rule, const Sheet *prior)
+bool front_paint(Pool *pool, Frame *im, const Placed *ops, int count, Box box)
 {
-    int skip = 0, stop = 0, retained = 0;
-    p->live = false;
-    for (int k = 0; k < p->count; ++k) {
-        Strip *b = p->v + k;
-        if (b->current.n) {
-            Outline path = *raw;
-            while (stop < path.n && path.v[stop].y < b->last) ++stop;
-            while (skip < stop && path.v[skip].end <= b->dst.first) ++skip;
-            if (skip) path.v += skip;
-            path.n = stop - skip;
-            if ((p->work -= path.n + 1) < 0) return false;
-            b->sweep.work = p->work;
-            if (!narrow(b, &path, rule, prior)) return false;
-            p->work = b->sweep.work;
-            if (b->current.n) p->live = true;
-        }
-        retained += b->current.cap + b->next.cap + b->sweep.cap;
-        if (retained > (1 << 22)) return false;
-    }
-    return true;
-}
-
-static void finish_parts(Parts *p, Sheet *dst, Color ink)
-{
-    for (int k = 0; k < p->count; ++k) deposit(dst, &p->v[k].current, ink);
-}
-
-static void drop_parts(Parts *p)
-{
-    for (int k = 0; k < p->count; ++k) {
-        Strip *b = p->v + k;
-        mem_free(b->current.v);
-        mem_free(b->next.v);
-        mem_free(b->sweep.v);
-    }
-    mem_free(p->v);
-}
-
-static bool partition(Exposure *e, const Outline *area, const Coat *coat, int n, Matrix base, Box box)
-{
-    Parts p = {0};
-    bool ok = start_parts(&p, area, e->sweep.work);
-    for (int j = 1; ok && p.live && j < n; ++j) {
-        const Clip *c = coat[j].clip;
-        e->dst.ink = solid(coat[j - 1].ink);
-        ok = (j == 1 || shape_edges(&e->raw, &e->flat, c->path, concat(base, c->ctm), box, NULL)) &&
-             narrow_parts(&p, &e->raw, c->even ? 1 : -1, &e->dst);
-    }
-    if (ok) finish_parts(&p, &e->dst, coat[n - 1].ink);
-    e->sweep.work = p.work;
-    drop_parts(&p);
-    return ok;
-}
-
-// Close the angular portion against transparency. Its surviving
-// boundary, in device coordinates, is precisely the area on which
-// the last color and any later layers compete.
-static bool transfer_front(Fan *f, int at)
-{
-    Fan front = *f;
-    front.mixed = true;
-    front.depth = at + 1;
-    front.color[front.depth] = (Channels){0};
-    Outline area = {0};
-    bool ok = true;
-    int top = f->im->h, last = 0, w = f->im->w;
-    for (int i = 0; ok && i < SECTORS; ++i) {
-        Sector *s = f->sector + i;
-        for (int j = 1; ok && j < s->n; ++j)
-            ok = fan_edge(&front, s, s->old[j - 1].p, s->old[j].p, s->old[j].outside, front.depth);
-        for (int j = 0; ok && j < s->marks.n; ++j) {
-            Side e = s->marks.v[j];
-            if (e.y < top) top = (int)e.y;
-            if (e.end > last) last = (int)ceil(e.end);
-            e.tag = e.tag > 0 ? 1 : -1;
-            ok = push_side(&area, e);
-        }
-    }
-    if (ok && area.n) {
-        order_by_y(area.v, area.n);
-        ok = start_parts(&f->tail, &area, 50000000);
-    } else ok = false;
-    mem_free(area.v);
-    if (!ok) return false;
-    f->extra = (Sheet){.w = w, .first = top, .pixels = mem_zero((size_t)(last - top) * (w + 1), sizeof(Delta))};
-    memcpy(&f->extra.ink, &f->color[at], sizeof(Pixel));
-    f->last = last;
-    return f->extra.pixels != NULL;
-}
-
-static bool read_tail(Fan *f, int first, int end)
-{
-    if (!f->tail.v && !transfer_front(f, f->offset + first)) return false;
-    Builder path = {0}, flat = {0};
-    Outline raw = {0};
-    bool ok = true;
-    for (int i = first; ok && i < end; ++i) {
-        FanCode layer = f->slice[i];
-        Color ink;
-        bool even;
-        path.n = 0;
-        // Continue checking the grammar even after the clip empties.
-        ok = fan_slice(layer.code, &path, layer.base, f->box, &ink, &even);
-        if (!ok || !f->tail.live) continue;
-        ok = shape_edges(&raw, &flat, view_path(&path), layer.base, f->box, NULL) &&
-             narrow_parts(&f->tail, &raw, even ? 1 : -1, f->extra.ink.a ? &f->extra : NULL);
-        f->extra.ink = solid(ink);
-    }
-    if (ok && !f->more && f->tail.live) {
-        Pixel c = f->extra.ink;
-        finish_parts(&f->tail, &f->extra, (Color){c.r, c.g, c.b});
-    }
-    clear_path(&path);
-    clear_path(&flat);
-    mem_free(raw.v);
-    return ok;
-}
-
-// The first paint is already clipped to area. Each additional clip
-// exposes a strip of the preceding paint and narrows the live area.
-static bool reveal(Exposure *e, Outline *area, const Coat *coat, int n, Matrix base, Box box)
-{
-    for (int j = 1; area->n && j < n; ++j) {
-        const Clip *c = coat[j].clip;
-        const Coat *prior = coat + j - 1;
-        e->dst.ink = solid(prior->ink);
-        if (!shape_edges(&e->raw, &e->flat, c->path, concat(base, c->ctm), box, NULL)) return false;
-        if (j == 1 && n >= 32 && area->n >= 128 && area->n > 3 * e->raw.n && area->n < (1 << 20)) {
-            int k = 0;
-            while (k < n && !coat[k].marks) ++k;
-            if (k == n) return partition(e, area, coat, n, base, box);
-        }
-        if (!cut(&e->sweep, area, &e->raw, c->even ? 1 : -1, &e->next, prior->marks ? NULL : &e->dst, box.y1,
-                 prior->marks ? &e->strip : NULL) ||
-            (prior->marks && !finish_coat(e, &e->strip, prior, box)))
-            return false;
-        swap_outlines(area, &e->next);
-    }
-    return !area->n || finish_coat(e, area, coat + n - 1, box);
-}
-
-// Only colors with extra paints need a geometric outline after the
-// angular pass. Its boundary consists of all emitted segments whose
-// left or right face has this label. Sort just those by label and y.
-static int by_coat(const void *p, const void *q)
-{
-    const Side *a = p, *b = q;
-    int k = abs(a->tag) - abs(b->tag);
-    return k ? k : by_y(p, q);
-}
-
-static bool fan_marks(Fan *f)
-{
-    Outline edges = {0}, area = {0};
-    int first = f->im->h, last = 0;
-    bool ok = true;
-    for (int i = 0; ok && i < SECTORS; ++i) {
-        Outline *src = &f->sector[i].marks;
-        for (int j = 0; ok && j < src->n; ++j) {
-            Side e = src->v[j];
-            if (e.y < first) first = (int)e.y;
-            if (e.end > last) last = (int)ceil(e.end);
-            ok = push_side(&edges, e);
-        }
-    }
-    int w = f->im->w;
-    Exposure e = {.sweep.work = 50000000};
-    if (ok && edges.n) {
-        qsort(edges.v, (size_t)edges.n, sizeof(Side), by_coat);
-        f->extra = (Sheet){.w = w, .first = first, .pixels = mem_zero((size_t)(last - first) * (w + 1), sizeof(Delta))};
-        f->last = last;
-        e.dst = f->extra;
-        ok = e.dst.pixels != NULL;
-    }
-    for (int i = 0; ok && i < edges.n;) {
-        int k = abs(edges.v[i].tag);
-        area.n = 0;
-        while (ok && i < edges.n && abs(edges.v[i].tag) == k) {
-            Side side = edges.v[i++];
-            side.tag = side.tag > 0 ? 1 : -1;
-            ok = push_side(&area, side);
-        }
-        int n = k == f->depth ? f->total - k + 1 : 1;
-        if (ok) ok = reveal(&e, &area, f->ops + k - 1, n, f->base, f->box);
-    }
-    mem_free(edges.v);
-    mem_free(area.v);
-    clear_exposure(&e);
-    return ok;
-}
-
-static bool expose_branches(Frame *im, const Branch *branch, int count, const Coat *coat, int depth)
-{
-    int w = im->w, h = im->h;
-    Box frame = {0, 0, w, h};
-    if ((int64_t)(w + 1) * h > (1 << 22)) return false;
-    Exposure e = {.sweep.work = 10000000 + 30000 * (int64_t)depth,
-                  .dst = {.w = w, .pixels = mem_zero((size_t)(w + 1) * h, sizeof(Delta))}};
-    Outline free_area = {0}, tail = {0}, a = {0}, z = {0};
-    bool ok = e.dst.pixels && push_side(&free_area, (Side){0, h, 0, 0, 1}) &&
-              push_side(&free_area, (Side){0, h, w, 0, -1});
-    for (int k = count - 1; ok && free_area.n && k >= 0; --k) {
-        const Branch *b = branch + k;
-        Box box = b->box;
-        const Clip *c = coat[b->first].clip;
-        int rule = c->even ? 1 : -1;
-        if (!shape_edges(&e.raw, &e.flat, c->path, concat(b->base, c->ctm), box, NULL)) {
-            ok = false;
-            break;
-        }
-        Outline *root = &e.raw;
-        if (b->parent || !contains(box, frame)) {
-            Side sides[] = {{box.y0, box.y1, box.x0, 0, 1}, {box.y0, box.y1, box.x1, 0, -1}};
-            Outline rect = {sides, 2, 2};
-            if (!cut(&e.sweep, &rect, root, rule, &z, NULL, box.y1, NULL)) {
-                ok = false;
-                break;
-            }
-            // The first paint can already be inside a complex clip,
-            // such as a path made by text rendering mode seven.
-            for (const Clip *p = b->parent; z.n && p; p = p->parent) {
-                if (--e.sweep.work < 0 || !shape_edges(&e.raw, &e.flat, p->path, concat(b->base, p->ctm), box, NULL) ||
-                    !cut(&e.sweep, &z, &e.raw, p->even ? 1 : -1, &a, NULL, box.y1, NULL)) {
-                    ok = false;
-                    break;
-                }
-                swap_outlines(&z, &a);
-            }
-            if (!ok) break;
-            for (int j = 0; j < z.n; ++j) z.v[j].tag *= 2;
-            root = &z;
-            rule = -1;
-        }
-        ok = cut(&e.sweep, &free_area, root, rule, &a, NULL, h, k ? &tail : NULL);
-        swap_outlines(&free_area, &tail);
-        if (ok) ok = reveal(&e, &a, coat + b->first, depth - b->first, b->base, box);
-        depth = b->first;
-    }
-    if (ok)
-        for (int j = 0; j < h; ++j) apply_deltas(im->data + (size_t)j * w * 3, e.dst.pixels + (size_t)j * (w + 1), w);
-    clear_exposure(&e);
-    mem_free(e.dst.pixels);
-    mem_free(free_area.v);
-    mem_free(tail.v);
-    mem_free(a.v);
-    mem_free(z.v);
-    return ok;
-}
-
-// A frame with holes need not share an angular origin with the stack
-// inside it. Draw the inner stack on its solid ground, then apply the
-// common frame once. Neither attempt can disturb the original on failure.
-static bool framed_fan(Pool *pool, Frame *im, const Branch *branch, const Coat *coat, int depth)
-{
-    size_t area = (size_t)im->w * im->h;
-    if (depth <= BLOCK + 1 || area > (1u << 22)) return false;
-    if (coat->marks) return false;
-    Color c = coat->ink;
-    Frame copy = *im, mask = *im;
-    copy.data = mem_new(area, 3);
-    mask.data = mem_zero(area, 3);
-    bool ok = copy.data && mask.data;
-    if (ok) {
-        Byte rgb[] = {quantize(c.r), quantize(c.g), quantize(c.b)};
-        if (rgb[0] == rgb[1] && rgb[0] == rgb[2]) memset(copy.data, rgb[0], 3 * area);
-        else
-            for (size_t j = 0; j < area; ++j) memcpy(copy.data + 3 * j, rgb, 3);
-        Box frame = {0, 0, im->w, im->h};
-        ok = paint_fan(pool, &copy, frame, branch->base, coat + 1, depth - 1);
-    }
-    if (ok) {
-        Branch outside = {.base = branch->base, .box = branch->box};
-        Coat white = {.clip = coat->clip, .ink = {1, 1, 1}};
-        ok = expose_branches(&mask, &outside, 1, &white, 1);
-    }
-    if (ok)
-        for (size_t j = 0; j < 3 * area; ++j) {
-            unsigned a = mask.data[j];
-            im->data[j] = a == 255 ? copy.data[j] : (Byte)((im->data[j] * (255 - a) + copy.data[j] * a + 127) / 255);
-        }
-    mem_free(mask.data);
-    mem_free(copy.data);
-    return ok;
-}
-
-static int paint_branches(Pool *pool, Frame *im, const Placed *ops, int count)
-{
-    if (count < 2 || !ops->draw->clip) return 0;
-    Branch *branch = mem_new((size_t)count, sizeof *branch);
-    Coat *coat = mem_new((size_t)count, sizeof *coat);
-    Detail *details = mem_new((size_t)count, sizeof *details);
-    int depth = 0;
-    int n = 0;
-    if (branch && coat && details) {
-        n = plan_branches(im, ops, count, branch, coat, details, &depth, NULL);
-        // A rectangle smaller than the window may be a common crop,
-        // or just the very first partial paint. If the crop did not
-        // hold throughout, start on the actual uniform backdrop.
-        const Draw *first = ops->draw;
-        Color paper;
-        if (!n && ops[1].draw->clip && ops[1].draw->clip->parent == first->clip &&
-            (first->kind == FILL || (first->kind == STROKE && !first->pen.dash)) && plain(first->ink) &&
-            !covers(ops, ops->bounds) && uniform_paper(im, &paper))
-            n = plan_branches(im, ops, count, branch, coat, details, &depth, &paper);
-    }
-    int ok = 0;
-    if (n && depth >= 2 * n) {
-        if (n == 1 && !branch->parent) {
-            Box box = intersect(branch->box, (Box){0, 0, im->w, im->h});
-            ok = !nonempty(box) || paint_fan(pool, im, box, branch->base, coat, depth);
-            if (!ok) ok = framed_fan(pool, im, branch, coat, depth);
-            if (!ok && paint_stack(pool, im, box, branch->base, coat, depth)) ok = 1;
-            // A multi-pass sweep may have committed earlier rows.
-            if (!ok && (int64_t)(im->w + 1) * im->h > (1 << 22)) ok = -1;
-        }
-        if (!ok) ok = expose_branches(im, branch, n, coat, depth);
-    }
-    mem_free(details);
-    mem_free(coat);
-    mem_free(branch);
+    const int rows = (int)(box.y1 - box.y0);
+    const size_t room = (size_t)(im->w + 1) * rows;
+    Fronts p = {.ops = ops, .count = count, .box = box, .w = im->w, .pool = pool};
+    p.pixels = room > MOST_PEELED ? NULL : mem_zero(room, sizeof *p.pixels);
+    p.left = 2000000 + INT64_C(30000) * (count < 25000 ? count : 25000);
+    const bool ok = p.pixels && parallel(pool, (rows - 1) / ROWS + 1, front_strip, &p) && atomic_load(&p.left) >= 0;
+    Byte *data = im->data + (size_t)box.y0 * im->w * 3;
+    for (int y = 0; ok && y < rows; ++y)
+        apply_deltas(data + (size_t)y * im->w * 3, p.pixels + (size_t)y * (im->w + 1), im->w);
+    mem_free(p.pixels);
     return ok;
 }
 
@@ -4646,8 +2115,8 @@ static bool field_side(FieldWork *w, const Field *f, Point a, Point b, int sign)
     double y = a.y;
     while (k != last) {
         int step = dir == 1 ? k + 1 : k;
-        double t = (f->steps[step].start - x) / (z - x);
-        Point hit = between(a, b, fmax(0, fmin(1, t)));
+        double t = fmax(0, fmin(1, (f->steps[step].start - x) / (z - x)));
+        Point hit = {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t};
         hit.y = fmax(y, fmin(b.y, hit.y));
         if (--w->sweep.work < 0 || !push_side(&w->hits, (Side){hit.y, 0, hit.x, 0, step})) return false;
         if (sign && hit.y > y) {
@@ -4746,7 +2215,7 @@ static bool field_band(void *arg, int job, int slot)
                 ++path.v;
                 --path.n;
             }
-            ok = cut(&work.sweep, &space, &path, -1, &covered, NULL, end, &spare);
+            ok = cut(&work.sweep, &space, &path, -1, &covered, end, &spare);
             if (ok && covered.n) ok = paint_field(&work, f, &covered);
             swap_outlines(&space, &spare);
             if (!space.n) break;
@@ -4984,7 +2453,7 @@ static bool island_band(void *arg, int job, int slot)
         order_by_y(joined.v, joined.n);
         Side sides[] = {{b.y0, b.y1, b.x0, 0, 1}, {b.y0, b.y1, b.x1, 0, -1}};
         Outline root = {sides, 2, 2};
-        ok = cut(&sweep, &root, c->next < 0 ? &part : &joined, s->rule, &a, NULL, b.y1, NULL);
+        ok = cut(&sweep, &root, c->next < 0 ? &part : &joined, s->rule, &a, b.y1, NULL);
         for (int k = s->count - 1; ok && a.n && k >= 0; --k) {
             SolidMark *p = s->marks + k;
             if (p->box.x1 <= b.x0 || p->box.x0 >= b.x1 || p->box.y1 <= b.y0 || p->box.y0 >= b.y1) continue;
@@ -4994,7 +2463,7 @@ static bool island_band(void *arg, int job, int slot)
                 deposit(&dst, &a, p->ink);
                 break;
             }
-            ok = cut(&sweep, &a, &p->shape, p->rule, &exposed, NULL, b.y1, &z);
+            ok = cut(&sweep, &a, &p->shape, p->rule, &exposed, b.y1, &z);
             if (ok) deposit(&dst, &exposed, p->ink);
             swap_outlines(&a, &z);
         }
@@ -5015,8 +2484,11 @@ static bool island_band(void *arg, int job, int slot)
 
 static bool paint_islands(Pool *pool, Frame *im, const Placed *ops, int count)
 {
+    // It is for few marks and a clip of very many pieces: each mark is looked at for each piece.
+    enum { FEW = 8192 };
     const Clip *c = ops->draw->clip;
-    if (!c || count < 2 || (int64_t)c->path.n * count < (1 << 20) || (int64_t)im->w * im->h > (1 << 22)) return false;
+    if (!c || count < 2 || count > FEW || (int64_t)c->path.n * count < (1 << 20) || (int64_t)im->w * im->h > (1 << 22))
+        return false;
     for (int i = 0; i < count; ++i) {
         const Draw *d = ops[i].draw;
         if (d->clip != c || d->kind != FILL || !plain(d->ink) || memcmp(&ops[i].base, &ops->base, sizeof(Matrix)) ||
@@ -5101,52 +2573,14 @@ static bool replay_group(const Placed *op)
     return false;
 }
 
-// When many large marks overlap, sweeping all their edges together
-// is quadratic. Peel off opaque paints from the front instead. record()
-// kept each normalized outline contiguous and sorted by y. Its disjoint
-// spans can be read by parity, irrespective of the discarded direction.
-static bool peel(Frame *im, Drawing *d)
-{
-    int w = im->w, h = im->h;
-    if ((int64_t)(w + 1) * h > (1 << 22)) return false;
-    Sheet dst = {.w = w, .pixels = mem_zero((size_t)(w + 1) * h, sizeof(Delta))};
-    Outline open = {0}, visible = {0}, rest = {0};
-    Sweep sweep = {.work = 2000000 + 12000 * (int64_t)d->count};
-    bool ok = dst.pixels && push_side(&open, (Side){0, h, 0, 0, 1}) && push_side(&open, (Side){0, h, w, 0, -1});
-    for (int end = d->scene.n; ok && open.n && end;) {
-        int begin = end;
-        Side *v = d->scene.v;
-        int k = v[end - 1].tag;
-        while (begin && v[begin - 1].tag == k) v[--begin].tag = 2;
-        Outline part = {v + begin, end - begin, 0};
-        ok = cut(&sweep, &open, &part, 1, &visible, NULL, h, begin ? &rest : NULL);
-        for (int i = begin; i < end; ++i) v[i].tag = k;
-        if (!ok) break;
-        Pixel c = d->ink[k].color;
-        deposit(&dst, &visible, (Color){c.r, c.g, c.b});
-        swap_outlines(&open, &rest);
-        end = begin;
-    }
-    if (ok)
-        for (int j = 0; j < h; ++j) apply_deltas(im->data + (size_t)j * w * 3, dst.pixels + (size_t)j * (w + 1), w);
-    mem_free(dst.pixels);
-    mem_free(open.v);
-    mem_free(rest.v);
-    mem_free(visible.v);
-    mem_free(sweep.v);
-    return ok;
-}
-
 // A rectangular clip chain and an axial rectangle have just two
 // vertical edges after intersection. Feed them directly to the same
 // visibility sweep as paths, including fractional rows and columns.
 static int clipped_boxes(const Placed *ops, int count, Drawing *d)
 {
     if (d) {
-        d->scene.v = mem_new((size_t)count * 2, sizeof *d->scene.v);
-        d->rgb = mem_new((size_t)count, sizeof *d->rgb);
-        if (!d->scene.v || !d->rgb) return -1;
-        d->scene.cap = 2 * count;
+        d->ink = mem_new((size_t)count, sizeof *d->ink);
+        if (!d->ink) return -1;
         d->cap = count;
     }
     const Clip *last = NULL;
@@ -5175,90 +2609,33 @@ static int clipped_boxes(const Placed *ops, int count, Drawing *d)
         }
         if (!d) continue;
         b = intersect(mapped_box(op->ctm, b), clip);
-        if (!record_box(d, b, mark->ink.color)) return -1;
+        Side side[] = {{b.y0, b.y1, b.x0, 0, 0}, {b.y0, b.y1, b.x1, 0, 0}};
+        d->op = i;
+        if (nonempty(b) && !record(d, &(Outline){side, 2, 2}, mark->ink, NULL, NULL)) return -1;
     }
     return count;
 }
 
-// Many sides are spread over bins by height first. Each bin is sorted on its own.
-enum { SIDE_BINS = 512, SIDE_JOBS = 32 };
-typedef struct {
-    Side *v;
-    int first[SIDE_BINS + 1];
-} SideBins;
-
-static bool sort_bins(void *arg, int job, int slot)
-{
-    (void)slot;
-    SideBins *s = arg;
-    enum { EACH = SIDE_BINS / SIDE_JOBS };
-    for (int i = job * EACH; i < (job + 1) * EACH; ++i) order_by_y(s->v + s->first[i], s->first[i + 1] - s->first[i]);
-    return true;
-}
-
-static bool spread_sides(Pool *pool, Outline *p)
-{
-    double lo = INFINITY, hi = -INFINITY;
-    for (int i = 0; i < p->n; ++i) {
-        lo = fmin(lo, p->v[i].y);
-        hi = fmax(hi, p->v[i].y);
-    }
-    double scale = SIDE_BINS / (hi - lo);
-    Side *v = isfinite(scale) ? mem_new((size_t)p->cap, sizeof *v) : NULL;
-    if (!v) return false;
-    SideBins s = {.v = v};
-    int at[SIDE_BINS + 1] = {0};
-#define SIDE_BIN(e) ((int)fmin(SIDE_BINS - 1, ((e)->y - lo) * scale))
-    for (int i = 0; i < p->n; ++i) ++at[SIDE_BIN(p->v + i) + 1];
-    for (int i = 0; i < SIDE_BINS; ++i) s.first[i + 1] = at[i + 1] += at[i];
-    for (int i = 0; i < p->n; ++i) v[at[SIDE_BIN(p->v + i)]++] = p->v[i];
-#undef SIDE_BIN
-    mem_free(p->v);
-    p->v = v;
-    return parallel(pool, SIDE_JOBS, sort_bins, &s);
-}
-
-// Reverse order is common after mapping a bottom-up user space.
-static void order_sides(Pool *pool, Outline *p)
-{
-    int i = 1;
-    while (i < p->n && p->v[i - 1].y == p->v[i].y) ++i;
-    if (i == p->n) return;
-    bool reverse = p->v[i - 1].y > p->v[i].y;
-    while (++i < p->n) {
-        if (reverse ? p->v[i - 1].y < p->v[i].y : p->v[i - 1].y > p->v[i].y) {
-            if (p->n < 4096 || !spread_sides(pool, p)) order_by_y(p->v, p->n);
-            return;
-        }
-    }
-    if (reverse)
-        for (int j = 0; j < p->n / 2; ++j) {
-            Side t = p->v[j];
-            p->v[j] = p->v[p->n - 1 - j];
-            p->v[p->n - 1 - j] = t;
-        }
-}
-
 // Many marks sharing one frame can be composited, in order, over
 // a copy of the backdrop. Only the frame is filtered as a whole.
-// Keep small runs in the exact joint sweep. Bound the lookahead by
-// the same limit as clip_run, even for empty paths.
+// Keep small runs in the exact joint sweep, unless a mark is painted again in one.
 static int framed_marks(const Placed *v, int count, bool repaints)
 {
-    if (count < 16 || v[1].draw->clip != v->draw->clip) return 0;
+    if (count < 2 || v[1].draw->clip != v->draw->clip) return 0;
     int n = 0;
     int64_t vertices = 0;
-    for (; n < count && n < 8192; ++n) {
+    for (; n < count; ++n) {
         const Draw *d = v[n].draw;
-        if (d->clip != v->draw->clip || (d->kind != FILL && d->kind != STROKE) ||
+        const bool pair = d->kind == FORM && is_pair(d->child);
+        if (d->clip != v->draw->clip || (d->kind != FILL && d->kind != STROKE && !pair) ||
             memcmp(&v[n].base, &v->base, sizeof(Matrix)))
             break;
-        vertices += d->path.n;
+        vertices += pair ? 2 * d->child->last->path.n : d->path.n;
         if (repaints && !covers(v + n, v[n].bounds)) repaints = false;
     }
     // Inside a stack, solid fills that cover the whole frame replace
     // just one colour. Breaking there would cut the same edges twice.
-    return !repaints && n >= 16 && vertices >= 1024 ? n : 0;
+    return !repaints && n > 1 && ((n >= 16 && vertices >= 1024) || marks_apart(v, n) < n) ? n : 0;
 }
 
 // A box cuts the many marks of a group as well where they are composed.
@@ -5277,10 +2654,20 @@ static bool boxed_group(const Placed *op)
 static bool only_boxed(const Placed *ops, int n, int count)
 {
     const Clip *c = ops[n].draw->clip;
+    Placed part[2];
     Box box;
-    return ops[n].draw->kind != FORM && c->parent != ops[n - 1].draw->clip &&
+    return (ops[n].draw->kind != FORM || plain_pair(ops + n, part)) && c->parent != ops[n - 1].draw->clip &&
            !(n + 1 < count && ops[n + 1].draw->clip && ops[n + 1].draw->clip->parent == c) &&
            rectangular_clip(ops + n, &box);
+}
+
+// A fill with its outline under a clip of its own. Such pairs are painted side by side.
+static bool lone_pair(const Placed *ops, int n, int count)
+{
+    const Draw *d = ops[n].draw;
+    const Clip *next = n + 1 < count ? ops[n + 1].draw->clip : NULL, *before = n ? ops[n - 1].draw->clip : NULL;
+    return d->kind == FORM && is_pair(d->child) && next != d->clip && !(next && next->parent == d->clip) &&
+           !(n && (d->clip == before || d->clip->parent == before));
 }
 
 int clip_run(const Placed *ops, int count)
@@ -5297,7 +2684,8 @@ int clip_run(const Placed *ops, int count)
     }
     bool nested = count > 1 && ops[1].draw->clip && ops[1].draw->clip->parent == d->clip;
     Box box;
-    if (!nested && d->kind != FORM && rectangular_clip(ops, &box)) {
+    Placed part[2];
+    if (!nested && (d->kind != FORM || plain_pair(ops, part)) && rectangular_clip(ops, &box)) {
         // Intersect an isolated curved fill with a restrictive box at
         // the same tolerance as a box filled through a curved clip.
         // Leave whole paths and ordinary rectangular runs alone.
@@ -5309,46 +2697,45 @@ int clip_run(const Placed *ops, int count)
                     return mark_bounds(*ops, &hull) && !contains(box, hull) && nonempty(intersect(box, hull));
                 }
         }
-        if (count < 256) return 0;
-        int boxes = clipped_boxes(ops, count < (1 << 18) ? count : (1 << 18), NULL);
-        return boxes >= 256 ? boxes : 0;
+        enum { FEW = 256 };
+        if (count < FEW) return 0;
+        for (int look = 4096;; look *= 8) {
+            const int n = look < count ? look : count;
+            const int boxes = clipped_boxes(ops, n, NULL), end = boxes < FEW ? 0 : marks_apart(ops, boxes);
+            if (boxes < FEW) return 0;
+            if (end < boxes || boxes < n || n == count) return end >= FEW ? end : -boxes;
+        }
     }
     int frame = framed_marks(ops, count, false);
     if (frame) return frame;
-    if (replay_group(ops) || (!nested && boxed_group(ops)) || !vector_paint(d, ops->ctm, 0, false, &left)) return 0;
-    int n = 1, pushes = 0, start = 0, levels = 0;
-    while (n < count && n < (1 << 20) && ops[n].draw->clip) {
-        if (n >= 8192 && 2 * pushes < n) break;
+    if (replay_group(ops) || (!nested && boxed_group(ops)) || lone_pair(ops, 0, count) ||
+        !vector_paint(d, ops->ctm, 0, false, &left))
+        return 0;
+    int n = 1;
+    while (n < count && ops[n].draw->clip) {
         const Clip *c = ops[n].draw->clip, *prev = ops[n - 1].draw->clip;
         if (c != prev && (framed_marks(ops + n, count - n, c->parent == prev) || only_boxed(ops, n, count))) break;
         if ((fine_dash(ops + n) && rectangular_clip(ops + n, &box)) || replay_group(ops + n) ||
-            !vector_paint(ops[n].draw, ops[n].ctm, 0, false, &left))
+            lone_pair(ops, n, count) || !vector_paint(ops[n].draw, ops[n].ctm, 0, false, &left))
             break;
-        // An unrelated clip before or after a long stack should not
-        // force them into a single geometric sweep. Keep marks on the
-        // same clip together, including details between successive cuts.
-        if (c->parent == prev) {
-            ++pushes;
-            if (++levels == BLOCK && start) return start;
-        } else if (c == prev && levels && covers(ops + n, ops[n].bounds)) {
-            ++pushes;
-        } else if (c != prev) {
-            if (levels >= BLOCK) break;
-            start = n;
-            levels = 0;
-        }
         ++n;
     }
     return n;
 }
 
-int clip_sequence(Pool *pool, Frame *im, const Placed *ops, int count)
+int clip_sequence(Pool *pool, Frame *im, const Placed *ops, int count, int64_t *spare, int64_t most)
 {
     if (count < 1) return 0;
+    // A box as the only clip takes all pixels that it touches, as it does among other marks.
+    Draw alone = *ops->draw;
+    Placed whole = {&alone, ops->ctm, ops->base, ops->bounds};
+    if (count == 1 && alone.clip && rectangular_clip(ops, &whole.bounds)) {
+        alone.clip = NULL;
+        ops = &whole;
+    }
     Box clip_box;
     bool boxes = count >= 256 && count <= (1 << 18) && ops->draw->kind == FILL && ops->draw->clip &&
                  ops[1].draw->clip && ops[1].draw->clip->parent != ops->draw->clip && rectangular_clip(ops, &clip_box);
-    if (!boxes && count > 8192) return paint_branches(pool, im, ops, count);
     // A restore can leave an intricate clip behind and paint over it.
     // Discard the prefix only if both the rectangle and every ancestor
     // of its clip cover the entire destination, including edge pixels.
@@ -5362,27 +2749,29 @@ int clip_sequence(Pool *pool, Frame *im, const Placed *ops, int count)
         }
     }
     if (!boxes) {
-        int stacks = paint_branches(pool, im, ops, count);
-        if (stacks) return stacks;
         if (paint_fields(pool, im, ops, count) || paint_islands(pool, im, ops, count)) return 1;
         // A field or a sparse compound mask can be solved more precisely
         // above. Otherwise shared_clip can apply the frame once, without
         // putting the boundaries of unrelated marks into the same sweep.
         if (framed_marks(ops, count, false)) return 0;
     }
-    // About 0.1 ms for a paint. When intricate clips need more, the
-    // ordinary painters are the faster ones.
-    Drawing d = {.sweep.work = 2000000 + 20000 * (int64_t)count, .boxes = boxes};
+    Drawing d = {.sweep.work = 2000000 + INT64_C(20000) * count};
     Shares *shares = NULL;
-    int ok = boxes ? clipped_boxes(ops, count, &d) == count : place_shares(pool, &d, ops, count, &shares);
-    if (ok && d.scene.n && !affordable(pool, &d, im)) {
-        if (d.composite || d.translucent) ok = 0;
-        else if (peel(im, &d)) d.scene.n = 0;
+    Cover cover = {0};
+    int ok = -1;
+    if (count <= 3 || cover_new(&cover, im)) {
+        ok = boxes ? clipped_boxes(ops, count, &d) == count : place_shares(pool, &d, &cover, ops, count, &shares);
+        if (ok && boxes) cover_marks(&cover, &d);
+        if (ok) {
+            ok = raster_scene(pool, im, &d, &cover, spare, most);
+            if (ok == 2 && peel(pool, im, &d)) ok = 1;
+        } else if (d.sweep.work < 0) ok = 2;
     }
-    if (ok && d.scene.n && !raster_scene(pool, im, &d)) ok = -1;
     drop_drawing(&d);
     drop_shares(shares);
-    return !ok && d.sweep.work < 0 ? 2 : ok;
+    mem_free(cover.top);
+    mem_free(cover.known);
+    return ok;
 }
 
 // Repeated words, emblems and masks often differ only by a translation.
@@ -5409,6 +2798,8 @@ struct Copies {
 static bool moved(Matrix a, Matrix b, double dx, double dy)
 { return a.a == b.a && a.b == b.b && a.c == b.c && a.d == b.d && a.e + dx == b.e && a.f + dy == b.f; }
 
+static bool same_point(Point a, Point b) { return fabs(a.x - b.x) <= 1e-10 && fabs(a.y - b.y) <= 1e-10; }
+
 static bool same_shape(Path a, Matrix m, Path b, Matrix n, double dx, double dy)
 {
     if (a.n != b.n) return false;
@@ -5426,7 +2817,7 @@ static bool same_pen(Pen a, Pen b)
     if (a.width != b.width || a.miter != b.miter || a.cap != b.cap || a.join != b.join) return false;
     const Dash *p = a.dash, *q = b.dash;
     return p == q || (p && q && p->n == q->n && p->phase == q->phase &&
-                      !memcmp(p->lengths, q->lengths, (size_t)p->n * sizeof(double)));
+                      (p->lengths == q->lengths || !memcmp(p->lengths, q->lengths, (size_t)p->n * sizeof(double))));
 }
 
 static bool same_patch(const Frame *im, bool clear, const Placed *ops, const Patch *a, const Patch *b)
@@ -5600,7 +2991,7 @@ static bool stencil_shape(Outlines *s, Path path, Matrix m, bool even, bool clip
         int capacity = t->edge.cap;
         if (!(clip ? directed_edges(&s->raw, &s->flat, path, m, large, NULL)
                    : flatten_fill(&s->flat, path, m, .0625) && flat_edges(&s->raw, &s->flat, large, true)) ||
-            !cut(&s->sweep, &frame, &s->raw, even ? 1 : -1, &t->edge, NULL, large.y1, NULL))
+            !cut(&s->sweep, &frame, &s->raw, even ? 1 : -1, &t->edge, large.y1, NULL))
             return false;
         s->budget -= (int64_t)(t->edge.cap - capacity) * (int64_t)sizeof(Side);
         t->serial = ++s->serial;

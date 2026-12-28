@@ -33,8 +33,7 @@ for tag, data in tables.items():
     font += tag + struct.pack(">III", 0, 12 + 16 * len(tables) + len(body), len(data))
     body += data + bytes(-len(data) % 4)
 font += body
-# Not the codes of a space, as a page with a missing space is left to the library.
-codes = bytes(c for c in range(256) if c not in (32, 160)).hex().encode()
+codes = bytes(range(256)).hex().encode()
 o = page(
     b"BT " + b" ".join(b"/F%d 3 Tf 1 0 0 1 5 %d Tm <%s> Tj" % (i, 490 - i, codes) for i in range(400)) + b" ET",
     b"/Font << " + b" ".join(b"/F%d %d 0 R" % (i, 20 + i) for i in range(400)) + b" >>",

@@ -3,7 +3,8 @@
 """Clips, groups and soft masks inside each other, with a word that is painted
 and is a clip, on a page that goes to the library: such a page is drawn once
 more and finer, but may not take many times the memory for it. Then forms and
-patterns beyond the depth that the library follows, which need a clean end."""
+patterns beyond the depth that the library follows, which need a clean end, and
+plain forms in each other, which are drawn as far as anyone goes."""
 
 from pdfwriter import document, render, stream
 from pathlib import Path
@@ -71,25 +72,36 @@ def too_deep():
         )
 
 
-def draw(work, binary, pdf):
+def chain(levels):
+    """A box that lies so deep in plain forms, on a page with another one"""
+    form = f"/Type /XObject /Subtype /Form /BBox [0 0 {SIZE} {SIZE}] "
+    forms = [stream("q /X Do Q", form + f"/Resources << /XObject << /X {5 + i} 0 R >> >>") for i in range(levels - 1)]
+    forms.append(stream("0 .6 0 rg 100 100 200 200 re f", form))
+    return document("0 0 1 rg 0 0 50 50 re f /X Do", forms, "/XObject << /X 4 0 R >>", (SIZE, SIZE))
+
+
+def draw(work, binary, pdf, before=()):
     path, prefix = Path(work) / "case.pdf", Path(work) / "out"
     image = prefix.with_name("out_p1.ppm")
     image.unlink(missing_ok=True)
     path.write_bytes(pdf)
-    with open(os.devnull, "w") as null:
-        process = subprocess.Popen([Path(binary).resolve(), path, "800", prefix, "1"], stdout=null, stderr=null)
-        _, status, usage = os.wait4(process.pid, 0)
-        process.returncode = os.waitstatus_to_exitcode(status)
+    command = [*before, Path(binary).resolve(), path, "800", prefix, "1"]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    with process.stdout:
+        said = process.stdout.read()
+    _, status, usage = os.wait4(process.pid, 0)
+    process.returncode = os.waitstatus_to_exitcode(status)
     assert not process.returncode and image.exists()
-    return image.read_bytes().split(b"\n", 3)[3], usage.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1024)
+    peak = usage.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1024)
+    return image.read_bytes().split(b"\n", 3)[3], peak, b'"incompleta":true' in said
 
 
 def main(binary):
     with tempfile.TemporaryDirectory() as work:
         first = None
         for kind in ("clips", "groups", "masks"):
-            few, _ = draw(work, binary, nested(kind, 2))
-            many, peak = draw(work, binary, nested(kind, 40))
+            few, _, _ = draw(work, binary, nested(kind, 2))
+            many, peak, _ = draw(work, binary, nested(kind, 40))
             for data in (few, many):
                 # Every group rounds the colour once more.
                 green = sum(r < 60 and 140 < g < 160 and b < 60 for r, g, b in zip(data[::3], data[1::3], data[2::3]))
@@ -98,7 +110,16 @@ def main(binary):
             assert peak < 600, (kind, peak)
         for pdf in too_deep():
             render(work, binary, pdf, 200)
-    print("Clips, groups and soft masks in each other passed")
+        wanted, _, lacking = draw(work, binary, chain(1))
+        assert not lacking
+        for levels in (70, 250):
+            data, _, lacking = draw(work, binary, chain(levels))
+            assert data == wanted and not lacking, levels
+        # What is left out is not left out in silence. With a short stack that is more, and the end is as clean.
+        for levels, before in ((5000, ()), (250, ("sh", "-c", 'ulimit -s 1024 && exec "$0" "$@"'))):
+            data, _, lacking = draw(work, binary, chain(levels), before)
+            assert data != wanted and lacking, levels
+    print("Clips, groups, soft masks and forms in each other passed")
 
 
 if __name__ == "__main__":

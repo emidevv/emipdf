@@ -7,6 +7,9 @@
 typedef struct ColorModel ColorModel;
 ColorModel *color_model(Scene *s, Obj definition);
 bool color_convert(ColorModel *space, const Obj *values, int count, Color *out);
+int color_parts(const ColorModel *space);
+// Whether many threads may convert at the same time.
+bool color_shared(const ColorModel *space);
 // Does a space of one or three parts draw the same colors as the device?
 bool color_plain(Scene *s, Obj definition, int parts);
-void color_drop(ColorModel *list);
+void color_drop(Scene *s);

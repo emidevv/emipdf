@@ -4,7 +4,9 @@
 
 import sys
 import tempfile
+from math import ceil, cos, floor, sin
 from pathlib import Path
+from resource import RUSAGE_CHILDREN, getrusage
 from pdfwriter import document, render, stream
 
 
@@ -137,6 +139,64 @@ def ruled(retrace, wrapper=None):
     return document(f"{clip} 1 g 0 0 64 64 re f /G Do", parts, "/XObject << /G 10 0 R >>", size=(64, 64))
 
 
+def diagonal(back):
+    """The frame of a reused form cuts off the ends of a quarter-pixel blue line on red."""
+    domain = "/Domain [-20 20 -20 20]"
+    fn = stream("{pop pop 1 0 0}", f"/FunctionType 4 {domain} /Range [0 1 0 1 0 1]")
+    field = f"/ShadingType 1 {domain} /ColorSpace /DeviceRGB /Function 4 0 R"
+    line = "-18 -24 m 18 24 l" + (" -18 -24 l" if back else "")
+    form = stream(
+        f"/L sh 0 0 1 RG .25 w 1 j {line} S",
+        f"/Subtype /Form /BBox [-20 -20 20 20] /Resources << /Shading << /L << {field} >> >> >>",
+    )
+    frame = "0 0 96 96 re 1 1 2 2 re W* n 1 g 0 0 96 96 re f q .35 0 0 .35 12 12 cm /F Do Q"
+    return document(f"{frame} .8 .6 -.6 .8 48.5 48 cm /F Do", [fn, form], "/XObject << /F 5 0 R >>", size=(96, 96))
+
+
+def bands(scale, labelled=""):
+    """Repeated waves folded against a grey background in an isolated group, with a text and a square in some blend mode."""
+    frame = "/Subtype /Form /BBox [0 0 64 64]"
+    domain = "/Domain [0 64 0 64]"
+    fn = stream("{pop 50.625 mul sin 1 add 2 div dup dup}", f"/FunctionType 4 {domain} /Range [0 1 0 1 0 1]")
+    field = f"/ShadingType 1 {domain} /ColorSpace /DeviceRGB /Function 4 0 R"
+    parts = [fn, stream("/B sh", f"{frame} /Resources << /Shading << /B << {field} >> >> >>")]
+    copies = " ".join(f"q {scale} 0 0 {scale} {x} {y} cm /F Do Q" for x in (0, 32) for y in (0, 32))
+    for k in range(4):
+        mode = "Difference" if k == 1 else "Multiply"
+        paper = ".5 g 0 0 64 64 re f " if k == 1 else ""
+        bank = f"/Resources << /ExtGState << /M << /BM /{mode} >> >> /XObject << /F {5 + k} 0 R >> >>"
+        group = f"{frame} /Group << /S /Transparency /I true /CS /DeviceRGB >>"
+        parts.append(stream(f"{paper}/M gs {copies}", f"{group} {bank}"))
+    code = "/G Do"
+    bank = "/XObject << /G 9 0 R >>"
+    if labelled:
+        bank += " /Font << /L << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"
+        bank += f" /ExtGState << /D << /BM /{labelled} >> >>"
+        code += " BT /L 6 Tf 2 3 Td (Waves) Tj ET /D gs 1 g 48 0 16 16 re f"
+    return document(code, parts, bank, size=(64, 64))
+
+
+def half_edge():
+    """Overlapping white squares with a half-pixel translation and a soft mask."""
+    frame = "/Subtype /Form /BBox [0 0 64 64]"
+    domain = "/Domain [0 64 0 64]"
+    fn = stream("{pop pop 1 1 1}", f"/FunctionType 4 {domain} /Range [0 1 0 1 0 1]")
+    field = f"/ShadingType 1 {domain} /ColorSpace /DeviceRGB /Function 4 0 R"
+    parts = [fn, stream("/B sh", f"{frame} /Resources << /Shading << /B << {field} >> >> >>")]
+    copies = " ".join(f"q .5 0 0 .5 {x} {y} cm /F Do Q" for x in (0, 32) for y in (0, 32))
+    group = f"{frame} /Group << /S /Transparency /I true /CS /DeviceRGB >>"
+    state = "/M << /BM /Multiply >> /D << /BM /Difference >> /T << /BM /Difference /SMask << /S /Luminosity /G 14 0 R >> >>"
+    for k in range(8):
+        bank = f"/Resources << /ExtGState << {state} >> /XObject << /F {5 + k} 0 R >> >>"
+        edge = " q /D gs .5 0 0 .5 8.125 0 cm /F Do Q /T gs .5 0 0 .5 8.125 32 cm /F Do" if k == 7 else ""
+        parts.append(stream(f"/M gs {copies}{edge}", f"{group} {bank}"))
+    ramp = "/Function << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>"
+    shade = f"/ShadingType 3 /Coords [24 48 0 24 48 64] /Extend [true true] /ColorSpace /DeviceGray {ramp}"
+    mask = f"{frame} /Group << /S /Transparency /CS /DeviceGray >> /Resources << /Shading << /S << {shade} >> >> >>"
+    parts.append(stream("/S sh", mask))
+    return document("/G Do", parts, "/XObject << /G 13 0 R >>", size=(64, 64))
+
+
 def turned(clip):
     """A half-opaque group on the slant whose marks take up little of its box."""
     form = stream(
@@ -171,6 +231,72 @@ def masked():
     )
 
 
+def many(levels):
+    """Groups of four groups each, so that the last ones have a pixel each. Every level lets 0.9 through."""
+    group = "/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Group << /S /Transparency >> /Resources << {} >>"
+    names = "/ExtGState << /G << /ca .9 /BM /Multiply >> >> /XObject << /F {} 0 R >>"
+    four = "/G gs " + " ".join(f"q .5 0 0 .5 {x} {y} cm /F Do Q" for x in (0, 0.5) for y in (0, 0.5))
+    forms = [stream(four, group.format(names.format(5 + k))) for k in range(levels)]
+    forms.append(stream("1 0 0 rg 0 0 1 1 re f", group.format("")))
+    side = 2**levels
+    return document(f"/G gs {side} 0 0 {side} 0 0 cm /F Do", forms, names.format(4), (side, side))
+
+
+def boughs(group):
+    """Forms with four smaller ones in each, eight deep, like the leaves of a fern. All of them can be groups."""
+    form = "/Type /XObject /Subtype /Form /BBox [-3 -1 3 11] " + group
+    turns = ".85 -.04 .04 .85 0 1.6", ".2 .23 -.26 .22 0 1.6", "-.15 .26 .28 .24 0 .44", ".02 0 0 .16 0 0"
+    four = " ".join(f"q {turn} cm /F Do Q" for turn in turns)
+    forms = [stream(four, f"{form} /Resources << /XObject << /F {5 + k} 0 R >> >>") for k in range(8)]
+    leaf = stream("-.6 0 1.2 9 re f", form)
+    return document("0 .4 .1 rg 9 0 0 9 48 2 cm /F Do", [*forms, leaf], "/XObject << /F 4 0 R >>", (96, 96))
+
+
+def ramps(group):
+    """Groups of many ramps in each other, half opaque as a whole. The last of each is in a clip that is no box."""
+    form = "/Type /XObject /Subtype /Form /BBox [0 0 1 1] " + group
+    ramp = ("/Shading << /S << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 1] /Extend [true true] "
+            "/Function << /FunctionType 2 /Domain [0 1] /N 1 /C0 [1 .8 0] /C1 [0 .2 .9] >> >> >>")
+    forms = [stream(f"/S sh {k / 64:g} g {k % 8 / 10:g} {k // 8 / 10:g} .2 .2 re f", f"{form} /Resources << {ramp} >>")
+             for k in range(64)]
+
+    def grid(n, first, count):
+        names = " ".join(f"/F{k} {first + k} 0 R" for k in range(count))
+        calls = [f"q {1 / n:g} 0 0 {1 / n:g} {k % n / n:g} {k // n / n:g} cm"
+                 f"{' .5 0 m 1 .5 l .5 1 l 0 .5 l h W n' if k == n * n - 1 else ''} /F{k % count} Do Q"
+                 for k in range(n * n)]
+        return stream(" ".join(calls), f"{form} /Resources << /XObject << {names} >> >>")
+
+    forms += [grid(8, 4, 64), grid(4, 68, 1)]
+    page = " ".join(f"q 48 0 0 48 {1 + 50 * i} {1 + 50 * j} cm /F Do Q" for j in range(2) for i in range(2))
+    state = f"/ExtGState << /A << /ca {'.5' if group else '1'} >> >>"
+    return document("/A gs " + page, forms, f"/XObject << /F 69 0 R >> {state}", (100, 100))
+
+
+def symbols(group):
+    """Two hundred copies of a symbol, half opaque, in a translucent group over the page. Its ten boxes do not touch."""
+    form = "/Type /XObject /Subtype /Form "
+    boxes = " ".join(f"{k / 9:g} {1 - k / 9:g} .5 rg {k % 5 * 5} {k // 5 * 12} 4 9 re f" for k in range(10))
+    symbol = stream(boxes, f"{form} /BBox [0 0 24 21] {group}")
+    turns = [(cos(k), sin(k), 10 + 61 * k % 80, 10 + 37 * k % 80) for k in range(200)]
+    calls = " ".join(f"q {c:.5f} {s:.5f} {-s:.5f} {c:.5f} {x} {y} cm /F Do Q" for c, s, x, y in turns)
+    names = "/Resources << /XObject << /F 4 0 R >> /ExtGState << /A << /ca .5 >> >> >>"
+    whole = stream("/A gs " + calls, f"{form} /BBox [0 0 100 100] /Group << /S /Transparency /I true >> {names}")
+    names = "/XObject << /F 5 0 R >> /ExtGState << /A << /ca .8 >> >>"
+    return document("/A gs /F Do", [symbol, whole], names, (100, 100))
+
+
+def parted():
+    """Groups of two marks that blend, in opposite corners of each. Nothing is painted in the other two."""
+    keys = "/Group << /S /Transparency /I true >> /Resources << /ExtGState << /M << /BM /Multiply >> >> >>"
+    marks = "/M gs 1 .9 .8 rg 0 0 9 9 re f .8 .9 1 rg 5 5 9 9 re f"
+    places = [(16.3 * i + 1.1, 16.7 * j + 0.4) for j in range(6) for i in range(6)]
+    code = "0 .6 1 rg 0 0 100 100 re f " + " ".join(f"q 1 0 0 1 {x:g} {y:g} cm /X Do Q" for x, y in places)
+    form = stream(marks, "/Type /XObject /Subtype /Form /BBox [0 0 14 14] " + keys)
+    corners = [corner for x, y in places for corner in ((x, y + 9), (x + 9, y))]
+    return document(code, [form], "/XObject << /X 4 0 R >>", size=(100, 100)), corners
+
+
 def check(binary):
     with tempfile.TemporaryDirectory() as work:
         # A round join at a reversal covers exactly the round cap.
@@ -183,6 +309,46 @@ def check(binary):
         # default ink must leave the same filtering as a plain form.
         plain, group = [render(Path(work), binary, ruled(False, wrapper), 112) for wrapper in (False, True)]
         assert plain and plain == group
+        for back in (False, True):
+            out = render(Path(work), binary, diagonal(back), 96)
+            assert out
+            for y in range(24, 72):
+                k = 3 * (96 * y + 48)
+                assert tuple(out[2][k : k + 3]) == (191, 0, 64), (back, y, out[2][k : k + 3])
+            # Projecting the sloping edges onto the central column gives
+            # 50 pixels of line, including both partially covered ends.
+            assert abs(sum(255 - v for v in out[2][3 * 48 :: 3 * 96]) / 255 - 50 / 4) < .1
+        # Nine waves repeated sixteen times make one half-wave per
+        # pixel. The mean of .5 * abs(sin(x)) is 1/pi. Rounding the
+        # scale by less than a thousandth of a pixel should be invisible.
+        waves = [render(Path(work), binary, bands(scale), 288) for scale in (".5", ".50000003", ".49999997")]
+        assert all(waves)
+        fixed = waves[0][2]
+        for _, _, pixels in waves:
+            assert sum(abs(v - 81) for v in pixels) / len(pixels) < 1.5
+            assert sum(abs(a - b) for a, b in zip(fixed, pixels)) / len(pixels) < .1
+        # Text and a blend along the bottom must leave the waves above them alone.
+        for mode, negative in ("Difference", True), ("Exclusion", True), ("Darken", False), ("Multiply", False):
+            labelled = render(Path(work), binary, bands(".5", mode), 288)
+            top = 3 * 288 * 144
+            assert labelled and labelled[2][:top] == fixed[:top]
+            assert min(labelled[2][3 * 288 * 240 :]) < 8
+            square = 3 * (260 * 288 + 260)
+            assert abs(labelled[2][square] - (255 - fixed[square] if negative else fixed[square])) <= 2, mode
+        # The second white square turns [32.5,160.5] black. The
+        # edge pixels should be half black after the final blend.
+        edge = render(Path(work), binary, half_edge(), 256)
+        assert edge
+        for x in (32, 160):
+            column = edge[2][3 * (160 * 256 + x) : 3 * (224 * 256 + x) : 3 * 256]
+            mean = sum(column) / len(column)
+            assert abs(mean - 127.5) < 25, (x, mean)
+        # In the upper square the radial mask falls linearly from
+        # white at (96,64) to black 256 pixels away.
+        for x, y in ((48, 40), (75, 82), (117, 34), (149, 90)):
+            distance = ((x + .5 - 96) ** 2 + (y + .5 - 64) ** 2) ** .5
+            v = edge[2][3 * (256 * y + x)]
+            assert abs(v - 255 * distance / 256) < 16, (x, y, v)
         out = render(Path(work), binary, masked(), 240)
         assert out
         for i in range(27):
@@ -297,6 +463,36 @@ def check(binary):
                 k = 3 * (y * 640 + x)
                 assert out[2][k : k + 3] == target, (x, y, target, out[2][k : k + 3])
         print("All 409,600 pixels in 400 sparse, page-sized Multiply groups passed")
+        out = render(Path(work), binary, many(9), 512)
+        assert out, "many groups refused"
+        want = 255 * (1 - 0.9**10)
+        assert out[2][::3] == b"\xff" * 512**2 and max(abs(c - want) for c in out[2][1::3]) <= 1, "many groups"
+        # Marks that hide what lies below them look the same in groups.
+        plain, group = [render(Path(work), binary, boughs(g), 480) for g in ("", "/Group << /S /Transparency /I true >>")]
+        assert plain and group and sum(abs(a - b) for a, b in zip(plain[2], group[2])) < .1 * len(plain[2]), "boughs"
+        pages, used = [], [getrusage(RUSAGE_CHILDREN).ru_utime]
+        for g in "", "/Group << /S /Transparency /I true >>":
+            pages.append(render(Path(work), binary, ramps(g), 400))
+            used.append(getrusage(RUSAGE_CHILDREN).ru_utime)
+        plain, group = pages
+        assert plain and group and sum(abs(a + 255 - 2 * b) for a, b in zip(plain[2], group[2])) < 2 * len(plain[2]), "ramps"
+        assert used[2] - used[1] < 10 * (used[1] - used[0]) + 1, used
+        # Symbols that are groups look like those that are none, and do not take longer.
+        pages, used = [], [getrusage(RUSAGE_CHILDREN).ru_utime]
+        for g in "", "/Group << /S /Transparency /I true >>":
+            pages.append(render(Path(work), binary, symbols(g), 700))
+            used.append(getrusage(RUSAGE_CHILDREN).ru_utime)
+        plain, group = pages
+        assert plain and group and sum(abs(a - b) for a, b in zip(plain[2], group[2])) < len(plain[2]), "symbols"
+        assert used[2] - used[1] < 10 * (used[1] - used[0]) + 1, used
+        page, corners = parted()
+        out = render(Path(work), binary, page, 125)
+        assert out, "groups with free corners refused"
+        for x, y in corners:
+            left, right = ceil(1.25 * x), floor(1.25 * (x + 5))
+            for row in range(ceil(125 - 1.25 * (y + 5)), floor(125 - 1.25 * y)):
+                k = 3 * (125 * row + left)
+                assert out[2][k : k + 3 * (right - left)] == bytes([0, 153, 255]) * (right - left), (x, y, row)
     print("Both gradient mask methods, intersected clips and ordered group marks passed")
 
 

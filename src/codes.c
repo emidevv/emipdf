@@ -130,7 +130,7 @@ bool map_read(Map *map, File *file, Obj v)
         map->part[i] = &own->map;
         map->table[i] = own->table;
         Buffer data = {0};
-        bool ok = decode_stream(file, v, &data, 16u << 20) && data.len && read_codes(bytes(&data), own);
+        bool ok = decode_front(file, v, &data, 16u << 20) && data.len && read_codes(bytes(&data), own);
         discard(&data);
         if (!ok) return false;
         Obj mode = get(file, v, "WMode");
@@ -162,7 +162,7 @@ static pdf_cmap *load_map(fz_context *ctx, File *file, Obj v, int depth)
     if (v.kind == NAME) return plain_name(v.raw, text) ? system_map(ctx, text) : NULL;
     if (v.kind != DICT || depth == MAPS) return NULL;
     Buffer data = {0};
-    if (!decode_stream(file, v, &data, 16u << 20) || !data.len) {
+    if (!decode_front(file, v, &data, 16u << 20) || !data.len) {
         discard(&data);
         return NULL;
     }

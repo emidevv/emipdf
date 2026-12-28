@@ -15,7 +15,7 @@
 static Samples *read_inline(Arena *a, Bytes code)
 {
     Lexer l = lexer(code);
-    Samples *s = inline_samples(a, &l);
+    Samples *s = inline_samples(NULL, a, &l);
     return s && word(token(&l), "Q") ? s : NULL;
 }
 

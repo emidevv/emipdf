@@ -94,7 +94,7 @@ def forms(case, alt, large):
         resources = f"/XObject << /Inset {inside} >>"
         shape = ("q .2 .9 .3 rg /Inset Do Q " if alt else "q .2 .9 .3 rg .75 .75 2.5 2.5 re f Q ") + tri
     elif case == "bounds":
-        shape = ".25 .25 3.5 3.5 re W n -4 -3 13 10 re f" if alt else square
+        shape = "0 0 4 4 re W n -4 -3 13 10 re f" if alt else "0 0 4 4 re f"  # Clips to boxes take whole pixels.
     elif case == "childspace":
         if alt:
             leaf = make_form(d, "q /N gs .3 .7 .8 scn " + tri + " Q", "/ExtGState << /N << /BM /Normal /ca 1 >> >>")
@@ -438,8 +438,10 @@ def main():
                             best[i] = min(best[i], elapsed)
                             if ref is None:
                                 ref = image
-                            if ref != image:
-                                raise ValueError(f"{sum(a != b for a, b in zip(ref, image))} changed channels")
+                            # A tone between two levels may become either.
+                            changed = sum(abs(a - b) > 1 for a, b in zip(ref, image))
+                            if changed:
+                                raise ValueError(f"{changed} changed channels")
                     ratio = best[1] / max(1e-6, best[0])
                     print(f"{name:12s} {best[0]:.5f} -> {best[1]:.5f} CPU s  {ratio:.2f}x", flush=True)
                 except (ValueError, subprocess.SubprocessError) as error:

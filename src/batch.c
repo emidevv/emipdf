@@ -9,7 +9,6 @@
 #include "decimal.h"
 #include "text.h"
 #include "flate.h"
-#include "filters.h"
 #include <string.h>
 
 enum { MAX_SIDES = CELL_EDGES, TILE = 32, MAX_PIECES = 1024 };
@@ -70,10 +69,8 @@ static bool set_pattern(Arena *arena, Pen *pen, Obj pattern, Obj phase)
     if (cycle < 1e-12) return false;
     Dash *d = take(arena, 1, sizeof *d + n * sizeof(double));
     if (!d) return false;
-    d->period = cycle * ((n & 1) + 1);
-    d->n = n;
+    *d = (Dash){.n = n, .period = cycle * ((n & 1) + 1), .duty = n & 1 ? .5 : on / cycle, .lengths = (double *)(d + 1)};
     d->phase = fmod(phase.num, d->period);
-    d->duty = n & 1 ? .5 : on / cycle;
     memcpy(d->lengths, length, n * sizeof(double));
     pen->dash = d;
     return true;
@@ -145,7 +142,7 @@ static bool compound_path(Lexer *s, Scene *scene, Combined *g)
             x[j] = a[j].num;
         }
         if (count == 2 && (word(op, "m") || word(op, "l"))) {
-            if (!vertex(path, word(op, "m") ? MOVE : LINE, x[0], x[1])) return false;
+            if (word(op, "m") ? !vertex(path, MOVE, x[0], x[1]) : !line_on(path, x[0], x[1])) return false;
         } else if (count == 4 && word(op, "re")) {
             if (!rectangle(path, x[0], x[1], x[2], x[3])) return false;
         } else if (!count && word(op, "h")) {
@@ -493,21 +490,29 @@ static inline bool record(Lexer *s, const Batch *batch, Record *r, bool initiali
     return false;
 }
 
-// A single path can span several stream fragments. S in a comment
-// does not terminate it. Ordinary operands in a batch stroke can only
-// be numbers. Validation of the full intervening path is still required.
-static const Byte *stroke_end(const Byte *start, const Byte *end)
+static inline bool builds_path(Byte v)
 {
-    for (const Byte *p = start; p < end;) {
-        const Byte *q = memchr(p, 'S', (size_t)(end - p));
-        if (!q) break;
-        const Byte *line = q;
-        while (line > p && line[-1] != '%' && line[-1] != '\r' && line[-1] != '\n') --line;
-        if (line == p || line[-1] != '%') return q;
-        p = q + 1;
+    return v == 'm' || v == 'l' || v == 'c' || v == 'v' || v == 'y' || v == 'h' || v == 'r' || v == 'e';
+}
+
+// The first letter behind a path that is none of its operators. It can be far away, also behind
+// this text: then this is its end. Letters in a comment do not count. Whether everything in
+// front of it is a path is seen when it is read.
+static const Byte *path_end(const Byte *p, const Byte *end)
+{
+    typedef Byte Row __attribute__((vector_size(32)));
+    typedef uint64_t Test __attribute__((vector_size(32)));
+    for (;;) {
+        for (Row v; end - p >= (ptrdiff_t)sizeof v; p += sizeof v) {
+            memcpy(&v, p, sizeof v);
+            const Test odd = (Test)(((v >= 'A') | (v == '%')) & (v != 'm') & (v != 'l') & (v != 'c') & (v != 'v') &
+                                    (v != 'y') & (v != 'h') & (v != 'r') & (v != 'e'));
+            if (odd[0] | odd[1] | odd[2] | odd[3]) break;
+        }
+        while (p < end && *p != '%' && (*p < 'A' || builds_path(*p))) ++p;
+        if (p == end || *p != '%') return p;
         while (p < end && *p != '\r' && *p != '\n') ++p;
     }
-    return NULL;
 }
 
 // A proposed split must leave a complete token. In particular f*
@@ -584,13 +589,13 @@ bool batch_probe(Batch *batch, Lexer *input, Matrix m, Pen pen, bool initialized
     Record r;
     *batch = (Batch){0};
     if (continuing) {
-        const Byte *end = stroke_end(s.p, s.end);
-        if ((!end && final) || (end && end != s.p && !delim(end[-1])) || (end && end + 1 < s.end && !delim(end[1])))
+        const Byte *end = path_end(s.p, s.end);
+        batch->open = end == s.end;
+        if (batch->open ? final : *end != 'S' || (end != s.p && !delim(end[-1])) || (end + 1 < s.end && !delim(end[1])))
             return false;
-        batch->open = !end;
         batch->kind = OUTLINES;
-        batch->code = (Bytes){start, (size_t)((end ? end : s.end) - start)};
-        input->p = end ? end + 1 : s.end;
+        batch->code = (Bytes){start, (size_t)(end - start)};
+        input->p = batch->open ? end : end + 1;
         return true;
     }
     if (*start == 'B') {
@@ -625,11 +630,12 @@ bool batch_probe(Batch *batch, Lexer *input, Matrix m, Pen pen, bool initialized
                         return false;
                 }
             }
-            const Byte *end = stroke_end(s.p, s.end);
-            if (!end && final) return false;
-            if (end && (end - start < 16384 || !delim(end[-1]) || (end + 1 != s.end && !delim(end[1])))) return false;
-            batch->open = !end;
-            if (!end) end = s.end;
+            const Byte *end = path_end(s.p, s.end);
+            batch->open = end == s.end;
+            if (batch->open ? final
+                            : *end != 'S' || end - start < 16384 || !delim(end[-1]) ||
+                                  (end + 1 != s.end && !delim(end[1])))
+                return false;
             batch->kind = OUTLINES;
             batch->code = (Bytes){start, (size_t)(end - start)};
             input->p = batch->open ? end : end + 1;
@@ -696,7 +702,6 @@ bool batch_probe(Batch *batch, Lexer *input, Matrix m, Pen pen, bool initialized
 // their proofs at packet boundaries.
 typedef struct {
     Box first, last;
-    double gap;
     int direction;
     bool any;
 } Rows;
@@ -706,43 +711,21 @@ static inline bool extend(Rows *rows, Box b)
     if (!rows->any) {
         rows->any = true;
         rows->first = rows->last = b;
-        rows->gap = INFINITY;
         return true;
     }
     Box a = rows->last;
     if (b.y0 == a.y0 && b.y1 == a.y1) {
-        double gap;
-        if (b.x0 >= a.x1) {
-            gap = b.x0 - a.x1;
-            rows->last.x1 = b.x1;
-        } else if (b.x1 <= a.x0) {
-            gap = a.x0 - b.x1;
-            rows->last.x0 = b.x0;
-        } else return false;
-        if (gap < rows->gap) rows->gap = gap;
+        if (b.x0 >= a.x1) rows->last.x1 = b.x1;
+        else if (b.x1 <= a.x0) rows->last.x0 = b.x0;
+        else return false;
         if (!rows->direction) rows->first = rows->last;
         return true;
     }
     int direction = b.y0 >= a.y1 ? 1 : b.y1 <= a.y0 ? -1 : 0;
     if (!direction || (rows->direction && direction != rows->direction)) return false;
-    double gap = direction > 0 ? b.y0 - a.y1 : a.y0 - b.y1;
-    if (gap < rows->gap) rows->gap = gap;
     rows->direction = direction;
     rows->last = b;
     return true;
-}
-
-bool fine_lines(Path path, double width, double scale)
-{
-    if (!(width * scale < THINNEST && width * scale >= UNSEEN)) return false;
-    Rows rows = {0};
-    for (int i = 0, next; i < path.n; i = next) {
-        // What begins where a line ended goes on with it.
-        for (next = i + 1; next < path.n; ++next)
-            if (path.v[next].verb == MOVE && !equal(path.v[next].p, path.v[next - 1].p)) break;
-        if (!extend(&rows, path_hull((Path){path.v + i, next - i}))) return true;
-    }
-    return rows.gap * scale >= APART;
 }
 
 // Four consistently turning, axis-parallel sides. Collinear vertices
@@ -827,6 +810,8 @@ typedef struct {
     struct DashContour *contours;
     unsigned compiled;
     Rows rows;
+    bool fine;    // the pen is
+    Linework lines;  // then all that it goes along
     const Micro *glyphs;
     const Batch *batch;
     size_t records, large_cells;
@@ -844,7 +829,7 @@ typedef struct {
     Piece **sources;
     Box window;
     bool clipped;
-    Byte *mask;
+    Byte *mask;  // for the pixels of the window alone
     const float *linear;
     float gain;
 } Pass;
@@ -1034,93 +1019,6 @@ static inline bool put_square(Piece *p, int x, int y, const Color *color, double
     return true;
 }
 
-// The shared program reader handles 8-bit prediction. Image runs can
-// instead reverse the complete filter chain here, keeping the bit depth
-// and predictor parameters of *each stage* separate from the final image.
-static bool parameter(File *file, Obj d, const char *key, size_t fallback, size_t max, size_t *v)
-{
-    Obj o = get(file, d, key);
-    if (!o.kind || word(o, "null")) {
-        *v = fallback;
-        return true;
-    }
-    return natural(o, max, v);
-}
-
-static bool reconstruct(File *file, Obj d, Buffer *b)
-{
-    size_t pred, colors, cols, depth;
-    if (!parameter(file, d, "Predictor", 1, 15, &pred)) return false;
-    if (pred == 1) return true;
-    if (!parameter(file, d, "Colors", 1, 32, &colors) || !colors ||
-        !parameter(file, d, "Columns", 1, 1u << 28, &cols) || !cols ||
-        !parameter(file, d, "BitsPerComponent", 8, 16, &depth) || !depth || (depth & (depth - 1)))
-        return false;
-    if (pred == 2) return tiff_rows(b, cols, colors, (unsigned)depth);
-    size_t stride = (colors * depth + 7) / 8, row = (cols * colors * depth + 7) / 8;
-    if (pred < 10 || b->len % (row + 1)) return false;
-    size_t off = 0;
-    for (size_t i = 0; i < b->len; i += row + 1) {
-        int kind = b->data[i];
-        Byte *p = b->data + off;
-        memmove(p, b->data + i + 1, row);
-        if (!predict_row(p, i ? p - row : NULL, row, (int)stride, kind)) return false;
-        off += row;
-    }
-    b->len = off;
-    return true;
-}
-
-static bool image_filter(File *file, Obj type, Obj args, Bytes in, Buffer *out, size_t limit)
-{
-    if (word(args, "null")) args = (Obj){0};
-    if (args.kind && args.kind != DICT) return false;
-    if (name(type, "FlateDecode") || name(type, "Fl"))
-        return flate(in, out, limit, file_pool(file)) && reconstruct(file, args, out);
-    if (name(type, "LZWDecode") || name(type, "LZW")) {
-        size_t early;
-        return parameter(file, args, "EarlyChange", 1, 1, &early) &&
-               filter_decode(LZW_FILTER, in, out, limit, early, NULL) && reconstruct(file, args, out);
-    }
-    Encoding e;
-    if (name(type, "ASCII85Decode") || name(type, "A85")) e = A85_FILTER;
-    else if (name(type, "ASCIIHexDecode") || name(type, "AHx")) e = HEX_FILTER;
-    else if (name(type, "RunLengthDecode") || name(type, "RL")) e = RUN_FILTER;
-    else return false;
-    return filter_decode(e, in, out, limit, false, file_pool(file));
-}
-
-static bool image_bytes(File *file, Obj d, Buffer *out, size_t need)
-{
-    Bytes raw;
-    if (!stream_payload(file, d, &raw) || raw.len > (256u << 20)) return false;
-    Obj filter = get(file, d, "Filter"), args = get(file, d, "DecodeParms");
-    if (word(args, "null")) args = (Obj){0};
-    if (!filter.kind) return raw.len == need && append(out, raw.data, raw.len, need);
-    Lexer types = elements(filter), parms = elements(args);
-    Obj next = filter.kind == ARRAY ? object(&types) : filter;
-    for (int i = 0; i < 8 && next.kind; ++i) {
-        Obj type = resolve(file, next);
-        next = filter.kind == ARRAY ? object(&types) : (Obj){0};
-        Obj param = args.kind == ARRAY ? resolve(file, object(&parms)) : args;
-        if ((args.kind == ARRAY && (!param.kind || (!next.kind && token(&parms).kind))) ||
-            (args.kind && args.kind != ARRAY && next.kind))
-            return false;
-        Buffer tmp = {0};
-        // An intermediate stream need not shrink. The last prediction
-        // stage can add at most one row tag per byte of final output.
-        if (!image_filter(file, type, param, raw, &tmp, next.kind ? (128u << 20) : 2 * need)) {
-            discard(&tmp);
-            return false;
-        }
-        discard(out);
-        *out = tmp;
-        if (!next.kind) return out->len == need;
-        raw = bytes(out);
-    }
-    return false;
-}
-
 typedef struct {
     int w, h, n;
     unsigned bits, high;
@@ -1187,7 +1085,8 @@ static bool load_raster(File *file, Raster *r, Obj d, bool mask)
         r->lo[c] = l;
         r->step[c] = (u - l) / max;
     }
-    return image_bytes(file, d, &r->data, bytes);
+    // A row can have a tag, which goes with the last filter.
+    return decode_stream(file, d, &r->data, 2 * bytes) && r->data.len == bytes;
 }
 
 static inline double sample_value(const Raster *r, const Byte *row, int x, int channel)
@@ -1945,6 +1844,7 @@ static bool draw_box(Piece *p, Box box)
 
 static inline bool outline(Piece *p, const Polygon *poly)
 {
+    for (int i = 0; p->fine && i < poly->n; ++i) add_line(&p->lines, poly->p[i ? i - 1 : poly->n - 1], poly->p[i]);
     if (p->unordered) return true;
     Box box;
     if (certify(&p->rows, poly, p->radius, &box)) return draw_box(p, box);
@@ -2416,7 +2316,11 @@ static bool paint_piece(Piece *p)
             }
             if (!ok && p->recover) {
                 s.p = start;
-                if (!other_contour(&s, NULL)) return false;
+                Builder path = {0};
+                ok = other_contour(&s, p->fine ? &path : NULL);
+                p->lines = joined(p->lines, lines_of(view_path(&path)));
+                clear_path(&path);
+                if (!ok) return false;
                 p->unordered = true;
                 last = start;
                 ++p->records;
@@ -2473,7 +2377,8 @@ static bool process(void *arg, int job, int slot)
         ok = paint_piece(piece);
         piece->stop = stop;
     }
-    if (piece->stop && piece->chunk) atomic_store_explicit(&piece->chunk->interrupted, true, memory_order_release);
+    if (piece->chunk && (!ok || piece->stop))
+        atomic_store_explicit(piece->chunk->interrupted, true, memory_order_release);
     chunk_release(piece->chunk);
     return ok;
 }
@@ -2518,7 +2423,9 @@ static bool merge(void *arg, int tile, int slot)
             }
             if (!c.a) continue;
             if (pass->mask) {
-                unsigned k = pass->mask[(size_t)(y0 + j) * w + x0 + i];
+                int x = x0 + i - (int)clip.x0, y = y0 + j - (int)clip.y0, wide = (int)(clip.x1 - clip.x0);
+                if (x < 0 || x >= wide || y < 0 || y >= (int)(clip.y1 - clip.y0)) continue;
+                unsigned k = pass->mask[(size_t)y * wide + x];
                 if (!k) continue;
                 float alpha = k / 255.f;
                 c.r *= alpha;
@@ -2606,7 +2513,7 @@ static bool fold_piece(Piece *acc, Piece *src)
         if (acc->unordered || src->unordered || !acc->rows.any || !src->rows.any ||
             !extend(&acc->rows, src->rows.first) || (src->rows.direction && !extend(&acc->rows, src->rows.last)))
             acc->unordered = true;
-        if (src->rows.gap < acc->rows.gap) acc->rows.gap = src->rows.gap;
+        acc->lines = joined(acc->lines, src->lines);
     }
     reset(&src->arena);
     forget(src);
@@ -3015,6 +2922,8 @@ static bool new_stage(Scene *s, Batch *batch, Matrix m, Pen pen, Chunk *chunk)
             piece->dashed = pen.dash ? &stage->pen : NULL;
             piece->recover = !pen.dash && s->file && paint_over;
             piece->scale = scale;
+            piece->fine = !pen.dash && too_fine(pen.width, scale);
+            piece->lines = NO_LINES;
             double unit = piece->width * scale;
             if (fabs(m.a) > scale * 1e-5 && fabs(m.b) > scale * 1e-5 && fabs(m.c) > scale * 1e-5 &&
                 fabs(m.d) > scale * 1e-5 && ((m.a * m.b > 0) != (m.c * m.d > 0))) {
@@ -3066,33 +2975,51 @@ static bool new_stage(Scene *s, Batch *batch, Matrix m, Pen pen, Chunk *chunk)
     return true;
 }
 
-bool batch_stage(Scene *s, Batch *batch, Matrix m, Pen pen, Chunk *chunk)
+static void drop_stages(Scene *s, const Stage *left)
 {
-    if (!new_stage(s, batch, m, pen, chunk)) return false;
-    if (chunk) return true;  // still being painted, and folded into others later
-    const Stage *stage = batch->stage;
-    for (int j = 0; j < stage->pass.n; ++j) s->batched += piece_held(stage->pass.pieces + j);
-    return true;
-}
-
-bool batch_busy(const Scene *s)
-{
-    for (const Stage *stage = s->stages; stage; stage = stage->next)
-        if (stage->tickets) return true;
-    return false;
-}
-
-void batch_drop(Scene *s)
-{
-    for (Stage *stage = s->stages; stage; stage = stage->next) {
-        for (int j = 0; j < stage->pass.n; ++j) {
-            Piece *piece = stage->pass.pieces + j;
+    for (; s->stages != left; s->stages = s->stages->next) {
+        for (int j = 0; j < s->stages->pass.n; ++j) {
+            Piece *piece = s->stages->pass.pieces + j;
             reset(&piece->arena);
             forget(piece);
             mem_free(piece->tiles);
         }
     }
-    s->stages = NULL;
+}
+
+bool batch_stage(Scene *s, Batch *batch, Matrix m, Pen pen, Chunk *chunk)
+{
+    enum { SPREAD = 512, SHARE = 8 };
+    const Stage *before = s->stages;
+    if (!new_stage(s, batch, m, pen, chunk)) {
+        drop_stages(s, before);
+        return false;
+    }
+    const Stage *stage = batch->stage;
+    if (!chunk)
+        for (int j = 0; j < stage->pass.n; ++j) s->batched += piece_held(stage->pass.pieces + j);
+    else if (stage->chain_head == stage) {
+        // Other threads are still painting it, and it is folded into the first one of its run later.
+        // What that will hold is estimated from the text, since a part of the page must not end where
+        // the threads happen to be. Only a share counts: they all have to stop for a part.
+        const Piece *p = stage->pass.pieces;
+        const size_t all = (size_t)p->w * p->h * (batch->kind == POLYGONS ? sizeof(Cell) : sizeof(float));
+        s->batched += (batch->code.len < all / SPREAD ? SPREAD * batch->code.len : all) / SHARE;
+    }
+    return true;
+}
+
+bool batch_wait(Scene *s)
+{
+    for (Stage *stage = s->stages; stage; stage = stage->next)
+        for (int i = 0; i < stage->ntickets; ++i)
+            if (!receive_ticket(file_pool(s->file), stage->tickets + i)) return false;
+    return true;
+}
+
+void batch_drop(Scene *s)
+{
+    drop_stages(s, NULL);
     s->batched = 0;
 }
 
@@ -3100,13 +3027,13 @@ void batch_drop(Scene *s)
 // decoded drawing. Rasterize the clip as a nonzero/even-odd fill on
 // white and apply the resulting coverage once when merging the tiles.
 // Rectangular parts of the chain are intersected before rasterization.
+// Many small clips on a large page only cost what they leave open.
 static bool clip_mask(Pool *pool, const Placed *op, Pass *pass)
 {
     if (!paint_over) return false;
-    int w = pass->im->w, h = pass->im->h;
-    size_t cells = (size_t)w * h;
+    const size_t cells = (size_t)pass->im->w * pass->im->h;
     if (cells > (1u << 24)) return false;
-    Box window = intersect(op->bounds, (Box){0, 0, w, h});
+    Box window = intersect(op->bounds, (Box){0, 0, pass->im->w, pass->im->h}), open = window;
     const Clip *shapes[32];
     int depth = 0, n = 0;
     for (const Clip *c = op->draw->clip; c; c = c->parent) {
@@ -3117,20 +3044,31 @@ static bool clip_mask(Pool *pool, const Placed *op, Pass *pass)
         else {
             if (n == 32 || cells * (n + 1) > (1u << 26)) return false;
             shapes[n++] = c;
+            open = intersect(open, outline_box(c->path, m));
         }
     }
     if (!n) return false;
-    Frame f = {.w = w, .h = h, .data = mem_new(cells, 3)};
+    open = intersect(open, window);
+    if (!nonempty(open)) {
+        pass->window = (Box){0};
+        return true;
+    }
+    open = (Box){floor(open.x0), floor(open.y0), ceil(open.x1), ceil(open.y1)};
+    int w = (int)(open.x1 - open.x0), h = (int)(open.y1 - open.y0);
+    size_t all = (size_t)w * h;
+    Frame f = {.w = w, .h = h, .data = mem_new(all, 3)};
     if (!f.data) return false;
-    Byte *mask = mem_new(cells, 1);
+    Byte *mask = mem_new(all, 1);
     bool ok = mask != NULL;
+    const Matrix here = {1, 0, 0, 1, -open.x0, -open.y0};
+    window = (Box){window.x0 - open.x0, window.y0 - open.y0, window.x1 - open.x0, window.y1 - open.y0};
     for (int i = 0; ok && i < n; ++i) {
         const Clip *c = shapes[i];
         Draw d = {.kind = FILL, .ink = {.alpha = 1}, .path = c->path, .even = c->even};
-        Placed layer = {&d, concat(op->base, c->ctm), IDENTITY, window};
+        Placed layer = {&d, concat(here, concat(op->base, c->ctm)), IDENTITY, intersect(window, (Box){0, 0, w, h})};
         ok = paint_over(pool, &f, &layer, 1, true, NULL);
         if (ok)
-            for (size_t j = 0; j < cells; ++j) {
+            for (size_t j = 0; j < all; ++j) {
                 unsigned k = 255 - f.data[3 * j];
                 mask[j] = (Byte)(i ? (mask[j] * k + 127) / 255 : k);
             }
@@ -3143,6 +3081,8 @@ static bool clip_mask(Pool *pool, const Placed *op, Pass *pass)
         return false;
     }
     pass->mask = mask;
+    pass->window = open;
+    pass->clipped = true;
     return true;
 }
 
@@ -3150,30 +3090,18 @@ static bool clip_mask(Pool *pool, const Placed *op, Pass *pass)
 // contrast. Keep their true projected support and integrate first.
 // Choose the stroke adjustment consistently across a path. When its
 // lines are too close to each other to be seen one by one, preserve
-// the actual ink density at every scale. Check the gaps between
-// adjacent pieces as well as those within a worker's rows.
+// the actual ink density at every scale.
 static void rule_contrast(Scene *s)
 {
     for (Draw *d = s->page.first; d; d = d->next) {
         if (d->kind != BATCH || d->batch->kind != OUTLINES) continue;
-        bool separate = true;
-        Rows proof = {0};
-        for (const Batch *b = d->batch; b; b = b->next) {
-            Stage *stage = b->stage;
-            for (int j = 0; j < stage->accepted; ++j) {
-                Piece *p = stage->pass.pieces + j;
-                Rows r = p->rows;
-                if (p->unordered || !r.any || !extend(&proof, r.first) || (r.direction && !extend(&proof, r.last)))
-                    separate = false;
-                double gap = r.gap < proof.gap ? r.gap : proof.gap;
-                if ((gap + 2 * p->radius) * p->scale < APART) separate = false;
-            }
-        }
+        Linework lines = NO_LINES;
+        for (const Batch *b = d->batch; b; b = b->next)
+            for (int j = 0; j < b->stage->accepted; ++j) lines = joined(lines, b->stage->pass.pieces[j].lines);
         Stage *stage = d->batch->stage;
-        Piece *p = stage->pass.pieces;
+        const Piece *p = stage->pass.pieces;
         stage->adjusted = true;
-        if (separate && !p->dashed && p->width < THINNEST && p->width >= UNSEEN)
-            stage->pass.gain = (float)(THINNEST / p->width);
+        if (p->fine && fine_lines(lines, 2 * p->radius, p->scale)) stage->pass.gain = (float)(THINNEST / p->width);
     }
 }
 
@@ -3233,6 +3161,7 @@ bool batch_paint(Pool *pool, Frame *im, const Placed *op)
         } else if (!check_rows(pool, pieces, pass.n, batch->stage->pen)) return false;
     }
     if (!rect && !clip_mask(pool, op, &pass)) return false;
+    if (!nonempty(pass.window)) return true;
     float linear[256];
     for (int i = 0; i < 256; ++i) linear[i] = i / 255.f;
     pass.linear = linear;
@@ -3334,6 +3263,19 @@ static inline Grain *grain_at(Dust *d, int x, int y)
     return g + (y % DUST_SIDE) * DUST_SIDE + x % DUST_SIDE;
 }
 
+// Lay paint on a pixel, times its area, which hides so much of what is there.
+static inline void grain_put(Grain *g, F4 ink, float hidden, uint64_t cells)
+{
+    // Nothing gets fuller than full.
+    const float before = g->ink[3], over = before + ink[3] - 65535;
+    if (hidden < over) hidden = over;
+    g->cells |= cells;
+    F4 v = __builtin_convertvector(__builtin_convertvector(g->ink, I4), F4);
+    if (hidden > 0) v *= 1 - hidden / before;
+    v += ink + .5f;
+    g->ink = __builtin_convertvector(__builtin_convertvector(v, I4), H4);
+}
+
 // A new mark takes an area of the pixel, and some of its cells. The earlier
 // paint in those cells is as dense as it is in all cells that have any. But
 // marks painted one by one cover no more of each other than two that lie
@@ -3361,14 +3303,7 @@ static inline void grain_add(Dust *d, Grain *g, float area, uint64_t cells)
         hidden *= d->opacity * area;
         if (hidden > before) hidden = before;
     }
-    // Nothing gets fuller than full.
-    float over = before + area * ink[3] - 65535;
-    if (hidden < over) hidden = over;
-    g->cells |= cells;
-    F4 v = __builtin_convertvector(__builtin_convertvector(g->ink, I4), F4);
-    if (hidden > 0) v *= 1 - hidden / before;
-    v += ink * area + .5f;
-    g->ink = __builtin_convertvector(__builtin_convertvector(v, I4), H4);
+    grain_put(g, ink * area, hidden, cells);
 }
 
 // Which cells begin at or after a place in the pixel, by their centres.
@@ -4039,7 +3974,7 @@ int dust_stroke(Dust *d, Path path, Matrix m, Box clip, const Pen *pen, Color co
     d->ink = (F4){257 * channel(color.r), 257 * channel(color.g), 257 * channel(color.b), 65535};
     double scale = hypot(m.a, m.b);
     Ribbon r = {d, clip, 0, pen->join, pen->cap, pen->miter, true};
-    const bool fine = fine_lines(path, pen->width, scale);
+    const bool fine = too_fine(pen->width, scale) && fine_lines(lines_of(path), pen->width, scale);
     for (int i = 0, next; i < path.n && r.ok; i = next) {
         for (next = i + 1; next < path.n && path.v[next].verb != MOVE; ++next) {}
         const double length = scale * path_extent((Path){path.v + i, next - i});
@@ -4079,6 +4014,30 @@ int dust_stroke(Dust *d, Path path, Matrix m, Box clip, const Pen *pen, Color co
         if (n > 1) ribbon(&r, d->points, n, closed);
     }
     return r.ok ? 1 : -1;
+}
+
+void dust_lay(Dust *d, int tile, const float (*ink)[4], const uint64_t *cells)
+{
+    const F4 units = {257, 257, 257, 65535};
+    Grain *g = d->grain + (size_t)tile * DUST_CELLS;
+    if (!d->live[tile]) {
+        d->live[tile] = 1;
+        memset(g, 0, DUST_CELLS * sizeof *g);
+    }
+    for (int i = 0; i < DUST_CELLS; ++i, ++g) {
+        const float area = ink[i][3], before = g->ink[3];
+        if (!(area > 0)) continue;
+        F4 v;
+        memcpy(&v, ink[i], sizeof v);
+        const int both = __builtin_popcountll(g->cells & cells[i]);
+        float hidden = 0;
+        if (both) {
+            const float dense = before * 64 * d->share[__builtin_popcountll(g->cells)];
+            hidden = (dense < 65535 ? dense : 65535) * area * (float)both * d->share[__builtin_popcountll(cells[i])];
+            if (hidden > before) hidden = before;
+        }
+        grain_put(g, v * units, hidden, cells[i]);
+    }
 }
 
 typedef struct {

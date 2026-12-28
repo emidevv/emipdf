@@ -21,6 +21,10 @@ KINDS = {  # components, bits, colour space
     "gray1": (1, 1, "/DeviceGray"),
     "indexed8": (1, 8, None),
     "indexed4": (1, 4, None),
+    "cmyk16": (4, 16, "/DeviceCMYK"),
+    "lab8": (3, 8, "[/Lab << /WhitePoint [.95 1 1.09] /Range [-100 100 -100 100] >>]"),
+    "spot16": (1, 16, "[/Separation /Spot /DeviceRGB << /FunctionType 2 /Domain [0 1] /N 2.5 /C0 [1 .9 .2] /C1 [.1 .3 .8] >>]"),
+    "inks8": (4, 8, "[/DeviceN [/A /B /C /D] /DeviceRGB 5 0 R]"),
 }
 
 

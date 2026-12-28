@@ -1295,7 +1295,7 @@ static bool check(Pool *pool, const Picture *p, Bytes file, int round)
         Buffer samples = {0};
         Jpx *j = jpx_open(pool, file, level, false, &q);
         Area at = reduced(p->at, level);
-        if (!j || !jpx_samples(j, &samples)) {
+        if (!j || !jpx_samples(j, q.n, &samples)) {
             // A component can lose all its samples at a coarse level.
             jpx_close(j);
             bool none = !wide(at) || !high(at);
@@ -1355,8 +1355,11 @@ static void damage(Pool *pool, Bytes file)
     Byte *exact = mem_new(n, 1);  // no room behind the last byte
     memcpy(exact, p, n);
     JpxPicture q;
-    (void)jpx_decode(pool, (Bytes){exact, n}, below(6), chance(20), &q);
-    discard(&q.samples);
+    Buffer samples = {0};
+    Jpx *j = jpx_open(pool, (Bytes){exact, n}, below(6), chance(20), &q);
+    if (j) (void)jpx_samples(j, within(1, q.n), &samples);
+    jpx_close(j);
+    discard(&samples);
     mem_free(exact);
     mem_free(p);
 }

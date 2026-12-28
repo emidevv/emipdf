@@ -19,23 +19,34 @@ static bool grow(Builder *b, int n)
 bool vertex(Builder *b, Verb verb, double x, double y)
 {
     if (!(fabs(x) < 1e40 && fabs(y) < 1e40) || (!b->n && verb != MOVE)) return false;
+    // Of several beginnings only the last one counts (ISO 32000-1, 8.5.2.1). The first point can be that of the
+    // text before.
+    if (verb == MOVE && b->n > 1 && b->v[b->n - 1].verb == MOVE) --b->n;
     if (b->n == b->cap && !grow(b, 1)) return false;
     if (verb == MOVE) b->first = b->n;
     b->v[b->n++] = (Vertex){{x, y}, verb};
     return true;
 }
 
+// What comes after a closed subpath begins another one, where that one began.
+static bool begun(Builder *b)
+{
+    if (!b->n || b->v[b->n - 1].verb != CLOSE) return true;
+    const Point p = b->v[b->n - 1].p;
+    return vertex(b, MOVE, p.x, p.y);
+}
+
 bool line_on(Builder *b, double x, double y)
 {
     const Vertex *last = b->n ? b->v + b->n - 1 : NULL;
-    return (last && last->verb == LINE && last->p.x == x && last->p.y == y) || vertex(b, LINE, x, y);
+    return (last && last->verb == LINE && last->p.x == x && last->p.y == y) || (begun(b) && vertex(b, LINE, x, y));
 }
 
 static bool equal(Point a, Point b) { return a.x == b.x && a.y == b.y; }
 
 bool cubic(Builder *b, Point a, Point c, Point end)
 {
-    if (!b->n) return false;
+    if (!b->n || !begun(b)) return false;
     Point start = b->v[b->n - 1].p;
     if ((equal(a, start) && (equal(c, end) || equal(c, start))) || (equal(a, end) && equal(c, end)))
         return vertex(b, LINE, end.x, end.y);
@@ -47,6 +58,53 @@ bool close_path(Builder *b)
     if (!b->n) return false;
     Point p = b->v[b->first].p;
     return b->v[b->n - 1].verb == CLOSE || vertex(b, CLOSE, p.x, p.y);
+}
+
+// Whether b lies on the straight way from a to c, as exactly as these numbers can say.
+static bool on_the_way(Point a, Point b, Point c)
+{
+    const Point u = {b.x - a.x, b.y - a.y}, v = {c.x - b.x, c.y - b.y};
+    const double wide = fmax(fabs(a.x), fabs(c.x)), high = fmax(fabs(a.y), fabs(c.y));
+    return u.x * v.x + u.y * v.y >= 0 && fabs(u.x * v.y - u.y * v.x) <=
+                                             4e-16 * (wide * (fabs(u.y) + fabs(v.y)) + high * (fabs(u.x) + fabs(v.x)));
+}
+
+// Whether the point between two lines is no corner.
+static bool idle_point(const Vertex *a, const Vertex *b, Point c)
+{ return b->verb == LINE && !equal(a->p, b->p) && !equal(b->p, c) && on_the_way(a->p, b->p, c); }
+
+void tidy_outline(Builder *b, bool filled)
+{
+    Vertex *v = b->v;
+    int n = 0, moves = 0;
+    for (int i = 0; i < b->n; ++i) {
+        Vertex next = v[i];
+        moves += next.verb == MOVE;
+        if (next.verb == CONTROL) {
+            const Point c = v[i + 1].p, end = v[i + 2].p;
+            i += 2;
+            if (!on_the_way(v[n - 1].p, next.p, end) || !on_the_way(next.p, c, end)) {
+                v[n++] = next;
+                v[n++] = (Vertex){c, CONTROL};
+                v[n++] = (Vertex){end, CURVE};
+                continue;
+            }
+            next = (Vertex){end, LINE};
+        }
+        if (n > 1 && next.verb != MOVE && idle_point(v + n - 2, v + n - 1, next.p)) --n;
+        v[n++] = next;
+    }
+    b->n = n;
+    if (!filled || moves != 1) return;
+    // Where it begins does not matter for a fill, so that this can be a corner.
+    while (n > 1 && (v[n - 1].verb == CLOSE || (v[n - 1].verb == LINE && equal(v[n - 1].p, v->p)))) --n;
+    while (n > 3 && idle_point(v + n - 2, v + n - 1, v->p)) --n;
+    if (n > 3 && v[n - 1].verb == LINE && v[1].verb == LINE && on_the_way(v[n - 1].p, v->p, v[1].p)) {
+        memmove(v, v + 1, (size_t)--n * sizeof *v);
+        v->verb = MOVE;
+    }
+    if (n < b->n) v[n++] = (Vertex){v->p, CLOSE};
+    b->n = n;
 }
 
 bool rectangle(Builder *b, double x, double y, double w, double h)
@@ -78,6 +136,48 @@ bool freeze(Builder *b, Arena *a, Path *path)
     memcpy(v, b->v, (size_t)b->n * sizeof *v);
     *path = (Path){v, b->n};
     return true;
+}
+
+static bool same_part(const Vertex *a, const Vertex *b, int n)
+{
+    for (int i = 0; i < n; ++i)
+        if (a[i].verb != b[i].verb || !equal(a[i].p, b[i].p)) return false;
+    return true;
+}
+
+Path path_once(Path path, Arena *a)
+{
+    int parts = 0, bits = 4, n = 0;
+    for (int i = 0; i < path.n; ++i) parts += path.v[i].verb == MOVE;
+    while (bits < 30 && 1 << bits < 2 * parts) ++bits;
+    int *slot = parts < 2 ? NULL : mem_zero((size_t)1 << bits, sizeof *slot);  // where a part begins, plus 1
+    Vertex *kept = NULL;
+    for (int i = 0, next; slot && i < path.n; i = next) {
+        uint64_t key = 0;
+        next = i;
+        do {
+            uint64_t part[2];
+            memcpy(part, &path.v[next].p, sizeof part);
+            key = (key ^ part[0]) * UINT64_C(0x9e3779b97f4a7c15);
+            key = (key ^ key >> 32 ^ part[1]) * UINT64_C(0x9e3779b97f4a7c15);
+        } while (++next < path.n && path.v[next].verb != MOVE);
+        const int len = next - i;
+        size_t k = (size_t)(key >> (64 - bits));
+        for (; slot[k]; k = (k + 1) & (((size_t)1 << bits) - 1)) {
+            const Vertex *v = path.v + slot[k] - 1;
+            if (v + len <= path.v + i && v[len].verb == MOVE && same_part(v, path.v + i, len)) break;
+        }
+        if (!slot[k]) {
+            slot[k] = i + 1;
+            if (kept) memcpy(kept + n, path.v + i, (size_t)len * sizeof *kept);
+            n += len;
+        } else if (!kept) {
+            if (!(kept = take(a, (size_t)path.n, sizeof *kept))) break;
+            memcpy(kept, path.v, (size_t)n * sizeof *kept);
+        }
+    }
+    mem_free(slot);
+    return kept ? (Path){kept, n} : path;
 }
 
 void clear_path(Builder *b)
