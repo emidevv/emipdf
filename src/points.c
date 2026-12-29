@@ -1246,9 +1246,8 @@ bool points_layer(Pool *pool, Frame *im, const Placed *v, int n)
             if (++count > 1 << 20) return false;
     if (!count) return false;
     Arena a = {0};
-    int threads = pool_threads(pool);
-    Marks m = {.im = im, .style = take(&a, count, sizeof(Style)), .scratch = mem_zero(threads, sizeof(Canvas))};
-    bool ok = m.style && m.scratch;
+    Marks m = {.im = im, .style = take(&a, count, sizeof(Style))};
+    bool ok = m.style != NULL;
     double smallest = 1;
     m.sparse = true;
     double footprint = 0;
@@ -1290,6 +1289,27 @@ bool points_layer(Pool *pool, Frame *im, const Placed *v, int n)
             m.style[m.n++] = (Style){c, b, d->pen.cap, radius, run, &d->ink.color};
         }
     }
+    // A clip may leave nothing of a long run, especially inside a form placed many
+    // times. Find out which bands have work before allocating a canvas per thread.
+    const int bands = (im->h + BAND - 1) / BAND;
+    m.start = ok ? take(&a, bands + 2, sizeof *m.start) : NULL;
+    if (!m.start) {
+        reset(&a);
+        return false;
+    }
+    memset(m.start, 0, (size_t)(bands + 2) * sizeof *m.start);
+    ok = visits(&m, m.start + 2, NULL);
+    if (ok)
+        for (int i = 2; i <= bands + 1; ++i) m.start[i] += m.start[i - 1];
+    if (!ok || !m.start[bands + 1]) {
+        reset(&a);
+        return ok;
+    }
+    m.visit = take(&a, m.start[bands + 1] + 1, sizeof *m.visit);
+    ok = m.visit && visits(&m, m.start + 1, m.visit);
+    const int threads = pool_threads(pool);
+    m.scratch = ok ? mem_zero(threads, sizeof(Canvas)) : NULL;
+    ok = m.scratch != NULL;
     // Aim for eight ordinates per smallest dot radius; a cap bounds the
     // memory spent on microscopic features. Midpoint integration of the
     // exact spans errs by at most horizontal boundary travel / (2*rate).
@@ -1306,15 +1326,7 @@ bool points_layer(Pool *pool, Frame *im, const Placed *v, int n)
         c->late = mem_new(1, sizeof *c->late);
         ok = c->gaps && c->link && c->pixels && c->late;
     }
-    int bands = (im->h + BAND - 1) / BAND;
-    m.start = take(&a, bands + 2, sizeof *m.start);
-    if ((ok = ok && m.start)) {
-        memset(m.start, 0, (size_t)(bands + 2) * sizeof *m.start);
-        ok = visits(&m, m.start + 2, NULL);
-        for (int i = 2; i <= bands + 1; ++i) m.start[i] += m.start[i - 1];
-        m.visit = ok ? take(&a, m.start[bands + 1] + 1, sizeof *m.visit) : NULL;
-        ok = m.visit && visits(&m, m.start + 1, m.visit) && parallel(pool, bands, band, &m);
-    }
+    if (ok) ok = parallel(pool, bands, band, &m);
     if (m.scratch)
         for (int i = 0; i < threads; ++i) {
             Canvas *c = m.scratch + i;

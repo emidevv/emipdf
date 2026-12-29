@@ -1535,7 +1535,7 @@ static bool order(Atlas *a, const Program *p, int depth)
     return true;
 }
 
-// A function-based shading repeated at many scales needs filtering
+// Dense repeated blends need sampling before reduction. A function-based shading also needs filtering
 // before reduction. Count its placements in graph order, saturating
 // the count instead of opening the same form through every caller.
 bool repeated_field(File *file, const Placed *op)
@@ -1549,6 +1549,13 @@ bool repeated_field(File *file, const Placed *op)
     Atlas a = {.file = file, .probe = true, .budget = 4096};
     bool found = false;
     if (order(&a, d->child, 0) && a.shared && a.cache->expanded >= MANY) {
+        // Preserve the individual colours for densely repeated blends even
+        // when the flattened display list would fit in a small window.
+        const Program *p = d->child;
+        if (p->mixes && !d->ink.mask && p->drawn > 4. * p->draws) {
+            const Box b = mapped_box(concat(op->ctm, p->matrix), p->box);
+            found = nonempty(b) && 2 * p->drawn >= (b.x1 - b.x0) * (b.y1 - b.y0);
+        }
         a.cache->instances = 1;
         for (Texture *t = a.cache; t && !found; t = t->next) {
             for (const Draw *m = t->source->first; m && a.budget > 0; m = m->next) {
@@ -3657,11 +3664,812 @@ int blend_run(File *file, Frame *im, const Placed *ops, int count)
     return ok ? n : -n;
 }
 
+// Groups in groups that come again and again. Blend modes are not linear: what comes of blending means is not the mean
+// of what is blended. So such a tree is blended at single points, and only finished points of the page are averaged.
+// Each group has a grid of points of its own, so that a point of the page reads one of them for each placement and is
+// not followed down to the marks. Groups that are large on the page have none and are followed where they are seen.
+enum { STEPS = 24, PATCH = 8, ALONG = 256, SMALLEST = 512, LARGEST = 4096, MARKS = 1024, DENSEST = 24576 };
+// Bound both the work per pixel and the total work for a placement.
+enum { LEAST = 8, READS = 4096 };
+
+// Colours at points of a line
+typedef struct {
+    float r[ALONG], g[ALONG], b[ALONG], a[ALONG];
+} Row;
+
+// Premultiplied colours at the points of a square, in blocks of 8 x 16
+typedef struct {
+    int side;
+    uint32_t *points;
+    int nx, ny;    // repeats of this grid across the unit square
+} Grid;
+typedef struct Member Member;
+typedef struct Placing {
+    struct Placing *next;
+    const Draw *draw;
+    Member *child;  // NULL for a mark
+    Grid grid;      // of a mark
+    bool clipped;
+    Matrix local;   // from the form to the one that is placed in it
+    Box clip;
+    Soft mask;
+} Placing;
+struct Member {
+    Member *next, *cell;  // cell points directly to the single repeated motif, if any
+    const Program *form;
+    Placing *first, **last;
+    Matrix unit, back;  // to a square of side 1 and from there
+    double size;        // on the page at most, in pixels
+    double reads;       // for one point of it
+    double sides;       // of all marks in it, each time they come
+    int side;           // of its grids
+    Grid grid;          // of a group. It has no points if they are followed where they are seen.
+};
+
+// All equal-sized patches use the same lines of samples and pixel boundaries.
+typedef struct {
+    double x, y;
+    int length, count;
+    struct { uint8_t x, y; uint16_t end; } pixel[2 * PATCH];
+} SampleLine;
+
+typedef struct {
+    const Member *form;
+    Grid grid;
+    SampleLine *lines;
+    int count, samples;
+    Point step, delta;
+    const Pixel *pixels;  // of a mark
+    Frame *im;
+    Byte *second;
+    Matrix to_form;
+    Box clip;
+    double alpha;
+    int steps, x0, y0, across;
+} Pointwise;
+
+// Which of the points x + k * d lie in a range
+static void within(double x, double d, double lo, double hi, int *from, int *to)
+{
+    if (d) {
+        const double first = x + *from * d, last = x + (*to - 1) * d;
+        const double low = d < 0 ? last : first, high = d < 0 ? first : last;
+        if (low >= lo && high < hi) return;
+        if (low >= hi || high < lo) {
+            *to = *from;
+            return;
+        }
+        const double a = (lo - x) / d, b = (hi - x) / d, start = fmin(a, b), end = fmax(a, b);
+        if (start > *from) *from = start < *to ? (int)start : *to;
+        if (end < *to) *to = end > *from ? (int)end + 1 : *from;
+    } else if (!(x >= lo && x < hi)) *to = *from;
+    while (*from < *to && !(x + *from * d >= lo && x + *from * d < hi)) ++*from;
+    while (*from < *to && !(x + (*to - 1) * d >= lo && x + (*to - 1) * d < hi)) --*to;
+}
+
+static void within_box(Point p, Point d, Box b, int *from, int *to)
+{
+    if (*from < *to) within(p.x, d.x, b.x0, b.x1, from, to);
+    if (*from < *to) within(p.y, d.y, b.y0, b.y1, from, to);
+}
+
+// Only the last 32 bits count. A tiny form can have very large steps.
+static inline uint32_t turns(double v)
+{
+    // Common offsets and strides fit into an integer. Only very large steps need reduction.
+    return (uint32_t)(int64_t)(fabs(v) < 0x1p62 ? v : fmod(v, 0x1p32));
+}
+
+// The nearest points of a grid. The square is a little smaller than the grid, so that rounding does not lead out of it.
+static void look_up(const Grid *g, Matrix unit, Point p, Point d, int from, int to, Row *out)
+{
+    const double k = (1 - 0x1p-16) * 0x1p32, margin = 0x1p15;
+    const Point q = map(unit, p.x + from * d.x, p.y + from * d.y);
+    // Integer turns wrap onto the same repeated grid. Do not shrink the period.
+    const double kx = g->nx == 1 ? k : 0x1p32 * g->nx, ky = g->ny == 1 ? k : 0x1p32 * g->ny;
+    const uint32_t x0 = turns(q.x * kx + (g->nx == 1 ? margin : 0)), dx = turns((unit.a * d.x + unit.c * d.y) * kx);
+    const uint32_t y0 = turns(q.y * ky + (g->ny == 1 ? margin : 0)), dy = turns((unit.b * d.x + unit.d * d.y) * ky);
+    const int n = to - from, bits = __builtin_ctz((unsigned)g->side), down = 32 - bits;
+    uint32_t v[ALONG];
+    for (int i = 0; i < n; ++i) {
+        const uint32_t x = (x0 + (uint32_t)i * dx) >> down, y = (y0 + (uint32_t)i * dy) >> down;
+        v[i] = ((y >> 4) << (bits - 3) | x >> 3) << 7 | (y & 15) << 3 | (x & 7);
+    }
+    for (int i = 0; i < n; ++i) v[i] = g->points[v[i]];
+    float *restrict r = out->r + from, *restrict gr = out->g + from, *restrict b = out->b + from, *restrict a = out->a + from;
+    for (int i = 0; i < n; ++i) {
+        r[i] = (float)(int)(v[i] & 255) * (1 / 255.f);
+        gr[i] = (float)(int)(v[i] >> 8 & 255) * (1 / 255.f);
+        b[i] = (float)(int)(v[i] >> 16 & 255) * (1 / 255.f);
+        a[i] = (float)(int)(v[i] >> 24) * (1 / 255.f);
+    }
+}
+
+// Blends points onto others like over(), after they are made more transparent.
+static void lay(Row *restrict d, Row *restrict s, int from, int to, float k, const float *restrict veil, Blend mode)
+{
+    float *restrict sr = s->r, *restrict sg = s->g, *restrict sb = s->b, *restrict sa = s->a;
+    float *restrict dr = d->r, *restrict dg = d->g, *restrict db = d->b, *restrict da = d->a;
+    if (veil) for (int i = from; i < to; ++i) {
+        const float q = k * veil[i];
+        sr[i] *= q, sg[i] *= q, sb[i] *= q, sa[i] *= q;
+    } else if (k != 1) for (int i = from; i < to; ++i) sr[i] *= k, sg[i] *= k, sb[i] *= k, sa[i] *= k;
+    if (mode == SCREEN) {
+        for (int i = from; i < to; ++i) {
+            dr[i] += sr[i] - sr[i] * dr[i];
+            dg[i] += sg[i] - sg[i] * dg[i];
+            db[i] += sb[i] - sb[i] * db[i];
+            da[i] += sa[i] - sa[i] * da[i];
+        }
+    } else if (mode == NORMAL || mode == MULTIPLY) {
+        const float both = mode == MULTIPLY;
+        for (int i = from; i < to; ++i) {
+            const float p = 1 - sa[i], q = 1 - both * da[i];
+            dr[i] = sr[i] * (q + both * dr[i]) + dr[i] * p;
+            dg[i] = sg[i] * (q + both * dg[i]) + dg[i] * p;
+            db[i] = sb[i] * (q + both * db[i]) + db[i] * p;
+            da[i] = sa[i] + da[i] * p;
+        }
+    } else if (mode == DIFFERENCE) {
+        for (int i = from; i < to; ++i) {
+            const float S = sa[i], D = da[i], p = 1 - S, q = 1 - D;
+            dr[i] = sr[i] * q + dr[i] * p + fabsf(sr[i] * D - dr[i] * S);
+            dg[i] = sg[i] * q + dg[i] * p + fabsf(sg[i] * D - dg[i] * S);
+            db[i] = sb[i] * q + db[i] * p + fabsf(sb[i] * D - db[i] * S);
+            da[i] = S + D * p;
+        }
+    } else if (mode == LUMINOSITY) {
+        for (int i = from; i < to; ++i) {
+            const float S = sa[i], D = da[i], p = 1 - S, q = 1 - D, most = S * D;
+            const float light = (.3f * sr[i] + .59f * sg[i] + .11f * sb[i]) * D;
+            const float more = light - (.3f * dr[i] + .59f * dg[i] + .11f * db[i]) * S;
+            const float r = dr[i] * S + more, g = dg[i] * S + more, b = db[i] * S + more;
+            const float low = lesser(lesser(r, g), b), high = greater(greater(r, g), b);
+            const float up = low < 0 ? light / (light - low + 1e-20f) : 1;
+            const float both = up * (high > most ? (most - light) / (high - light + 1e-20f) : 1);
+            dr[i] = sr[i] * q + dr[i] * p + light + (r - light) * both;
+            dg[i] = sg[i] * q + dg[i] * p + light + (g - light) * both;
+            db[i] = sb[i] * q + db[i] * p + light + (b - light) * both;
+            da[i] = S + D * p;
+        }
+    } else for (int i = from; i < to; ++i) {
+        const Pixel p = over((Pixel){dr[i], dg[i], db[i], da[i]}, (Pixel){sr[i], sg[i], sb[i], sa[i]}, mode);
+        dr[i] = p.r, dg[i] = p.g, db[i] = p.b, da[i] = p.a;
+    }
+}
+
+// The opacity of a mask at points of a line, as opacity() has it for one
+static void opacities(const Soft *s, Point p, Point d, int from, int to, float *out)
+{
+    const Point a = map(s->space, p.x + from * d.x, p.y + from * d.y), c = map(s->inverse, p.x, p.y);
+    const Point b = map(s->space, p.x + (to - 1) * d.x, p.y + (to - 1) * d.y);
+    const Box line = {fmin(a.x, b.x), fmin(a.y, b.y), fmax(a.x, b.x), fmax(a.y, b.y)};
+    if (!s->half_power || line.x0 < s->box.x0 || line.y0 < s->box.y0 || line.x1 >= s->box.x1 || line.y1 >= s->box.y1) {
+        for (int i = from; i < to; ++i) out[i] = opacity(s, p.x + i * d.x, p.y + i * d.y);
+        return;
+    }
+    const float k = (float)(1 / s->gradient.dr), bias = (float)s->bias, gain = (float)s->gain;
+    const float x = (float)(c.x - s->gradient.start.x) * k, dx = (float)(s->inverse.a * d.x + s->inverse.c * d.y) * k;
+    const float y = (float)(c.y - s->gradient.start.y) * k, dy = (float)(s->inverse.b * d.x + s->inverse.d * d.y) * k;
+    if (s->half_power == 3) {
+        for (int i = from; i < to; ++i) {
+            const float px = x + (float)i * dx, py = y + (float)i * dy, r = px * px + py * py;
+            const float f = sqrtf(r < 1 ? r : 1);
+            out[i] = bias + gain * (sqrtf(f) * f);
+        }
+        return;
+    }
+    float u[ALONG];
+    for (int i = from; i < to; ++i) {
+        const float px = x + (float)i * dx, py = y + (float)i * dy, r = px * px + py * py;
+        u[i] = sqrtf(r < 1 ? r : 1);
+        out[i] = s->half_power & 1 ? sqrtf(u[i]) : 1;
+    }
+    for (unsigned n = s->half_power >> 1; n; n >>= 1) {
+        if (n & 1) for (int i = from; i < to; ++i) out[i] *= u[i];
+        for (int i = from; i < to; ++i) u[i] *= u[i];
+    }
+    for (int i = from; i < to; ++i) out[i] = bias + gain * out[i];
+}
+
+// On a transparent backdrop all blend modes give the source scaled by its opacity.
+static void attenuate(Row *row, int from, int to, float k, const float *veil)
+{
+    if (!veil && k == 1) return;
+    for (int i = from; i < to; ++i) {
+        const float q = veil ? k * veil[i] : k;
+        row->r[i] *= q;
+        row->g[i] *= q;
+        row->b[i] *= q;
+        row->a[i] *= q;
+    }
+}
+
+static void clear_row(Row *row, int n)
+{
+    const size_t bytes = (size_t)n * sizeof(float);
+    memset(row->r, 0, bytes);
+    memset(row->g, 0, bytes);
+    memset(row->b, 0, bytes);
+    memset(row->a, 0, bytes);
+}
+
+// The colours of a form at n points of a line
+static void follow(const Member *form, Point p, Point d, int n, Row *out)
+{
+    Row own;
+    float veil[ALONG];
+    int left = n, right = 0;
+    for (const Placing *e = form->first; e; e = e->next) {
+        const Member *child = e->child;
+        const Ink *ink = &e->draw->ink;
+        const Matrix m = e->local;
+        const Point q = map(m, p.x, p.y), s = {m.a * d.x + m.c * d.y, m.b * d.x + m.d * d.y};
+        int from = 0, to = n;
+        // Our caller has already intersected the line with the form's box.
+        if (e->clipped) within_box(p, d, e->clip, &from, &to);
+        if (child) within_box(q, s, child->form->box, &from, &to);
+        if (from >= to) continue;
+        if (e->mask.enabled) opacities(&e->mask, p, d, from, to, veil);
+        const float *thin = e->mask.enabled ? veil : NULL;
+        const bool bare = (from >= right || to <= left) && (!child || child->form->group);
+        if (!right && (!bare || from || to != n)) clear_row(out, n);
+        if (left > from) left = from;
+        if (right < to) right = to;
+        if (child && !child->form->group) {
+            // Its marks are painted on this form one by one, with what is set where it is placed.
+            for (const Placing *k = child->first; k; k = k->next) {
+                look_up(&k->grid, child->unit, q, s, from, to, &own);
+                lay(out, &own, from, to, (float)(k->draw->kind == STROKE ? e->draw->stroke_alpha : ink->alpha), thin, ink->mode);
+            }
+            continue;
+        }
+        if (bare && (!from || !child || child->grid.side)) {
+            if (child && !child->grid.side) follow(child, q, s, to, out);
+            else look_up(child ? &child->grid : &e->grid, child ? child->unit : form->unit, q, s, from, to, out);
+            attenuate(out, from, to, (float)ink->alpha, thin);
+            continue;
+        }
+        if (child && !child->grid.side) {
+            if (!from) {
+                follow(child, q, s, to, &own);
+                lay(out, &own, from, to, (float)ink->alpha, thin, ink->mode);
+                continue;
+            }
+            Row part;
+            const size_t some = (size_t)(to - from) * sizeof(float);
+            follow(child, (Point){q.x + from * s.x, q.y + from * s.y}, s, to - from, &part);
+            memcpy(own.r + from, part.r, some);
+            memcpy(own.g + from, part.g, some);
+            memcpy(own.b + from, part.b, some);
+            memcpy(own.a + from, part.a, some);
+        } else look_up(child ? &child->grid : &e->grid, child ? child->unit : form->unit, q, s, from, to, &own);
+        lay(out, &own, from, to, (float)ink->alpha, thin, ink->mode);
+    }
+    if (!right) clear_row(out, n);
+}
+
+static inline uint32_t to_byte(float v, float f) { return (uint32_t)lesser(255, v * 255 + f); }
+
+static bool grid_cell(void *ctx, int job, int slot)
+{
+    (void)slot;
+    const Pointwise *t = ctx;
+    const int side = t->grid.side, x0 = job % t->across * ALONG, y0 = job / t->across * ALONG;
+    const int n = side - x0 < ALONG ? side - x0 : ALONG;
+    Row row;
+    for (int y = y0; y < y0 + ALONG && y < side; ++y) {
+        if (t->pixels) for (int i = 0; i < n; ++i) {
+            const Pixel p = t->pixels[(size_t)y * side + x0 + i];
+            row.r[i] = p.r, row.g[i] = p.g, row.b[i] = p.b, row.a[i] = p.a;
+        } else {
+            const Matrix m = t->form->back;
+            follow(t->form, map(m, (x0 + .5) / side, (y + .5) / side), (Point){m.a / side, m.b / side}, n, &row);
+        }
+        // What is rounded to a byte goes up as often as down, so that the mean stays the same.
+        double u = x0 * .7548776662466927 + y * .5698402909980532;
+        u -= floor(u);
+        for (int i = 0; i < n; ++i) {
+            const float f = (float)u;
+            const uint32_t x = (uint32_t)(x0 + i), v = (uint32_t)y, block = (v >> 4) * ((uint32_t)side >> 3) + (x >> 3);
+            t->grid.points[block << 7 | (v & 15) << 3 | (x & 7)] = to_byte(row.r[i], f) | to_byte(row.g[i], f) << 8 |
+                                                                  to_byte(row.b[i], f) << 16 | to_byte(row.a[i], f) << 24;
+            u += .7548776662466927;
+            u -= u >= 1;
+        }
+    }
+    return true;
+}
+
+static inline void put(Byte *q, Pixel p)
+{
+    const float w = (1 - p.a) / 255;
+    q[0] = channel(p.r + w * q[0]);
+    q[1] = channel(p.g + w * q[1]);
+    q[2] = channel(p.b + w * q[2]);
+}
+
+static inline Pixel segment(const Row *v, int from, int n)
+{
+    Pixel s[8] = {{0}}, sum = {0};
+    int i = from;
+    for (; i + 8 <= from + n; i += 8)
+        for (int k = 0; k < 8; ++k) {
+            const int j = i + k;
+            s[k] = add(s[k], (Pixel){v->r[j], v->g[j], v->b[j], v->a[j]});
+        }
+    for (; i < from + n; ++i) sum = add(sum, (Pixel){v->r[i], v->g[i], v->b[i], v->a[i]});
+    for (int k = 0; k < 8; ++k) sum = add(sum, s[k]);
+    return sum;
+}
+
+static inline int floor_div(int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
+static inline int ceil_div(int a, int b) { return a >= 0 ? (a + b - 1) / b : -((-a) / b); }
+
+// Coprime strides distribute sample positions along each axis.
+// Use the largest lattice within the selected sampling budget.
+static void lattice_pq(int steps, int *p, int *q)
+{
+    if (steps >= 24) { *p = 21; *q = 13; }
+    else if (steps >= 22) { *p = 19; *q = 11; }
+    else if (steps >= 20) { *p = 17; *q = 10; }
+    else if (steps >= 18) { *p = 16; *q = 9; }
+    else if (steps >= 16) { *p = 14; *q = 9; }
+    else if (steps >= 14) { *p = 12; *q = 7; }
+    else if (steps >= 12) { *p = 11; *q = 5; }
+    else if (steps >= 10) { *p = 8; *q = 5; }
+    else { *p = 7; *q = 4; }
+}
+
+// A line inside a patch crosses each vertical and horizontal boundary at most once.
+static bool sample_lines(Atlas *a, Pointwise *t)
+{
+    int lp, lq;
+    lattice_pq(t->steps, &lp, &lq);
+    const int parts = lp * lp + lq * lq, all = PATCH * parts;
+    const int low = -lq * PATCH, high = lp * PATCH;
+    t->lines = take(&a->arena, (size_t)(high - low + 1), sizeof *t->lines);
+    if (!t->lines) return false;
+    t->samples = parts;
+    const double part = 1. / parts;
+    const Point step = {lp * part, lq * part};
+    const Matrix m = t->to_form;
+    t->step = step;
+    t->delta = (Point){m.a * step.x + m.c * step.y, m.b * step.x + m.d * step.y};
+    for (int line = low; line <= high; ++line) {
+        const int s1 = ceil_div(lq * line, lp), s2 = ceil_div(-lp * line, lq);
+        const int start = s1 > s2 ? s1 : s2;
+        const int e1 = floor_div(all - 1 + lq * line, lp), e2 = floor_div(all - 1 - lp * line, lq);
+        const int end = (e1 < e2 ? e1 : e2) + 1;
+        if (start >= end) continue;
+        SampleLine *r = t->lines + t->count++;
+        if (end - start > ALONG) return false;
+        r->x = (lp * start - lq * line + .5) * part;
+        r->y = (lq * start + lp * line + .5) * part;
+        r->length = end - start;
+        r->count = 0;
+        for (int i = start; i < end;) {
+            const int x = lp * i - lq * line, y = lq * i + lp * line;
+            const int column = x / parts, down = y / parts;
+            const int nx = i + (parts * (column + 1) - x + lp - 1) / lp;
+            const int ny = i + (parts * (down + 1) - y + lq - 1) / lq;
+            if (r->count >= 2 * PATCH || (unsigned)column >= PATCH || (unsigned)down >= PATCH) return false;
+            i = nx < ny ? nx : ny;
+            r->pixel[r->count].x = (uint8_t)column;
+            r->pixel[r->count].y = (uint8_t)down;
+            r->pixel[r->count++].end = (uint16_t)((i < end ? i : end) - start);
+        }
+    }
+    return true;
+}
+
+// Check whole patches against transformed boxes once. Retain the
+// per-line clip at boundaries. Fall back for deep or crowded trees.
+enum { TILE_OPS = 16, TILE_DEPTH = 6 };
+typedef struct {
+    const Placing *e;
+    Point step;
+    int next;
+    bool cut, edge;
+} TileOp;
+typedef struct {
+    TileOp op[TILE_OPS];
+    int count, visits;
+} TilePlan;
+
+static inline bool safe_box(Box b)
+{
+    return nonempty(b) && fabs(b.x0) < 1e30 && fabs(b.y0) < 1e30 && fabs(b.x1) < 1e30 && fabs(b.y1) < 1e30;
+}
+
+static Box sample_bounds(Matrix m, Box b)
+{
+    Box v = mapped_box(m, b);
+    // Expand by more than the rounding error of mapping the four corners.
+    const double x = fmax(fabs(b.x0), fabs(b.x1)), y = fmax(fabs(b.y0), fabs(b.y1));
+    const double dx = 1e-10 * (1 + fabs(m.a) * x + fabs(m.c) * y + fabs(m.e));
+    const double dy = 1e-10 * (1 + fabs(m.b) * x + fabs(m.d) * y + fabs(m.f));
+    return (Box){v.x0 - dx, v.y0 - dy, v.x1 + dx, v.y1 + dy};
+}
+
+static bool classify_tile(TilePlan *out, const Member *form, Box b, Point d, int depth)
+{
+    if (depth >= TILE_DEPTH) return false;
+    for (const Placing *e = form->first; e; e = e->next) {
+        if (++out->visits > 64) return false;
+        const bool cut = e->clipped && !contains(e->clip, b);
+        if (cut && !nonempty(intersect(e->clip, b))) continue;
+        const Member *child = e->child;
+        if (!child || !child->form->group) return false;
+        const Matrix m = e->local;
+        const Box below = sample_bounds(m, b);
+        if (!safe_box(below)) return false;
+        const bool edge = !contains(child->form->box, below);
+        if (edge && !nonempty(intersect(child->form->box, below))) continue;
+        if (out->count >= TILE_OPS) return false;
+        TileOp *op = out->op + out->count++;
+        op->e = e;
+        op->cut = cut;
+        op->edge = edge;
+        op->step = (Point){m.a * d.x + m.c * d.y, m.b * d.x + m.d * d.y};
+        if (!child->grid.side && !classify_tile(out, child, below, op->step, depth + 1)) return false;
+        op->next = out->count;
+    }
+    return true;
+}
+
+static void tile_line(const TileOp *v, int first, int last, Point p, Point d, int n, Row *out)
+{
+    Row own;
+    float veil[ALONG];
+    int left = n, right = 0;
+    for (int i = first; i < last; i = v[i].next) {
+        const Placing *e = v[i].e;
+        const Member *child = e->child;
+        const Ink *ink = &e->draw->ink;
+        const Point q = map(e->local, p.x, p.y), s = v[i].step;
+        int from = 0, to = n;
+        if (v[i].cut) within_box(p, d, e->clip, &from, &to);
+        if (v[i].edge) within_box(q, s, child->form->box, &from, &to);
+        if (from >= to) continue;
+        const bool bare = (from >= right || to <= left) && (!from || child->grid.side);
+        if (!right && (from || to != n)) clear_row(out, n);
+        if (left > from) left = from;
+        if (right < to) right = to;
+        Row *row = bare ? out : &own;
+        if (child->grid.side) look_up(&child->grid, child->unit, q, s, from, to, row);
+        else if (!from) tile_line(v, i + 1, v[i].next, q, s, to, row);
+        else {
+            Row part;
+            const size_t some = (size_t)(to - from) * sizeof(float);
+            tile_line(v, i + 1, v[i].next, (Point){q.x + from * s.x, q.y + from * s.y}, s, to - from, &part);
+            memcpy(own.r + from, part.r, some);
+            memcpy(own.g + from, part.g, some);
+            memcpy(own.b + from, part.b, some);
+            memcpy(own.a + from, part.a, some);
+        }
+        if (e->mask.enabled) opacities(&e->mask, p, d, from, to, veil);
+        const float *thin = e->mask.enabled ? veil : NULL;
+        if (bare) attenuate(row, from, to, (float)ink->alpha, thin);
+        else lay(out, row, from, to, (float)ink->alpha, thin, ink->mode);
+    }
+    if (!right) clear_row(out, n);
+}
+
+static bool page_cell(void *ctx, int job, int slot)
+{
+    (void)slot;
+    const Pointwise *t = ctx;
+    const int x0 = t->x0 + job % t->across * PATCH, y0 = t->y0 + job / t->across * PATCH;
+    const double part = 1. / t->samples;
+    const Point d = t->delta;
+    Pixel sum[PATCH][PATCH] = {{{0}}};
+    const Box patch = {x0, y0, x0 + PATCH, y0 + PATCH};
+    const Box bounds = sample_bounds(t->to_form, patch);
+    TilePlan plan = {0};
+    const bool whole = contains(t->clip, patch) && safe_box(bounds) && contains(t->form->form->box, bounds) &&
+                       classify_tile(&plan, t->form, bounds, d, 0);
+    if (whole && !plan.count) return true;
+    for (int line = 0; line < t->count; ++line) {
+        const SampleLine *r = t->lines + line;
+        const Point p = {x0 + r->x, y0 + r->y};
+        const Point q = map(t->to_form, p.x, p.y);
+        int from = 0, to = r->length;
+        Row row;
+        if (whole) tile_line(plan.op, 0, plan.count, q, d, to, &row);
+        else {
+            within_box(p, t->step, t->clip, &from, &to);
+            within_box(q, d, t->form->form->box, &from, &to);
+            if (from >= to) continue;
+            follow(t->form, (Point){q.x + from * d.x, q.y + from * d.y}, d, to - from, &row);
+        }
+        for (int k = 0, i = from; k < r->count && i < to; ++k) {
+            int next = r->pixel[k].end;
+            if (next <= i) continue;
+            if (next > to) next = to;
+            Pixel *s = &sum[r->pixel[k].y][r->pixel[k].x];
+            *s = add(*s, segment(&row, i - from, next - i));
+            i = next;
+        }
+    }
+    for (int y = 0; y < PATCH && y0 + y < t->im->h; ++y)
+        for (int x = 0; x < PATCH && x0 + x < t->im->w; ++x) {
+            const Pixel p = times(sum[y][x], (float)(t->alpha * part));
+            const size_t place = ((size_t)(y0 + y) * t->im->w + (x0 + x)) * 3;
+            if (p.a > 0) put(t->im->data + place, p);
+            if (p.a > 0 && t->second) put(t->second + place, p);
+        }
+    return true;
+}
+
+static bool grid_fill(Atlas *a, Pointwise *t, Grid *g, int side)
+{
+    uint32_t *points = mem_new((size_t)side * side, sizeof *points);
+    if (!points || !adopt(&a->arena, points)) return false;
+    *g = t->grid = (Grid){side, points, 1, 1};
+    t->across = (side + ALONG - 1) / ALONG;
+    return parallel(file_pool(a->file), t->across * t->across, grid_cell, t);
+}
+
+static bool grid_of_mark(Atlas *a, const Member *form, Placing *e, int side)
+{
+    Draw mark = *e->draw;
+    mark.ink.alpha = 1;
+    mark.ink.mode = NORMAL;
+    mark.ink.mask = NULL;
+    Level l = {.side = side, .data = mem_zero((size_t)side * side, sizeof(Pixel))};
+    MarkJob job = {.dst = &l};
+    const Box box = form->form->box;
+    Pointwise t = {.pixels = l.data};
+    const bool ok = l.data && paint_mark(&job, a->file, &mark, to_level(box, side), box, side, side, &a->budget) &&
+                    grid_fill(a, &t, &e->grid, side);
+    raster_drop(&job.raster);
+    mem_free(l.data);
+    return ok;
+}
+
+static double area_of(Box b) { return (b.x1 - b.x0) * (b.y1 - b.y0); }
+
+// Chooses the sides of the grids for so many points across the page, and says how many points are read altogether.
+static double plan(Member *const *v, int count, double pixels, int steps, double density)
+{
+    const double across = sqrt(pixels) * steps;
+    double work = 0, points = 0;
+    for (int k = count - 1; k >= 0; --k) {  // each after those that are placed in it
+        Member *form = v[k];
+        if (form->cell) {
+            if (form->cell->size * density > LARGEST) return INFINITY;
+            form->reads = 1;
+            continue;
+        }
+        const double wide = form->size * density, own = area_of(form->form->box);
+        // A grid is never much smaller than the page: else the same few points would come again and again.
+        const double least = fmax(wide, fmin(SMALLEST, across / 16));
+        for (form->side = 16; form->side < LARGEST && form->side < least;) form->side *= 2;
+        form->reads = 0;
+        for (const Placing *e = form->first; e; e = e->next) {
+            const Member *child = e->child;
+            const double side = fmin(form->side, MARKS);
+            form->reads += .03;
+            if (!child) {
+                if (wide > 2 * side) return INFINITY;
+                points += side * side;
+                work += 8 * side * side;
+                form->reads += 1;
+            } else {
+                const double part = area_of(child->form->box) / (fabs(determinant(e->local)) * own);
+                const bool seen = child->cell || (child->form->group && child->size * density <= LARGEST);
+                form->reads += fmin(1, part) * (seen ? 1 : child->reads + 0.1 * child->form->group);
+            }
+        }
+        if (k && form->form->group && wide <= LARGEST) {
+            points += (double)form->side * form->side;
+            work += form->reads * form->side * form->side;
+        }
+    }
+    int x, y;
+    lattice_pq(steps, &x, &y);
+    return points > (32u << 20) ? INFINITY : work + pixels * (x * x + y * y) * v[0]->reads;
+}
+
+static Member *member(Member *list, const Program *p)
+{
+    while (list && list->form != p) list = list->next;
+    return list;
+}
+
+// A group may consist entirely of adjacent copies of one isolated child.
+// Keep the child's grid in this case. Resampling the whole group to a
+// power of two can place every copy on the same side of a fine edge.
+static void repeat_grid(Member *form)
+{
+    const Placing *first = form->first;
+    Member *c = first ? first->child : NULL;
+    if (!form->form->group || !c || !c->form->group || !c->form->isolated) return;
+    int nx = 0, ny = 0, count = 0;
+    uint64_t used = 0;
+    for (const Placing *e = first; e; e = e->next) {
+        const Ink *ink = &e->draw->ink;
+        if (e->child != c || e->clipped || e->mask.enabled || ink->mode != NORMAL || ink->alpha != 1) return;
+        // Require every grid position exactly once.
+        const Matrix m = concat(c->unit, concat(e->local, form->back));
+        if (m.b != 0 || m.c != 0) return;
+        // A decimal cell width (for instance 1/5) can accumulate a few
+        // ulps when its transform is inverted. Check the whole placement
+        // in cell units. The bound never grows with the page dimensions.
+        const double eps = 0x1p-42;
+        if (!count) {
+            if (!(m.a >= 1 - eps && m.a <= 64 + eps && m.d >= 1 - eps && m.d <= 64 + eps)) return;
+            nx = (int)(m.a + .5);
+            ny = (int)(m.d + .5);
+            if (nx * ny < 2 || nx * ny > 64) return;
+        }
+        if (!(fabs(m.a - nx) <= eps && fabs(m.d - ny) <= eps &&
+              m.e <= eps && m.e >= 1 - nx - eps && m.f <= eps && m.f >= 1 - ny - eps)) return;
+        const int x = (int)(.5 - m.e), y = (int)(.5 - m.f);
+        if (!(fabs(m.e + x) <= eps && fabs(m.f + y) <= eps)) return;
+        const uint64_t bit = UINT64_C(1) << (y * nx + x);
+        if (used & bit) return;
+        used |= bit;
+        ++count;
+    }
+    if (count != nx * ny) return;
+    if (c->cell) {
+        nx *= c->grid.nx;
+        ny *= c->grid.ny;
+        if (nx > 65536 || ny > 65536) return;
+    }
+    form->cell = c->cell ? c->cell : c;
+    form->grid.nx = nx;
+    form->grid.ny = ny;
+}
+
+// What is placed in the forms of a tree
+static bool placings(Atlas *a, Member *list)
+{
+    for (Member *form = list; form; form = form->next) {
+        const Program *p = form->form;
+        form->last = &form->first;
+        form->unit = to_level(p->box, 1);
+        if (!invert(form->unit, &form->back)) return false;
+        for (const Draw *d = p->first; d; d = d->next) {
+            Placing *e = take(&a->arena, 1, sizeof *e);
+            if (!e) return false;
+            *e = (Placing){.draw = d, .clip = p->box, .local = IDENTITY};
+            *form->last = e;
+            form->last = &e->next;
+            if (p->group ? d->ink.pattern || !soft_load(&e->mask, a->file, d->ink, IDENTITY) : !plain(d->ink) || d->kind == FORM)
+                return false;
+            if (d->kind != FORM) {
+                if (d->kind != FILL && d->kind != STROKE && d->kind != SHADING) return false;
+                continue;
+            }
+            for (const Clip *c = d->clip; c; c = c->parent) {
+                Box b;
+                if (!axial(c->ctm) || !path_box(c->path, &b)) return false;
+                e->clip = intersect(e->clip, mapped_box(c->ctm, b));
+            }
+            const Matrix m = concat(d->ctm, d->child->matrix);
+            e->clipped = e->clip.x0 > p->box.x0 || e->clip.y0 > p->box.y0 ||
+                         e->clip.x1 < p->box.x1 || e->clip.y1 < p->box.y1;
+            e->child = member(list, d->child);
+            if (!e->child || !invert(m, &e->local)) return false;
+        }
+    }
+    return true;
+}
+
+// Whether a group is one for this way. Then ok says whether it was painted.
+static bool pointwise(Atlas *a, Frame *im, Byte *second, const Placed *op, Matrix m, bool *ok)
+{
+    const Draw *call = op->draw;
+    const Program *root = call->child;
+    Pointwise t = {.im = im, .second = second, .alpha = call->ink.alpha};
+    if (!a->shared || !root->mixes || call->ink.mode != NORMAL || call->ink.mask || call->ink.pattern || !rectangular_clip(op, &t.clip) ||
+        !invert(m, &t.to_form))
+        return false;
+    t.clip = intersect(intersect(t.clip, mapped_box(m, root->box)), (Box){0, 0, im->w, im->h});
+    if (!nonempty(t.clip)) {
+        *ok = true;
+        return true;
+    }
+    int count = 0;
+    Member *list = NULL, **end = &list;
+    for (const Texture *f = a->cache; f; f = f->next, ++count) {
+        if (f->backdrop || f->shape || !(*end = take(&a->arena, 1, sizeof **end))) return false;
+        **end = (Member){.form = f->source};
+        end = &(*end)->next;
+    }
+    list->size = resolution(m, root->box);
+    if (!(list->size > 0 && list->size <= 32768)) return false;
+    Member **v = take(&a->arena, (size_t)count, sizeof *v);
+    if (!v || !placings(a, list)) return false;
+    int k = 0;
+    for (Member *form = list; form; form = form->next) v[k++] = form;
+    for (int i = count; --i >= 0;)
+        for (const Placing *e = v[i]->first; e; e = e->next)
+            v[i]->sides += e->child ? e->child->sides : fmax(4, e->draw->path.n);
+    // Fold from the leaves up, then propagate the on-page sizes down.
+    // Alternating narrow columns and short rows shrink both dimensions,
+    // even if the longest axis stays unchanged at each individual step.
+    for (int i = count - 1; i > 0; --i) repeat_grid(v[i]);
+    for (Member *form = list; form; form = form->next) {
+        if (form->cell) {
+            const int n = form->grid.nx < form->grid.ny ? form->grid.nx : form->grid.ny;
+            form->cell->size = fmax(form->cell->size, form->size / n);
+            continue;
+        }
+        const Matrix level = to_level(form->form->box, form->size);
+        for (const Placing *e = form->first; e; e = e->next) {
+            if (!e->child) continue;
+            const Program *p = e->child->form;
+            const Matrix place = concat(e->draw->ctm, p->matrix);
+            e->child->size = fmax(e->child->size, resolution(concat(level, place), p->box));
+        }
+    }
+    Pool *pool = file_pool(a->file);
+    const double pixels = area_of(t.clip), across = sqrt(pixels);
+    // Means are as good if there are few sides in a pixel.
+    if (pixels < 16 || list->sides < pixels) return false;
+    const double most = fmin(READS * pixels, (double)a->budget * 4);
+    t.steps = (int)fmin(STEPS, DENSEST / across);
+    // Bound the density requested of a cache separately from the page.
+    // Once there are 18 grid cells per pixel, additional layers of
+    // per-sample traversal cost more than the detail they recover.
+    // Match the work estimate to a lattice we can actually draw. A modest
+    // change in scale should not halve the sampling density.
+    static const int steps[] = {24, 22, 20, 18, 16, 14, 12, 10, LEAST};
+    double density = 0;
+    bool found = false;
+    for (size_t j = 0; j < sizeof steps / sizeof *steps; ++j) {
+        density = fmin(18.0, steps[j] * 1.25);
+        if (steps[j] <= t.steps && plan(v, count, pixels, steps[j], density) <= most) {
+            t.steps = steps[j];
+            found = true;
+            break;
+        }
+    }
+    if (!found || !sample_lines(a, &t)) return false;
+    *ok = true;
+    while (*ok && --k >= 0) {
+        if (v[k]->cell) {
+            const Grid *g = &v[k]->cell->grid;
+            v[k]->grid.side = g->side;
+            v[k]->grid.points = g->points;
+            continue;
+        }
+        for (Placing *e = v[k]->first; *ok && e; e = e->next)
+            if (!e->child) *ok = grid_of_mark(a, v[k], e, v[k]->side < MARKS ? v[k]->side : MARKS);
+        Pointwise g = {.form = v[k]};
+        if (*ok && k && v[k]->form->group && v[k]->size * density <= LARGEST)
+            *ok = grid_fill(a, &g, &v[k]->grid, v[k]->side);
+    }
+    t.form = list;
+    t.x0 = (int)floor(t.clip.x0) / PATCH * PATCH;
+    t.y0 = (int)floor(t.clip.y0) / PATCH * PATCH;
+    t.across = ((int)ceil(t.clip.x1) - t.x0 + PATCH - 1) / PATCH;
+    const int down = ((int)ceil(t.clip.y1) - t.y0 + PATCH - 1) / PATCH;
+    // Until page_cell runs the only writes have been to private grids.
+    // If a mark could not be cached, leave it to the original compositor.
+    if (!*ok) return false;
+    *ok = parallel(pool, t.across * down, page_cell, &t);
+    return true;
+}
+
 static bool paint_group(File *file, Frame *im, Byte *second, const Placed *op)
 {
     Atlas a = {.file = file, .budget = 300000000};
     Matrix m = concat(op->ctm, op->draw->child->matrix);
-    bool ok = atlas_sizes(&a, op->draw->child, m) && project(&a, im, second, op, m);
+    // Use sample-domain compositing only when repeated marks are denser
+    // than display pixels. Ordinary forms retain the existing projection.
+    bool ok = false;
+    if (op->draw->child->mixes) {
+        Atlas tree = {.file = file, .budget = a.budget};
+        bool done = order(&tree, op->draw->child, 0) && pointwise(&tree, im, second, op, m, &ok);
+        release_levels(&tree);
+        if (done) return ok;
+    }
+    ok = atlas_sizes(&a, op->draw->child, m) && project(&a, im, second, op, m);
     release_levels(&a);
     return ok;
 }

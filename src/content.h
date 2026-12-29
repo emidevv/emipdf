@@ -151,7 +151,7 @@ struct Program {
 // How many programs may lie in each other, of whatever kinds, and the pair of a fill with
 // its outline as the last. Reading or painting takes up to 20 KiB of the stack for each.
 // Forms that are read as parts of the page are no programs: painting takes nothing for them.
-enum { MAX_CALLS = 64, MAX_HERE = 192 };
+enum { MAX_CALLS = 64 };
 typedef struct Scene Scene;
 enum { LONG_TEXT = 2 << 20 };
 // What paints the marks of a page while the rest is still being read: 1 if they are
@@ -202,7 +202,7 @@ struct Scene {
     Matrix place;         // of the last letter
     unsigned turn;        // counts what does more than write text
     int depth, here;  // of programs that are being read, and how many of them are parts of the page
-    const struct Parser *open[MAX_CALLS + MAX_HERE];  // of the page, or its notes, and of all that is being read in it
+    const struct Parser *open;  // head of the chain of parsers that are still reading
     Program *empty[2];                                // a form without marks, and a pattern
     Reading reading;
     bool plain_paths, closed, packed;

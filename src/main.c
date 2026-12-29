@@ -158,7 +158,7 @@ int main(int argc, char **argv)
     void *volatile block = malloc((size_t)2 << 20);
     free(block);
     setvbuf(stdout, NULL, _IOLBF, 0);
-    puts("{\"paso\":\"motor\",\"nombre\":\"emiPDF\",\"version\":\"1.2.0\"}");
+    puts("{\"paso\":\"motor\",\"nombre\":\"emiPDF\",\"version\":\"1.3.0\"}");
     int side = argc >= 5 ? positive(argv[2]) : 0;
     if (!side || side > 16384) {
         puts("{\"paso\":\"abrir\",\"error\":\"invalid arguments\"}");

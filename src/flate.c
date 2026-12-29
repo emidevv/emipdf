@@ -3068,6 +3068,10 @@ static bool read_whole(void *context, int index, int slot)
     p->from = cut_at(s, 0);
     if (!reuse(s->spares, p) && !make_room(p, s->room, s->most)) return true;
     Buffer out = memory_of(p);
+    // A recycled allocation includes workspace for 16-bit samples.
+    // Present only the allowed byte capacity to the first decoder.
+    const size_t reserved = out.cap;
+    if (out.cap > s->most) out.cap = s->most;
     const Passage plain = {s->src, false}, *v = s->run ? s->run : &plain;
     bool ok = true;
     for (int i = 0; i < s->passages && ok; ++i) {
@@ -3077,7 +3081,8 @@ static bool read_whole(void *context, int index, int slot)
         mem_past(in.data, in.len);
     }
     p->raw = (uint16_t *)(void *)out.data;
-    p->cap = out.cap / 2 - SLACK;
+    // A clamped view cannot grow. Keep the whole allocation for reuse.
+    p->cap = (out.cap < reserved ? reserved : out.cap) / 2 - SLACK;
     p->len = out.len;
     p->right = p->final = ok;
     return true;
@@ -3347,9 +3352,26 @@ enum { LOAD = 1 << 20, PLAIN = 4 };
 
 static size_t load_of(const Passage *v) { return v->packed ? v->data.len : v->data.len / PLAIN; }
 
-// Into how many parts a long passage is cut.
-static int text_cuts(size_t len, bool alone, bool fine, int threads)
+// A passage made entirely of stored blocks has no dictionary to rebuild at a cut.
+// This only chooses job sizes. The decoder still verifies the stream and its checksum.
+static bool stored_text(Bytes src)
 {
+    const size_t end = src.len - 4;  // can_split has checked the zlib header and size.
+    for (size_t at = 2; at < end;) {
+        const unsigned header = src.data[at++];
+        if (header & 6) return false;
+        const int n = stored_size(src, at, end * 8);
+        if (n < 0) return false;
+        at += 4 + (size_t)n;
+        if (header & 1) return at == end;
+    }
+    return false;
+}
+
+// Into how many parts a long passage is cut.
+static int text_cuts(Bytes src, bool alone, bool fine, int threads)
+{
+    const size_t len = src.len;
     // The parts that are read at a time have to fit into memory.
     const size_t most = fine ? LOAD : ((size_t)96 << 20) / (size_t)threads;
     size_t n = len / (256u << 10);
@@ -3357,7 +3379,14 @@ static int text_cuts(size_t len, bool alone, bool fine, int threads)
     if (n > MAX_PARTS) n = MAX_PARTS;
     // Several passages already supply parallel work. Avoid repeating
     // dictionary setup for short pieces in each one.
-    if (!alone && n > 1 + len / LOAD) n = 1 + len / LOAD;
+    if (!alone) {
+        const size_t parts = 1 + len / LOAD;
+        if (n > parts) n = parts;
+        // Bound each stored fragment even with few workers. Large fragments
+        // otherwise force the path reader to retain the whole display list.
+        else if (n < parts && n < MAX_PARTS && stored_text(src))
+            n = parts < MAX_PARTS ? parts : MAX_PARTS;
+    }
     return (int)(n > len / most ? n : len / most);
 }
 
@@ -3380,7 +3409,7 @@ static bool arrange(FlateFlow *f, const Passage *v, int n, bool fine)
     for (int i = 0; i < n;) {
         const Bytes in = v[i].data;
         if (v[i].packed && in.len >= (n > 1 ? LOAD : LOAD / 2) && can_split(in, f->limit, f->pool)) {
-            if (!add_split(f, (Split){.src = in, .cuts = text_cuts(in.len, n == 1, fine, pool_threads(f->pool))}))
+            if (!add_split(f, (Split){.src = in, .cuts = text_cuts(in, n == 1, fine, pool_threads(f->pool))}))
                 return false;
             ++i;
             continue;

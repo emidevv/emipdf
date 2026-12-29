@@ -7548,7 +7548,8 @@ static bool load_with_space(File *file, Obj d, bool bare, ImageCS **space, Decod
     Obj dec_obj = get(file, d, "Decode");
     Obj mask_obj = get(file, d, "Mask");
     Obj smask_obj = get(file, d, "SMask");
-    if (word(mask_obj, "null") || (bare && mask_obj.kind == DICT)) mask_obj = (Obj){0};
+    // Select the effective mask before separating colour and alpha.
+    if (smask_obj.kind == DICT || word(mask_obj, "null") || (bare && mask_obj.kind == DICT)) mask_obj = (Obj){0};
     if (word(smask_obj, "null") || bare) smask_obj = (Obj){0};
     if (stencil && (cs_obj.kind || (bits_obj.kind && bits_obj.num != 1) || mask_obj.kind || smask_obj.kind))
         return false;

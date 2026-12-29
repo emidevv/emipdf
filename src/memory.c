@@ -46,7 +46,7 @@ static size_t taken(size_t total) { return (total + sizeof(size_t) + ALIGNMENT -
 #endif
 #endif
 #if defined(__APPLE__) && !defined(EMIPDF_NO_LARGE_BLOCKS)
-enum { LARGE = 1 << 20, PIECE = 1 << 18, UNIT = 1 << 14, KEPT = 16, KEPT_BYTES = 128 << 20 };
+enum { LARGE = 1 << 20, PIECE = 1 << 20, UNIT = 1 << 14, KEPT = 16, KEPT_BYTES = 128 << 20 };
 static struct {
     Allocation *at[KEPT];
     int n;

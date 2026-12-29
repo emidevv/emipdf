@@ -79,6 +79,7 @@ typedef struct {
 typedef struct Parser {
     Scene *scene;
     Program *program;      // that gets the marks
+    const struct Parser *previous;  // one level out, also for patterns and glyphs
     struct Parser *outer;  // who reads the text around a form that is read in its place
     Obj resources;
     Matrix base;           // of that form: its patterns lie in the same space
@@ -180,7 +181,8 @@ static Parser *parser(Scene *s, Program *program, Obj resources, State initial)
     p->scene = s;
     p->program = program;
     p->resources = resources;
-    s->open[s->depth] = p;
+    p->previous = s->open;
+    s->open = p;
     p->g = initial;
     p->text_m = p->line_m = p->base = IDENTITY;
     ++s->turn;
@@ -189,6 +191,7 @@ static Parser *parser(Scene *s, Program *program, Obj resources, State initial)
 
 static void parser_drop(Parser *p)
 {
+    p->scene->open = p->previous;
     ++p->scene->turn;
     discard(&p->string);
     clear_path(&p->path);
@@ -1128,7 +1131,9 @@ static int read_here(Parser *outer, Obj form, const Obj *key)
     Scene *s = outer->scene;
     File *file = s->file;
     const State *g = &outer->g;
-    if (s->closed || !page_text(outer) || !form.id || s->here + 1 >= MAX_HERE || mem_stack_over()) return 0;
+    // A form read inline needs room on this thread's stack only. Programs
+    // kept for the painter still have the separate limit in too_deep().
+    if (s->closed || !page_text(outer) || !form.id || mem_stack_over()) return 0;
     if (s->openings >= MOST && get(file, form, "Length").num < MIN_LONG) return 0;
     const bool lengthy = extensive(file, form, outer->resources, 0), in_box = boxed(outer, g->clip);
     if (!lengthy && in_box && key && comes_again(outer, *key)) return 0;
@@ -1436,8 +1441,7 @@ static bool absent(Parser *p, const char *kind, Obj key)
     Scene *s = p->scene;
     if (key.kind != NAME) return true;
     s->forms = NULL;  // another page can have the name
-    for (int i = s->depth; i >= 0; --i) {
-        const Parser *q = s->open[i];
+    for (const Parser *q = s->open; q; q = q->previous) {
         Obj v = named(s, q->resources, kind, key);
         if (!missing(v)) {
             if (strcmp(kind, "XObject") || name(field(v, "Subtype"), "Image")) return false;
@@ -3771,8 +3775,7 @@ static bool batch_found(Parser *p, Lexer *s, Batch *batch, bool final)
     if (s->p < s->end && *s->p == 'B' && p->g.text_mode) return false;
     // Keep a saved paint under a path clip with the clip renderer.
     // A pre-rasterized batch loses the joint edge coverage.
-    Box box;
-    if (!continuing && p->g.clip && s->p < s->end && *s->p == 'q' && !path_box(p->g.clip->path, &box)) return false;
+    if (!continuing && p->g.clip && s->p < s->end && *s->p == 'q' && !boxed(p, p->g.clip)) return false;
     return batch_probe(batch, s, concat(p->program->matrix, p->g.ctm), p->g.pen, p->g.fill_space == RGB, final,
                        continuing, p->scene->reading == AS_ONE);
 }
@@ -4511,6 +4514,10 @@ static bool commands(Parser *p, Bytes data, bool final, bool pack)
 {
     p->unseen = data.len;
     p->ending = final;
+    // Both the sequential reader and the parallel decoder guess where a
+    // mark ends. An open string or operand at that boundary must force a
+    // retry, or its continuation could be mistaken for drawing operators.
+    const bool partial = p->partial || !final;
     Obj a[MAX_OPERANDS];
     Lexer s = lexer(data);
     int count = 0, ahead = LONG_PATH;
@@ -4604,12 +4611,12 @@ static bool commands(Parser *p, Bytes data, bool final, bool pack)
         }
         Lexer before = s;
         Obj v = token(&s);
-        if (v.kind == INVALID || misread(v, s.p == s.end)) v = mend(&s, before, p->partial);
+        if (v.kind == INVALID || misread(v, s.p == s.end)) v = mend(&s, before, partial);
         // What is still open or has no operator at the end has no effect.
-        if (p->partial && (v.kind == INVALID || (v.kind == END && count))) p->scene->miscut = true;
+        if (partial && (v.kind == INVALID || (v.kind == END && count))) p->scene->miscut = true;
         if (v.kind == END || (v.kind == INVALID && s.p == s.end && open_end(before)))
             return !p->scene->miscut;
-        if (v.kind >= RBRACKET && !p->partial) v.kind = KEYWORD;
+        if (v.kind >= RBRACKET && !partial) v.kind = KEYWORD;
         if (v.kind == KEYWORD) {
             if (v.raw.len > 3) {
                 p->scene->strange = true;
@@ -4626,7 +4633,7 @@ static bool commands(Parser *p, Bytes data, bool final, bool pack)
                     s = start;
                     image = inline_picture(p->scene->file, marks(p), &s, p->resources, p->stead);
                 }
-                if (!image && p->partial) p->scene->miscut = true;
+                if (!image && partial) p->scene->miscut = true;
                 if (!image || (!image->stencil && p->uncolored)) return false;
                 Color only;
                 if (!p->hidden && on_page(p) && picture_even(p->scene->file, (Obj){0}, image, &only)) {
@@ -4651,7 +4658,7 @@ static bool commands(Parser *p, Bytes data, bool final, bool pack)
             s.p = v.raw.data;
             before = s;
             v = object(&s);
-            if (v.kind == INVALID && p->partial) p->scene->miscut = true;
+            if (v.kind == INVALID && partial) p->scene->miscut = true;
             else if (v.kind == INVALID && s.p == s.end && open_end(before)) continue;
         }
         if (count == MAX_OPERANDS || v.kind < NUMBER || v.kind > DICT) return false;
@@ -6511,7 +6518,7 @@ static bool parse(Scene *s, Program *program, State initial, Obj streams)
     if (!p) return false;
     Note *notes = NULL;
     if (!s->depth && !annotations(p, field(program->object, "Annots"), &notes)) {
-        mem_free(p);
+        parser_drop(p);
         return false;
     }
     program->draws = s->nodes;

@@ -2493,7 +2493,10 @@ static bool open_key(File *file, Obj key, Image *s)
 // How the samples become colours. veil: the picture is a mask, which has only grays.
 static bool open_colors(File *file, Obj d, bool veil, Image *s)
 {
-    const Obj space = color_space(file, d), decode = get(file, d, "Decode"), key = veil ? (Obj){0} : get(file, d, "Mask");
+    const Obj space = color_space(file, d), decode = get(file, d, "Decode");
+    // A soft mask replaces even a colour key, also when the rows and
+    // the mask are reduced separately (ISO 32000-1, 11.6).
+    const Obj key = veil || get(file, d, "SMask").kind == DICT ? (Obj){0} : get(file, d, "Mask");
     const bool rgb = name(space, "DeviceRGB") || name(space, "RGB");
     const bool gray = name(space, "DeviceGray") || name(space, "G") || (veil && absent(space));
     const size_t n = components(file, d);
