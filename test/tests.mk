@@ -82,7 +82,7 @@ check-render: build/native
 	    combined company cones content_edges crowd crowds cutouts damaged dash_lists dashes deep dense direct_fonts enlarged \
 	    entries fine_cells functions glyphs groups heaps held images interrupt jpeg_colors jpeg_scans large layers \
 	    levels lines marks mesh mixed_tiles overwritten packings page_values preferences process_ink program_variants \
-	    repainted repeat revisions rewritings rims shadings specks stacks surplus tables text_modes tolerance \
+	    repainted repeat revisions rewritings rims shadings specks stacks straight_rules surplus tables text_modes tolerance \
 	    trees vast veils wavelets wrapped; do $(PYTHON) -B test/$$case.py build/native; done
 	$(PYTHON) -B test/many.py build/native 20000
 # Pages that go to MuPDF.

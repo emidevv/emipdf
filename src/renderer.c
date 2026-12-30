@@ -2706,6 +2706,8 @@ static bool needs_all(const Ahead *a, List l, const Scene *s)
 // Whether the painter of whole pages knows a way for marks that failed.
 static bool compositor(const Ahead *a) { return transparency_required(a->list, (Box){0, 0, a->im->w, a->im->h}); }
 
+static void join_outlines(List list, Arena *arena);
+
 // Paints the marks in the list if they need no others: 1, or 0 if they do, 2 if a long page can do
 // without them, -1 if that failed. known: nothing that comes later depends on the page as a whole.
 static int paint_ahead(Ahead *a, Arena *arena, bool known)
@@ -2715,6 +2717,7 @@ static int paint_ahead(Ahead *a, Arena *arena, bool known)
     if (all && a->covered) return 2;
     if (all || !(a->begun || a->covered || known)) return 0;
     a->r->contours.path = NULL;  // of a clip that will be gone
+    join_outlines(l, arena);
     bool ok = room_to_paint(a->im) && page_marks(a->r, a->im, l, arena, !a->begun, NULL);
     a->r->contours.path = NULL;
     repeat_forget(a->r->pool);
@@ -2787,6 +2790,282 @@ static bool settle_part(void *arg, Scene *s)
     return dust_settle(s->dust, a->r->pool, a->im);
 }
 
+// Give isolated ruled lines enough contrast at screen resolution. Close
+// parallel strokes read as a shade and need their original coverage. Decide
+// this after placing the forms: one thin rule can make a whole hatch.
+#define RULE_WIDTH .75
+typedef struct {
+    Placed *op;
+    double width;
+    bool alone;
+} NibChoice;
+typedef struct {
+    double at, lo, hi;
+    NibChoice *choice;
+    bool vertical;
+} Ruling;
+
+static int by_position(const void *x, const void *y)
+{
+    const Ruling *a = x, *b = y;
+    if (a->vertical != b->vertical) return a->vertical ? 1 : -1;
+    return (a->at > b->at) - (a->at < b->at);
+}
+
+static bool possible_rule(const Placed *op)
+{
+    const Draw *d = op->draw;
+    return d->kind == STROKE && !d->pen.dash && d->path.n >= 2 && !d->letter &&
+           plain(d->ink) && axial(op->ctm) && axial(d->ctm);
+}
+
+// Some table borders are outlined strips. If both sides fit within two
+// fine rules, treat them as one for the spacing test. Keep the stroke of
+// an isolated strip at least one pixel wide, as for a device hairline.
+static int strip_ruling(Placed *op, Box box, Ruling *out, NibChoice *choice)
+{
+    const Path path = op->draw->path;
+    const Vertex *last = path.v + path.n - 1;
+    if (last->verb != CLOSE && (last->p.x != path.v[0].p.x || last->p.y != path.v[0].p.y)) return 0;
+    box = mapped_box(op->ctm, box);
+    const double dx = box.x1 - box.x0, dy = box.y1 - box.y0;
+    if (!isfinite(dx) || !isfinite(dy) || fmin(dx, dy) <= 0 || fmin(dx, dy) > 2 * RULE_WIDTH || fmax(dx, dy) < 8) return 0;
+    const double scale = longest(op->ctm), width = scale * op->draw->pen.width;
+    if (!(width >= UNSEEN && width < 1) || !isfinite(1 / scale)) return 0;
+    const bool up = dy > dx;
+    const double at = up ? box.x0 + .5 * dx : box.y0 + .5 * dy;
+    if (!isfinite(at)) return 0;
+    *choice = (NibChoice){op, 1 / scale, true};
+    *out = (Ruling){at, up ? box.y0 : box.x0, up ? box.y1 : box.x1, choice, up};
+    return 1;
+}
+
+// A pen serves every subpath. Only widen parallel, open, straight rules
+// or a single narrow outline. Count a retraced segment over its full span.
+static int rulings(Placed *op, Ruling *out, NibChoice *choice)
+{
+    const Draw *d = op->draw;
+    const Matrix m = op->ctm;
+    Box box;
+    if (d->path.n >= 5 && path_box(d->path, &box)) return strip_ruling(op, box, out, choice);
+    double scale = 0;
+    const Vertex *v = d->path.v;
+    int count = 0;
+    for (int i = 0, end; i < d->path.n; i = end) {
+        if (v[i].verb != MOVE || i + 1 == d->path.n) return 0;
+        Point a = map(m, v[i].p.x, v[i].p.y), b = a;
+        if (!isfinite(a.x) || !isfinite(a.y)) return 0;
+        bool across = true, up = true;
+        double x0 = a.x, x1 = a.x, y0 = a.y, y1 = a.y;
+        for (end = i + 1; end < d->path.n && v[end].verb != MOVE; ++end) {
+            if (v[end].verb != LINE) return 0;
+            b = map(m, v[end].p.x, v[end].p.y);
+            if (!isfinite(b.x) || !isfinite(b.y)) return 0;
+            x0 = fmin(x0, b.x);
+            x1 = fmax(x1, b.x);
+            y0 = fmin(y0, b.y);
+            y1 = fmax(y1, b.y);
+            across &= a.y == b.y;
+            up &= a.x == b.x;
+        }
+        if ((!across && !up) || !(fmax(fabs(b.x - a.x), fabs(b.y - a.y)) >= 1)) return 0;
+        if (count && out[0].vertical != up) return 0;
+        if (!count) {
+            // Measure normal to the line, even when one axis has been stretched.
+            // A projecting or round cap also grows along the line. Limit both axes then.
+            scale = d->pen.cap ? longest(m) : (up ? hypot(m.a, m.c) : hypot(m.b, m.d));
+            const double width = scale * d->pen.width;
+            if (!(width >= UNSEEN && width < RULE_WIDTH) || !isfinite(RULE_WIDTH / scale)) return 0;
+        }
+        double at = up ? a.x : a.y;
+        out[count++] = (Ruling){at, up ? y0 : x0, up ? y1 : x1, choice, up};
+    }
+    *choice = (NibChoice){op, RULE_WIDTH / scale, true};
+    return count;
+}
+
+// Close parallel lines in different columns need not form a hatch.
+// Search both ways, skipping the coincident group [begin, end). If the
+// neighbourhood is crowded, leave the line at its original width.
+static bool isolated_rule(const Ruling *lines, int n, int begin, int end, const Ruling *r)
+{
+    int budget = 64;
+    for (int dir = -1; dir <= 1; dir += 2) {
+        for (int k = dir < 0 ? begin - 1 : end; k >= 0 && k < n; k += dir) {
+            const Ruling *other = lines + k;
+            if (r->vertical != other->vertical || fabs(other->at - r->at) >= 3 * RULE_WIDTH) break;
+            if (--budget < 0) return false;
+            if (other->lo <= r->hi + RULE_WIDTH && r->lo <= other->hi + RULE_WIDTH) return false;
+        }
+    }
+    return true;
+}
+
+static void rule_contrast(List list, Arena *arena)
+{
+    // Bound the sort and the number of copies even on large engineering drawings.
+    enum { COPIES = 8192, LINES = 65536 };
+    int paths = 0, parts = 0;
+    for (int i = 0; i < list.n; ++i)
+        if (possible_rule(list.v + i)) {
+            int room = list.v[i].draw->path.n / 2;
+            if (room > LINES - parts) return;
+            ++paths;
+            parts += room;
+        }
+    if (!paths) return;
+    NibChoice *pens = mem_new((size_t)paths, sizeof *pens);
+    Ruling *lines = mem_new((size_t)parts, sizeof *lines);
+    if (lines && pens) {
+        int n = 0, m = 0;
+        for (int i = 0; i < list.n; ++i)
+            if (possible_rule(list.v + i)) {
+                int count = rulings(list.v + i, lines + n, pens + m);
+                n += count;
+                if (count) ++m;
+            }
+        qsort(lines, (size_t)n, sizeof *lines, by_position);
+        // Coincident edges are one line, possibly painted several times.
+        for (int i = 0, end; i < n; i = end) {
+            for (end = i + 1; end < n && by_position(lines + i, lines + end) == 0; ++end) {}
+            for (int j = i; j < end; ++j)
+                if (lines[j].choice->alone && !isolated_rule(lines, n, i, end, lines + j))
+                    lines[j].choice->alone = false;
+        }
+        // A draw can belong to a cached form. Only the placed copy changes.
+        int needed = 0;
+        for (int i = 0; i < m; ++i) needed += pens[i].alone;
+        Draw *copy = needed && needed <= COPIES ? take(arena, (size_t)needed, sizeof *copy) : NULL;
+        if (copy) for (int i = 0; i < m; ++i)
+            if (pens[i].alone) {
+                *copy = *pens[i].op->draw;
+                copy->pen.width = pens[i].width;
+                pens[i].op->draw = copy++;
+            }
+    }
+    mem_free(lines);
+    mem_free(pens);
+}
+
+// An outline can be made of many separate strokes. At screen size their
+// corners disappear even when each stroke alone is long enough to see.
+// Join only distinct outlines meeting at a vertex. A crossing in the
+// middle, a repeated stroke and a pair of parallel hatch lines do not count.
+typedef struct {
+    Point at;
+    int nib;
+} Corner;
+typedef struct {
+    Placed *op;
+    Box box;
+    double width;
+    bool joined;
+} Outline;
+
+static int by_corner(const void *x, const void *y)
+{
+    Point a = ((const Corner *)x)->at, b = ((const Corner *)y)->at;
+    if (a.x != b.x) return a.x > b.x ? 1 : -1;
+    return (a.y > b.y) - (a.y < b.y);
+}
+
+static bool meet(const Outline *u, const Outline *v)
+{
+    const Box a = u->box, b = v->box;
+    if (a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1) return false;
+    if ((a.x0 == a.x1 && b.x0 == b.x1) || (a.y0 == a.y1 && b.y0 == b.y1)) return false;
+    const Path p = u->op->draw->path, q = v->op->draw->path;
+    if (p.n == 2 && q.n == 2) {
+        const Point x = map(u->op->ctm, p.v[0].p.x, p.v[0].p.y);
+        const Point y = map(u->op->ctm, p.v[1].p.x, p.v[1].p.y);
+        const Point z = map(v->op->ctm, q.v[0].p.x, q.v[0].p.y);
+        const Point t = map(v->op->ctm, q.v[1].p.x, q.v[1].p.y);
+        return (y.x - x.x) * (t.y - z.y) != (y.y - x.y) * (t.x - z.x);
+    }
+    return true;
+}
+
+static bool fine_outline(const Placed *op)
+{
+    if (!possible_rule(op) || op->draw->path.n > 256) return false;
+    double width = longest(op->ctm) * op->draw->pen.width;
+    return width >= UNSEEN && width < RULE_WIDTH;
+}
+
+static void join_outlines(List list, Arena *arena)
+{
+    enum { CORNERS = 65536, COPIES = 8192 };
+    int room = 0, paths = 0;
+    for (int i = 0; i < list.n; ++i)
+        if (fine_outline(list.v + i)) {
+            int n = list.v[i].draw->path.n;
+            if (n > CORNERS - room) return;
+            room += n;
+            ++paths;
+        }
+    if (paths < 2) return;
+    Corner *corners = mem_new((size_t)room, sizeof *corners);
+    Outline *pens = mem_new((size_t)paths, sizeof *pens);
+    if (corners && pens) {
+        int n = 0, count = 0;
+        for (int i = 0; i < list.n; ++i) {
+            Placed *op = list.v + i;
+            if (!fine_outline(op)) continue;
+            const Path path = op->draw->path;
+            const Linework l = lines_of(path);
+            const Box b = mapped_box(op->ctm, l.box);
+            const double x = b.x1 - b.x0, y = b.y1 - b.y0, extent = fmax(x, y);
+            const double unit = longest(op->ctm), width = fmin(RULE_WIDTH, extent) / unit;
+            Box bounds;
+            if (!(x >= 0 && y >= 0 && isfinite(extent) && extent >= .5 && isfinite(width) &&
+                  width > op->draw->pen.width && rectangular_clip(op, &bounds))) continue;
+            // The two sides of a shared border can both get wider. In a mesh of
+            // little cells that would change the shade of the entire region.
+            Box cell;
+            if (fmin(x, y) < 8 * RULE_WIDTH && path_box(path, &cell)) continue;
+            // Keep dots and tightly packed sets of subpaths at their original coverage.
+            const double gap = 2 * RULE_WIDTH;
+            if (!((x + gap) * (y + gap) >= gap * l.length * unit)) continue;
+            int begin = n;
+            for (int j = 0; j < path.n; ++j) {
+                Vertex v = path.v[j];
+                if (v.verb == CONTROL || v.verb == CLOSE) continue;
+                if (v.verb == MOVE && (j + 1 == path.n || path.v[j + 1].verb == MOVE || path.v[j + 1].verb == CLOSE))
+                    continue;
+                Point p = map(op->ctm, v.p.x, v.p.y);
+                if (!(p.x >= bounds.x0 && p.x <= bounds.x1 && p.y >= bounds.y0 && p.y <= bounds.y1)) continue;
+                // Put endpoints within rounding error on the same subpixel grid.
+                Point at = {round(p.x * 64), round(p.y * 64)};
+                if (isfinite(at.x) && isfinite(at.y)) corners[n++] = (Corner){at, count};
+            }
+            if (n > begin) pens[count++] = (Outline){op, b, width, false};
+        }
+        qsort(corners, (size_t)n, sizeof *corners, by_corner);
+        for (int i = 0, end; i < n; i = end) {
+            for (end = i + 1; end < n && by_corner(corners + i, corners + end) == 0; ++end) {}
+            // Skip crowded junctions, bounding the work irrespective of paint order.
+            if (end - i > 64) continue;
+            for (int j = i; j < end; ++j)
+                for (int k = j + 1; k < end; ++k) {
+                    Outline *u = pens + corners[j].nib, *v = pens + corners[k].nib;
+                    if (u != v && !(u->joined && v->joined) && meet(u, v)) u->joined = v->joined = true;
+                }
+        }
+        int needed = 0;
+        for (int i = 0; i < count; ++i) needed += pens[i].joined;
+        Draw *copy = needed && needed <= COPIES ? take(arena, (size_t)needed, sizeof *copy) : NULL;
+        if (copy) for (int i = 0; i < count; ++i)
+            if (pens[i].joined) {
+                *copy = *pens[i].op->draw;
+                copy->pen.width = pens[i].width;
+                pens[i].op->draw = copy++;
+            }
+    }
+    mem_free(corners);
+    mem_free(pens);
+}
+
+
 static bool paint_rest(Ahead *a, Scene *s)
 {
     Renderer *r = a->r;
@@ -2794,6 +3073,8 @@ static bool paint_rest(Ahead *a, Scene *s)
     bool apart = blended(&s->notes, false, 0, &left);
     if (!place_page(a, s, apart ? NOTES_APART : NOTES) || !room_to_paint(a->im)) return false;
     const List l = a->begun ? next_marks(a) : a->list;
+    if (!a->begun) rule_contrast(l, &s->marks);
+    join_outlines(l, &s->marks);
     if (a->begun && needs_all(a, l, s)) {
         a->whole = true;
         return false;

@@ -3756,20 +3756,34 @@ static void within_box(Point p, Point d, Box b, int *from, int *to)
 // Only the last 32 bits count. A tiny form can have very large steps.
 static inline uint32_t turns(double v)
 {
-    // Common offsets and strides fit into an integer. Only very large steps need reduction.
-    return (uint32_t)(int64_t)(fabs(v) < 0x1p62 ? v : fmod(v, 0x1p32));
+    // At 2^84 and above every finite double is a multiple of 2^32.
+    // Below that, reduction by whole periods uses exact power-of-two scaling.
+    if (!(fabs(v) < 0x1p84)) return 0;
+    return (uint32_t)(int64_t)(fabs(v) < 0x1p62 ? v : v - trunc(v * 0x1p-32) * 0x1p32);
 }
 
-// The nearest points of a grid. The square is a little smaller than the grid, so that rounding does not lead out of it.
-static void look_up(const Grid *g, Matrix unit, Point p, Point d, int from, int to, Row *out)
+// A row of samples shares a stride. Repeated cells wrap at a full turn.
+typedef struct {
+    uint32_t dx, dy;
+    double kx, ky;
+    int bits;
+} GridStep;
+
+static inline GridStep grid_step(const Grid *g, Matrix u, Point d)
 {
-    const double k = (1 - 0x1p-16) * 0x1p32, margin = 0x1p15;
-    const Point q = map(unit, p.x + from * d.x, p.y + from * d.y);
-    // Integer turns wrap onto the same repeated grid. Do not shrink the period.
+    const double k = (1 - 0x1p-16) * 0x1p32;
     const double kx = g->nx == 1 ? k : 0x1p32 * g->nx, ky = g->ny == 1 ? k : 0x1p32 * g->ny;
-    const uint32_t x0 = turns(q.x * kx + (g->nx == 1 ? margin : 0)), dx = turns((unit.a * d.x + unit.c * d.y) * kx);
-    const uint32_t y0 = turns(q.y * ky + (g->ny == 1 ? margin : 0)), dy = turns((unit.b * d.x + unit.d * d.y) * ky);
-    const int n = to - from, bits = __builtin_ctz((unsigned)g->side), down = 32 - bits;
+    return (GridStep){turns((u.a * d.x + u.c * d.y) * kx), turns((u.b * d.x + u.d * d.y) * ky),
+                      kx, ky, __builtin_ctz((unsigned)g->side)};
+}
+
+// For a single cell, leave a small margin on both sides to keep rounding inside the grid.
+static void read_grid(const Grid *g, Matrix unit, Point p, Point d, int from, int to, Row *out, const GridStep *step)
+{
+    const Point q = map(unit, p.x + from * d.x, p.y + from * d.y);
+    const uint32_t x0 = turns(q.x * step->kx + (g->nx == 1 ? 0x1p15 : 0)), dx = step->dx;
+    const uint32_t y0 = turns(q.y * step->ky + (g->ny == 1 ? 0x1p15 : 0)), dy = step->dy;
+    const int n = to - from, bits = step->bits, down = 32 - bits;
     uint32_t v[ALONG];
     for (int i = 0; i < n; ++i) {
         const uint32_t x = (x0 + (uint32_t)i * dx) >> down, y = (y0 + (uint32_t)i * dy) >> down;
@@ -3785,11 +3799,28 @@ static void look_up(const Grid *g, Matrix unit, Point p, Point d, int from, int 
     }
 }
 
+static inline void look_up(const Grid *g, Matrix unit, Point p, Point d, int from, int to, Row *out)
+{
+    GridStep step = grid_step(g, unit, d);
+    read_grid(g, unit, p, d, from, to, out, &step);
+}
+
 // Blends points onto others like over(), after they are made more transparent.
 static void lay(Row *restrict d, Row *restrict s, int from, int to, float k, const float *restrict veil, Blend mode)
 {
     float *restrict sr = s->r, *restrict sg = s->g, *restrict sb = s->b, *restrict sa = s->a;
     float *restrict dr = d->r, *restrict dg = d->g, *restrict db = d->b, *restrict da = d->a;
+    if (mode == DIFFERENCE && veil) {
+        for (int i = from; i < to; ++i) {
+            const float m = k * veil[i], S = sa[i] * m, D = da[i], p = 1 - S, q = 1 - D;
+            const float r = sr[i] * m, g = sg[i] * m, b = sb[i] * m;
+            dr[i] = r * q + dr[i] * p + fabsf(r * D - dr[i] * S);
+            dg[i] = g * q + dg[i] * p + fabsf(g * D - dg[i] * S);
+            db[i] = b * q + db[i] * p + fabsf(b * D - db[i] * S);
+            da[i] = S + D * p;
+        }
+        return;
+    }
     if (veil) for (int i = from; i < to; ++i) {
         const float q = k * veil[i];
         sr[i] *= q, sg[i] *= q, sb[i] *= q, sa[i] *= q;
@@ -3991,6 +4022,32 @@ static inline void put(Byte *q, Pixel p)
 
 static inline Pixel segment(const Row *v, int from, int n)
 {
+#if defined(__aarch64__) && !defined(EMIPDF_SCALAR)
+    // Keep eight independent sums per channel. Match the scalar order,
+    // including the partial block before the eight final additions.
+    int i = from;
+    float32x4_t r[2] = {0}, g[2] = {0}, b[2] = {0}, a[2] = {0};
+    for (; i + 8 <= from + n; i += 8)
+        for (int k = 0; k < 2; ++k) {
+            const int j = i + k * 4;
+            r[k] = vaddq_f32(r[k], vld1q_f32(v->r + j));
+            g[k] = vaddq_f32(g[k], vld1q_f32(v->g + j));
+            b[k] = vaddq_f32(b[k], vld1q_f32(v->b + j));
+            a[k] = vaddq_f32(a[k], vld1q_f32(v->a + j));
+        }
+    float32x4_t sum = vdupq_n_f32(0);
+    for (; i < from + n; ++i)
+        sum = vaddq_f32(sum, (float32x4_t){v->r[i], v->g[i], v->b[i], v->a[i]});
+    for (int k = 0; k < 2; ++k) {
+        float32x4_t x = vzip1q_f32(r[k], g[k]), y = vzip1q_f32(b[k], a[k]);
+        float32x4_t z = vzip2q_f32(r[k], g[k]), w = vzip2q_f32(b[k], a[k]);
+        sum = vaddq_f32(sum, vcombine_f32(vget_low_f32(x), vget_low_f32(y)));
+        sum = vaddq_f32(sum, vcombine_f32(vget_high_f32(x), vget_high_f32(y)));
+        sum = vaddq_f32(sum, vcombine_f32(vget_low_f32(z), vget_low_f32(w)));
+        sum = vaddq_f32(sum, vcombine_f32(vget_high_f32(z), vget_high_f32(w)));
+    }
+    return (Pixel){sum[0], sum[1], sum[2], sum[3]};
+#else
     Pixel s[8] = {{0}}, sum = {0};
     int i = from;
     for (; i + 8 <= from + n; i += 8)
@@ -4001,6 +4058,7 @@ static inline Pixel segment(const Row *v, int from, int n)
     for (; i < from + n; ++i) sum = add(sum, (Pixel){v->r[i], v->g[i], v->b[i], v->a[i]});
     for (int k = 0; k < 8; ++k) sum = add(sum, s[k]);
     return sum;
+#endif
 }
 
 static inline int floor_div(int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
@@ -4069,6 +4127,7 @@ enum { TILE_OPS = 16, TILE_DEPTH = 6 };
 typedef struct {
     const Placing *e;
     Point step;
+    GridStep stride;
     int next;
     bool cut, edge;
 } TileOp;
@@ -4112,6 +4171,7 @@ static bool classify_tile(TilePlan *out, const Member *form, Box b, Point d, int
         op->cut = cut;
         op->edge = edge;
         op->step = (Point){m.a * d.x + m.c * d.y, m.b * d.x + m.d * d.y};
+        if (child->grid.side) op->stride = grid_step(&child->grid, child->unit, op->step);
         if (!child->grid.side && !classify_tile(out, child, below, op->step, depth + 1)) return false;
         op->next = out->count;
     }
@@ -4137,7 +4197,7 @@ static void tile_line(const TileOp *v, int first, int last, Point p, Point d, in
         if (left > from) left = from;
         if (right < to) right = to;
         Row *row = bare ? out : &own;
-        if (child->grid.side) look_up(&child->grid, child->unit, q, s, from, to, row);
+        if (child->grid.side) read_grid(&child->grid, child->unit, q, s, from, to, row, &v[i].stride);
         else if (!from) tile_line(v, i + 1, v[i].next, q, s, to, row);
         else {
             Row part;

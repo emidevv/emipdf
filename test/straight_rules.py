@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Contrast for isolated rules. Parallel stripes still add up to their original shade."""
+
+import sys
+import tempfile
+
+from pdfwriter import document, render, stream
+
+
+def check(binary):
+    with tempfile.TemporaryDirectory() as work:
+
+        def draw(code, extra=(), resources=""):
+            result = render(work, binary, document(code, list(extra), resources, size=(64, 64)), 64)
+            assert result and result[:2] == (64, 64)
+            return result[2][::3]
+
+        def coverage(data, length=56):
+            return sum(255 - v for v in data) / (255 * length)
+
+        line = "4 20.25 m 60 20.25 l"
+        target = draw(".15 w " + line + " S")
+        assert abs(coverage(target) - .75) < .01
+        for other in ("60 20.25 m 4 20.25 l", "4 20.25 m 25 20.25 l 60 20.25 l"):
+            assert draw(".15 w " + other + " S") == target
+        assert draw("2 0 0 2 0 0 cm .075 w 2 10.125 m 30 10.125 l S") == target
+        assert draw("-1 0 0 1 64 0 cm .15 w " + line + " S") == target
+        # Scale along a butt-capped rule without changing its thickness.
+        assert draw("4 0 0 .5 0 0 cm .3 w 1 40.5 m 15 40.5 l S") == target
+        assert draw("0 .5 4 0 0 0 cm .3 w 40.5 1 m 40.5 15 l S") == target
+        vertical = draw(".15 w 20.25 4 m 20.25 60 l S")
+        assert abs(coverage(vertical) - .75) < .01
+        assert draw(".5 0 0 4 0 0 cm .3 w 40.5 1 m 40.5 15 l S") == vertical
+        assert draw("0 4 .5 0 0 0 cm .3 w 1 40.5 m 15 40.5 l S") == vertical
+        separated = ".15 w " + line + " S 4 42.25 m 60 42.25 l S"
+        together = separated.replace(" S 4", " 4")
+        assert draw(separated) == draw(together)
+        assert abs(coverage(draw(separated), 112) - .75) < .01
+
+        # Separate columns may have nearly aligned baselines. Only lines
+        # with overlapping spans should protect a nearby hatch.
+        columns = "4 20 m 28 20 l S 36 20.5 m 60 20.5 l S"
+        verticals = "20 4 m 20 28 l S 20.5 36 m 20.5 60 l S"
+        for pair in (columns, verticals):
+            assert draw(".15 w " + pair) == draw(".75 w " + pair)
+        hatch = "4 20 m 32 20 l S 16 20.5 m 48 20.5 l S"
+        assert draw(".2 w " + hatch) != draw(".75 w " + hatch)
+        separate = "40 21 m 60 21 l S"
+        near = "4 20 m 28 20 l S 4 20.5 m 28 20.5 l S"
+        assert draw(".2 w " + near + " " + separate) == draw(".2 w " + near + " .75 w " + separate)
+        outline = "4 20 56 1 re S"
+        assert draw(".2 w " + outline) == draw("1 w " + outline)
+        assert draw(".8 w " + outline) == draw("1 w " + outline)
+        assert draw(".2 w 4 20 m 60 20 l 60 21 l 4 21 l h S") == draw("1 w " + outline)
+        assert draw(".2 w 4 20 1 36 re S") == draw("1 w 4 20 1 36 re S")
+        for pair in ("4 20 56 1 re S 4 22 56 1 re S", "4 20 56 3 re S", "4 20 5 1 re S"):
+            assert draw(".2 w " + pair) != draw("1 w " + pair)
+        # Cells that share a border and segments that meet at an angle
+        # have corners. Crossing, parallel and repeated marks do not.
+        cell = "4 16 22 20 re S"
+        next_cell = "26 16 22 20 re S"
+        elbow = "8 8 m 24 24 l S 24 24 m 40 8 l S"
+        for path in (cell + " " + next_cell, next_cell + " " + cell, elbow,
+                     "8 8 m 24 24 l S 24.001 24.001 m 40 8 l S",
+                     "q 0 1 -1 0 64 0 cm " + elbow + " Q"):
+            assert draw(".2 w " + path) == draw(".75 w " + path), path
+        for path in (cell, cell + " " + cell, cell + " 26.2 16 22 20 re S",
+                     "8 8 m 24 24 l S 24 24 m 40 40 l S",
+                     "8 8 m 40 40 l S 40 8 m 8 40 l S",
+                     "8 8 m 24 24 l S 24 24 m 24.25 24 l S",
+                     "[3 1] 0 d " + elbow,
+                     "0 12 m 56 12 l 24 35 l h W n " + elbow):
+            assert draw(".2 w " + path) != draw(".75 w " + path), path
+        # Off-clip vertices cannot make a visible part of a line wider.
+        clipped = "0 0 64 16 re W n " + elbow
+        assert draw(".2 w " + clipped) != draw(".75 w " + clipped)
+        # A single high-degree join is left alone, in either order.
+        spokes = [f"32 32 m {x} 5 l S" for x in range(68) if x != 32]
+        for seq in (spokes, spokes[::-1]):
+            fan = " ".join(seq)
+            assert draw(".2 w " + fan) != draw(".75 w " + fan)
+
+        # Small cells make a screen tint. Widening both sides of each
+        # shared border would darken the whole square.
+        for step in (2, 3, 4):
+            cells = " ".join(f"{x} {y} {step} {step} re S"
+                             for x in range(8, 44, step) for y in range(8, 44, step))
+            shade = draw(".15 w " + cells)
+            mean = sum(255 - shade[y * 64 + x] for x in range(11, 41) for y in range(23, 53))
+            assert .66 < step * mean / (30 * 30 * 255) < .84
+
+        # A crowded neighbourhood must bound the amount of work, regardless of order.
+        row = "4 20 m 22 20 l S"
+        far = " ".join("36 20.5 m 60 20.5 l S" for _ in range(66))
+        assert draw(".2 w " + row + " " + far) == draw(".2 w " + far + " " + row)
+
+        # A dense set of independent marks, even out of order with either
+        # orientation, must not become a solid black square.
+        for across in (True, False):
+            rows = ["2 {0} m 62 {0} l S".format(10 + i * .5) if across else
+                    "{0} 2 m {0} 62 l S".format(10 + i * .5) for i in range(80)]
+            stripe = draw(".1 w " + " ".join(rows))
+            scrambled = draw(".1 w " + " ".join(rows[::2] + rows[1::2]))
+            # The compositing path may cover each row continuously (.4)
+            # or composite two passes (.36). Neither may become solid.
+            for image in (stripe, scrambled):
+                inside = [image[y * 64 + x] for y in range(18, 46) for x in range(18, 46)]
+                assert .35 < coverage(inside, len(inside)) < .41
+            if across:
+                calls = " ".join(f"q 1 0 0 1 0 {9.5 + i * .5} cm /F Do Q" for i in range(80))
+                attrs = "/Type /XObject /Subtype /Form /BBox [0 0 64 1]"
+                for group in ("", " /Group << /S /Transparency /I true >>"):
+                    part = stream(".1 w 2 .5 m 62 .5 l S", attrs + group)
+                    assert draw(calls, (part,), "/XObject << /F 4 0 R >>") == stripe
+
+        # The same form may be used on both sides of the width threshold.
+        attrs = "/Type /XObject /Subtype /Form /BBox [0 0 30 10]"
+        calls = "q 1 0 0 1 2 5 cm /F Do Q q 2 0 0 2 2 28 cm /F Do Q"
+        code = ".6 w 1 4 m 29 4 l S"
+        actual = draw(calls, (stream(code, attrs),), "/XObject << /F 4 0 R >>")
+        assert actual == draw(calls.replace("/F Do", code))
+        assert abs(coverage(actual, 1) - (28 * .75 + 56 * 1.2)) < .7
+
+        # Leave thicker lines, dashes, short dots and oblique strokes alone.
+        assert abs(coverage(draw("1.2 w " + line + " S")) - 1.2) < .01
+        assert coverage(draw(".15 w [4 4] 0 d " + line + " S")) < .14
+        assert coverage(draw(".15 w 4 20 m 4.25 20 l S"), 1) < .07
+        assert coverage(draw(".15 w 4 5 m 60 35 l S")) < .25
+    print("Isolated, repeated, scaled and dense rules passed")
+
+
+if __name__ == "__main__":
+    check(sys.argv[1])

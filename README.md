@@ -1,6 +1,6 @@
 # emiPDF
 
-A fast PDF renderer in C11, written for [PDF Arena](https://pdf-arena.com). It reads the file, interprets the page and paints it with its own code: all of the arena's speed pages, all but 3 of the 2,429 pages of its internet documents and 97 % of its pdf.js pages. The rest goes to [MuPDF](https://mupdf.com) 1.28.7, which is linked in.
+A PDF renderer in C11, written for [PDF Arena](https://pdf-arena.com). It reads files, interprets pages and paints them with its own code. It uses [MuPDF](https://mupdf.com) 1.28.7 as a fallback for pages it cannot draw.
 
 ## Build
 
@@ -20,6 +20,7 @@ draws pages 1 and 3 with a long side of 1000 pixels into `out_p1.ppm` and `out_p
 
 ## Good to know
 
+- At screen resolution the renderer can increase the contrast of isolated horizontal and vertical rules. It uses a minimum width of 0.75 pixels for open rules and one pixel for the outline of a long, narrow strip. The spacing check distinguishes adjoining columns from closely spaced hatching. Thin outlines that meet at a vertex, such as adjacent table cells, can also gain contrast. Small cells retain their original coverage.
 - Pages with extreme contents, such as millions of dots or thousands of nested clips, have shorter ways. Each one checks what is on the page, never the name or the metadata of the file, and nothing about a particular file is stored in the program. If the check fails, the page is drawn the general way or by MuPDF.
 - Where many shapes far thinner than a pixel cross, their ink is an estimate: right on average, not for every pixel.
 - A font that a document names but does not bring is taken from the machine if a TrueType font of this name is installed: in `/System/Library/Fonts` or `/Library/Fonts`, on Linux in `/usr/share/fonts` or `/usr/local/share/fonts`. These files are only read. Otherwise a font of MuPDF stands in, as for the 14 standard fonts.
