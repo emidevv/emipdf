@@ -71,7 +71,7 @@ struct Tile {
     Box box;
     Paint *paint;
     int n, level, index;
-    bool solid, has_trans, has_child, needed;
+    bool solid, has_trans, deep_trans, has_child, needed;
     Color mean;
     double alpha;
     PeriodicCell *periodic;
@@ -672,11 +672,12 @@ static bool collect_paints(Library *lib, Tile *t, const Program *prog, Matrix ba
         op.ink = d->ink.color;
         op.alpha = d->ink.alpha;
         op.mode = d->ink.mode;
-        if (op.alpha < 1.0 || op.mode != NORMAL) t->has_trans = true;
+        if (op.alpha < 1.0 || op.mode != NORMAL) t->has_trans = t->deep_trans = true;
         if (d->ink.pattern) {
             if (d->ink.pattern->shading.kind) return false;
             op.child = build(lib, d->ink.pattern);
             if (!op.child) return false;
+            if (op.child->deep_trans) t->deep_trans = true;
             Matrix m_c2p = concat(base_m, d->ink.pattern->matrix);
             if (!invert(m_c2p, &op.child_inv)) return false;
             op.child_scale = norm(m_c2p);
@@ -781,7 +782,7 @@ static Tile *build(Library *lib, const Program *p)
 
     double cell_min = fmin(t->dx, t->dy);
     double tol = t->max_dev_scale > 0 ? 0.015 / t->max_dev_scale : cell_min * 0.001;
-    tol = fmin(tol, cell_min * 0.005);
+    tol = fmin(tol, cell_min * 0.0002);
     tol = fmax(tol, cell_min * 1e-5);
     if (many && buried(lib, t, p, cell_min * 0.05)) {
         t->index = lib->n;
@@ -1951,14 +1952,15 @@ typedef struct {
     Texture filtered;
     Composite *stack;
 } Material;
+enum { PGRID = 128, PCOARSE = 16, PSHIFT = 3, PCLEAR = 254, PBORDER = 255 };
 typedef struct {
-    double a, b, c;
-    int child, solid;
-} Split;
+    double lo, hi, l0, sl, r0, sr;
+    int paint;
+} FastPiece;
 struct Plane {
     Arena indices;
     CellPiece *pieces;
-    Split *splits;
+    FastPiece *fpieces;
     int count, paints, rim;
     bool alpha, multiple;
     double side, major, radius;
@@ -1973,11 +1975,17 @@ struct Plane {
     int *start;
     uint16_t *index;
     uint16_t *bin;
+    int *pstart;
+    uint16_t *pindex;
+    uint8_t *pbin;
+    uint8_t *pcoarse;
+    bool leaf_resolved;
 };
 typedef struct Node Node;
 struct Node {
     Plane *plane;
     Matrix m;
+    uint32_t dux32, dvx32, duy32, dvy32;
     Node *next[LAYERS];
     Texture image;
     Byte *advance;
@@ -2112,7 +2120,14 @@ static bool stack_material(Pyramid *p, const Tile *t, Material *l, const Materia
         if (!(visible & (1u << i))) continue;
         const Paint *a = t->paint + i;
         if (a->child) {
-            if (l->child) return false;
+            if (l->child) {
+                if (l->child == layers[i].child && !memcmp(&l->m, &layers[i].m, sizeof l->m) && !ink[3] &&
+                    !a->child->deep_trans) {
+                    s.opacity = (float)(1.0 - (1.0 - s.opacity) * (1.0 - a->alpha));
+                    continue;
+                }
+                return false;
+            }
             *l = layers[i];
             s.back = ink;
             s.opacity = (float)a->alpha;
@@ -2254,7 +2269,8 @@ static bool prepare_transfers(Pyramid *p, int count)
         if (!unresolved(q) || q->side > 18) continue;
         for (int k = 0; k < q->paints; ++k) {
             if (p->used == TRANSFERS) goto dispatch;
-            if (q->layers[k].child && !transfer(p, q, k, NULL)) return false;
+            if (q->layers[k].child && fabs(determinant(q->layers[k].m)) < 25.0 && !transfer(p, q, k, NULL))
+                return false;
         }
     }
 dispatch:
@@ -2270,7 +2286,7 @@ static bool average_material(Pyramid *p, Plane *q, int id)
     const Plane *c = l->child;
     const double *weights = NULL;
     Transfer scratch;
-    if (q->n) {
+    if (!unresolved(q) || fabs(determinant(l->m)) >= 25.0) {
         // A resolved parent samples the prefiltered child before its
         // own mask is applied. Use the DC of one full child period here.
         // Within unresolved levels we instead integrate the actual
@@ -2319,104 +2335,11 @@ static inline Texel texture_at(Texture t, double u, double v)
 
 // Mean of clamp(x,0,1) along a straight segment, for exact box coverage
 // of one sloping side. Only boundary columns need this calculation.
-static inline double ramp_area(double a, double b)
-{
-    if (a > b) {
-        double t = a;
-        a = b;
-        b = t;
-    }
-    if (a >= 1) return 1;
-    if (b <= 0) return 0;
-    if (a >= 0 && b <= 1) return .5 * (a + b);
-    if (a < 0) return (b > 1 ? b - .5 : .5 * b * b) / (b - a);
-    return 1 - .5 * (1 - a) * (1 - a) / (b - a);
-}
-
-static bool texture_row(void *ctx, int y, int slot)
-{
-    (void)slot;
-    const Plane *q = ctx;
-    int n = q->n;
-    Texel *row = q->prefix + (size_t)y * q->stride + q->pad;
-    memset(row, 0, (size_t)(n + 1) * sizeof(Texel));
-    for (int k = 0; k < q->count; ++k) {
-        const CellPiece *s = q->pieces + k;
-        double top = s->lo * n, bottom = s->hi * n;
-        // The thinnest pieces have no height left by the rounding here.
-        if (bottom <= y || top >= y + 1 || bottom <= top) continue;
-        double a = fmax(y, top), b = fmin(y + 1, bottom);
-        double t0 = (a - top) / (bottom - top), t1 = (b - top) / (bottom - top);
-        double l0 = (s->l0 + t0 * (s->l1 - s->l0)) * n, l1 = (s->l0 + t1 * (s->l1 - s->l0)) * n;
-        double r0 = (s->r0 + t0 * (s->r1 - s->r0)) * n, r1 = (s->r0 + t1 * (s->r1 - s->r0)) * n;
-        int x0 = (int)fmax(0, floor(fmin(l0, l1))), x1 = (int)fmin(n, ceil(fmax(r0, r1)));
-        int left = (int)ceil(fmax(l0, l1)), right = (int)floor(fmin(r0, r1));
-        const Material *l = q->layers + s->paint;
-        Matrix m = l->m;
-        double u = m.e + (m.a * (x0 + .5) + m.c * (y + .5)) / n;
-        double v = m.f + (m.b * (x0 + .5) + m.d * (y + .5)) / n;
-        double du = m.a / n, dv = m.b / n;
-        for (int x = x0; x < x1; ++x, u += du, v += dv) {
-            double w = b - a;
-            if (x < left || x >= right) w *= ramp_area(r0 - x, r1 - x) - ramp_area(l0 - x, l1 - x);
-            Texel c = l->filtered.v ? apply_stack(l, texture_at(l->filtered, u, v), 1) : l->ink;
-            row[x + 1] += c * (float)w;
-        }
-    }
-    return true;
-}
-
-// The primitive gains exactly one row integral per turn, in either
-// direction. The footprint can cross the seam more than once.
 static inline void extend_row(Texel *row, int n, int pad)
 {
     for (int i = 1; i <= pad; ++i) {
         row[-i] = row[n - i] - row[n];
         row[n + i] = row[i] + row[n];
-    }
-}
-
-// A texel is a box average, reconstructed as a constant box in the
-// footprint integral. Each box has second moment 1/12 on either axis.
-// Undo their combined leading smoothing term (one twelfth of the discrete
-// Laplacian). The periodic stencil preserves the integral over the cell.
-static void area_prefix(Plane *q)
-{
-    int n = q->n, stride = q->stride;
-    Texel first[513], prev[513];
-    Texel *row = q->prefix + q->pad;
-    size_t bytes = (size_t)(n + 1) * sizeof(Texel);
-    memcpy(first, row, bytes);
-    memcpy(prev, row + (size_t)(n - 1) * stride, bytes);
-    // Two independent running sums. Retain the unfiltered lower row
-    // for the next pair and use the border for the right neighbour.
-    for (int j = 0; j < n; j += 2) {
-        row[n + 1] = row[1];
-        Texel left = row[n];
-        if (j + 1 < n) {
-            Texel *low = row + stride, *next = j + 2 < n ? low + stride : first;
-            low[n + 1] = low[1];
-            Texel below = low[n];
-            for (int i = 1; i <= n; ++i) {
-                Texel a = row[i], b = low[i];
-                Texel da = 4.f * a - prev[i] - b - left - row[i + 1];
-                Texel db = 4.f * b - a - next[i] - below - low[i + 1];
-                row[i] = row[i - 1] + a + (1.f / 12) * da;
-                low[i] = low[i - 1] + b + (1.f / 12) * db;
-                prev[i] = below = b;
-                left = a;
-            }
-        } else
-            for (int i = 1; i <= n; ++i) {
-                Texel a = row[i];
-                Texel diff = 4.f * a - prev[i] - first[i] - left - row[i + 1];
-                row[i] = row[i - 1] + a + (1.f / 12) * diff;
-                left = a;
-            }
-        for (int k = j; k < j + 2 && k < n; ++k) {
-            extend_row(row, n, q->pad);
-            if (k + 1 < n) row += stride;
-        }
     }
 }
 
@@ -2580,111 +2503,437 @@ static bool phase_filter(Pyramid *p, const Plane *q, Matrix m, Texture *out, boo
 // error per level: < 0.00053 byte over 96 levels. This bounds omission of
 // filtered detail, separately from curve flattening and grid interpolation.
 // All levels still participate in the area calculation.
+static inline int pcell(double x)
+{
+    int i = (int)floor(x);
+    return i < 0 ? 0 : i >= PGRID ? PGRID - 1 : i;
+}
+
+static bool index_point_plane(Plane *q)
+{
+    if (q->pbin) return true;
+    enum { PBINS = PGRID * PGRID };
+    FastPiece *fp = take(&q->indices, (size_t)q->count, sizeof *fp);
+    int *start = take(&q->indices, PBINS + 1, sizeof *start);
+    uint8_t *bin = take(&q->indices, PBINS, sizeof *bin);
+    uint8_t *coarse = take(&q->indices, PCOARSE * PCOARSE, sizeof *coarse);
+    if (!fp || !start || !bin || !coarse) return false;
+    for (int i = 0; i < q->count; ++i) {
+        const CellPiece *s = q->pieces + i;
+        double h = s->hi - s->lo;
+        fp[i] = (FastPiece){.lo = s->lo,
+                            .hi = s->hi,
+                            .l0 = s->l0,
+                            .sl = h > 0 ? (s->l1 - s->l0) / h : 0.0,
+                            .r0 = s->r0,
+                            .sr = h > 0 ? (s->r1 - s->r0) / h : 0.0,
+                            .paint = s->paint};
+    }
+    memset(start, 0, (PBINS + 1) * sizeof *start);
+    memset(bin, PCLEAR, PBINS);
+    int total = 0;
+    const double invg = 1.0 / PGRID;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < q->count; ++i) {
+            const FastPiece *f = fp + i;
+            int y0 = pcell((f->lo - 1e-12) * PGRID), y1 = pcell((f->hi + 1e-12) * PGRID);
+            for (int y = y0; y <= y1; ++y) {
+                double by0 = y * invg, by1 = (y + 1) * invg;
+                double va = fmax(f->lo, by0), vb = fmin(f->hi, by1);
+                if (vb <= va && !(y == PGRID - 1 && f->hi >= 1.0 - 1e-12)) continue;
+                if (va > vb) va = vb = f->lo;
+                double la = f->l0 + (va - f->lo) * f->sl;
+                double lb = f->l0 + (vb - f->lo) * f->sl;
+                double ra = f->r0 + (va - f->lo) * f->sr;
+                double rb = f->r0 + (vb - f->lo) * f->sr;
+                int x0 = pcell((fmin(la, lb) - 1e-12) * PGRID);
+                int x1 = pcell((fmax(ra, rb) + 1e-12) * PGRID);
+                if (pass == 0) {
+                    for (int x = x0; x <= x1; ++x) {
+                        int j = y * PGRID + x;
+                        uint8_t cur = bin[j];
+                        if (cur == PCLEAR) bin[j] = (uint8_t)f->paint;
+                        else if (cur != f->paint) bin[j] = PBORDER;
+                    }
+                } else {
+                    for (int x = x0; x <= x1; ++x) {
+                        int j = y * PGRID + x;
+                        if (bin[j] == PBORDER) {
+                            q->pindex[start[j + 1]++] = (uint16_t)i;
+                        }
+                    }
+                }
+            }
+        }
+        if (pass == 0) {
+            for (int i = 0; i < q->count; ++i) {
+                const FastPiece *f = fp + i;
+                int y0 = pcell((f->lo - 1e-12) * PGRID), y1 = pcell((f->hi + 1e-12) * PGRID);
+                for (int y = y0; y <= y1; ++y) {
+                    double by0 = y * invg, by1 = (y + 1) * invg;
+                    double va = fmax(f->lo, by0), vb = fmin(f->hi, by1);
+                    if (vb <= va && !(y == PGRID - 1 && f->hi >= 1.0 - 1e-12)) continue;
+                    if (va > vb) va = vb = f->lo;
+                    double la = f->l0 + (va - f->lo) * f->sl;
+                    double lb = f->l0 + (vb - f->lo) * f->sl;
+                    double ra = f->r0 + (va - f->lo) * f->sr;
+                    double rb = f->r0 + (vb - f->lo) * f->sr;
+                    int x0 = pcell((fmin(la, lb) - 1e-12) * PGRID);
+                    int x1 = pcell((fmax(ra, rb) + 1e-12) * PGRID);
+                    for (int x = x0; x <= x1; ++x)
+                        if (bin[y * PGRID + x] == PBORDER) ++start[y * PGRID + x + 1];
+                }
+            }
+            for (int j = 0; j < PBINS; ++j) {
+                int c = start[j + 1];
+                start[j + 1] = total;
+                total += c;
+            }
+            q->pindex = take(&q->indices, (size_t)(total ? total : 1), sizeof(uint16_t));
+            if (!q->pindex) return false;
+        }
+    }
+    for (int cy = 0; cy < PCOARSE; ++cy) {
+        for (int cx = 0; cx < PCOARSE; ++cx) {
+            int x0 = cx << PSHIFT, y0 = cy << PSHIFT;
+            uint8_t k = bin[y0 * PGRID + x0];
+            if (k < LAYERS) {
+                for (int dy = 0; dy < (1 << PSHIFT) && k < LAYERS; ++dy) {
+                    const uint8_t *row = bin + (y0 + dy) * PGRID + x0;
+                    for (int dx = 0; dx < (1 << PSHIFT); ++dx)
+                        if (row[dx] != k) {
+                            k = PBORDER;
+                            break;
+                        }
+                }
+            } else {
+                k = PBORDER;
+            }
+            coarse[cy * PCOARSE + cx] = k;
+        }
+    }
+    q->fpieces = fp;
+    q->pstart = start;
+    q->pbin = bin;
+    q->pcoarse = coarse;
+    return true;
+}
+
+static int point_paint_border_fallback(const Plane *q, int j, double u, double v)
+{
+    int fallback = -1;
+    double best_d = 1e9;
+    const FastPiece *fp = q->fpieces;
+    const uint16_t *pindex = q->pindex;
+    int end = q->pstart[j + 1];
+    for (int i = q->pstart[j]; i < end; ++i) {
+        const FastPiece *f = fp + pindex[i];
+        if (v < f->lo || v > f->hi) continue;
+        double dv = v - f->lo;
+        double l = f->l0 + dv * f->sl;
+        double r = f->r0 + dv * f->sr;
+        double d = 0.0;
+        if (u < l) d = l - u;
+        else if (u > r) d = u - r;
+        if (v == f->hi) d += 1e-12;
+        if (d < best_d) {
+            best_d = d;
+            fallback = f->paint;
+        }
+    }
+    return fallback >= 0 ? fallback : fp[0].paint;
+}
+
+static inline int point_paint_border(const Plane *q, int j, double u, double v)
+{
+    const FastPiece *restrict fp = q->fpieces;
+    const uint16_t *restrict pindex = q->pindex;
+    int end = q->pstart[j + 1];
+    for (int i = q->pstart[j]; i < end; ++i) {
+        const FastPiece *f = fp + pindex[i];
+        if (v >= f->lo && v < f->hi) {
+            double dv = v - f->lo;
+            double l = f->l0 + dv * f->sl;
+            double r = f->r0 + dv * f->sr;
+            if (u >= l && u < r) return f->paint;
+        }
+    }
+    return point_paint_border_fallback(q, j, u, v);
+}
+
+static inline uint32_t to_u32_phase(double x)
+{
+    x -= floor(x);
+    double s = x * 4294967296.0;
+    if (s >= 4294967296.0) return 0u;
+    return (uint32_t)s;
+}
+
+// Valid when |x| < 200 (guaranteed for wrapped l->m on unit square [0,1)^2 since stretch <= 64).
+static inline uint32_t frac_u32_fast(double x)
+{
+    return (uint32_t)(uint64_t)((x + 256.0) * 4294967296.0);
+}
+
+static Texel point_plane_u32(const Plane *q, uint32_t ru, uint32_t rv, int depth)
+{
+    for (;;) {
+        int j = (int)(((rv >> 25) << 7) | (ru >> 25));
+        uint8_t k = q->pbin[j];
+        double u = (double)ru * 0x1p-32, v = (double)rv * 0x1p-32;
+        int id = __builtin_expect(k < LAYERS, 1) ? (int)k : point_paint_border(q, j, u, v);
+        const Material *l = q->layers + id;
+        if (!l->child || unresolved(l->child) || depth >= 16) return l->ink;
+        double cx = l->m.a * u + l->m.c * v + l->m.e;
+        double cy = l->m.b * u + l->m.d * v + l->m.f;
+        uint32_t cu = frac_u32_fast(cx), cv = frac_u32_fast(cy);
+        if (l->stack) return apply_stack(l, point_plane_u32(l->child, cu, cv, depth + 1), 1);
+        q = l->child;
+        ru = cu;
+        rv = cv;
+        ++depth;
+    }
+}
+
+static inline Texel point_plane(const Plane *q, double u, double v, int depth)
+{
+    return point_plane_u32(q, to_u32_phase(u), to_u32_phase(v), depth);
+}
+
+static inline Texel leaf_grid_sum_u32(const Plane *q, uint32_t u_row, uint32_t v_row, uint32_t dux32, uint32_t dvx32,
+                                      uint32_t duy32, uint32_t dvy32, int nx, int ny)
+{
+    const uint8_t *restrict pbin = q->pbin;
+    const Material *restrict layers = q->layers;
+    Texel s0 = {0}, s1 = {0}, s2 = {0}, s3 = {0};
+    for (int sj = 0; sj < ny; ++sj, u_row += duy32, v_row += dvy32) {
+        uint32_t ru = u_row, rv = v_row;
+        for (int si = 0; si < nx; si += 4) {
+            int j0 = (int)(((rv >> 25) << 7) | (ru >> 25));
+            uint8_t k0 = pbin[j0];
+            s0 += __builtin_expect(k0 < LAYERS, 1)
+                      ? layers[k0].ink
+                      : layers[point_paint_border(q, j0, (double)ru * 0x1p-32, (double)rv * 0x1p-32)].ink;
+            ru += dux32;
+            rv += dvx32;
+
+            int j1 = (int)(((rv >> 25) << 7) | (ru >> 25));
+            uint8_t k1 = pbin[j1];
+            s1 += __builtin_expect(k1 < LAYERS, 1)
+                      ? layers[k1].ink
+                      : layers[point_paint_border(q, j1, (double)ru * 0x1p-32, (double)rv * 0x1p-32)].ink;
+            ru += dux32;
+            rv += dvx32;
+
+            int j2 = (int)(((rv >> 25) << 7) | (ru >> 25));
+            uint8_t k2 = pbin[j2];
+            s2 += __builtin_expect(k2 < LAYERS, 1)
+                      ? layers[k2].ink
+                      : layers[point_paint_border(q, j2, (double)ru * 0x1p-32, (double)rv * 0x1p-32)].ink;
+            ru += dux32;
+            rv += dvx32;
+
+            int j3 = (int)(((rv >> 25) << 7) | (ru >> 25));
+            uint8_t k3 = pbin[j3];
+            s3 += __builtin_expect(k3 < LAYERS, 1)
+                      ? layers[k3].ink
+                      : layers[point_paint_border(q, j3, (double)ru * 0x1p-32, (double)rv * 0x1p-32)].ink;
+            ru += dux32;
+            rv += dvx32;
+        }
+    }
+    return (s0 + s1) + (s2 + s3);
+}
+
+static inline int uniform_pbin_box(const Plane *q, double x0, double y0, double x1, double y1)
+{
+    if (x0 < 0.0 || x1 >= 1.0 || y0 < 0.0 || y1 >= 1.0) return PBORDER;
+    int ix0 = (int)(x0 * PGRID), ix1 = (int)(x1 * PGRID);
+    int iy0 = (int)(y0 * PGRID), iy1 = (int)(y1 * PGRID);
+    int cx0 = ix0 >> PSHIFT, cx1 = ix1 >> PSHIFT;
+    int cy0 = iy0 >> PSHIFT, cy1 = iy1 >> PSHIFT;
+    const uint8_t *restrict coarse = q->pcoarse;
+    uint8_t ck = coarse[cy0 * PCOARSE + cx0];
+    if (ck < LAYERS) {
+        bool all_same = true;
+        for (int cy = cy0; cy <= cy1 && all_same; ++cy) {
+            const uint8_t *row = coarse + cy * PCOARSE;
+            for (int cx = cx0; cx <= cx1; ++cx)
+                if (row[cx] != ck) {
+                    all_same = false;
+                    break;
+                }
+        }
+        if (all_same) return (int)ck;
+    }
+    const uint8_t *restrict pbin = q->pbin;
+    uint8_t k = pbin[iy0 * PGRID + ix0];
+    if (k >= LAYERS) return PBORDER;
+    for (int y = iy0; y <= iy1; ++y) {
+        const uint8_t *row = pbin + y * PGRID;
+        for (int x = ix0; x <= ix1; ++x)
+            if (row[x] != k) return PBORDER;
+    }
+    return (int)k;
+}
+
+static Texel ssaa_mixed4(const Node *node, double bu0, double bv0, double du_shift, double dv_shift, bool inside_unit)
+{
+    const Plane *q = node->plane;
+    uint32_t dux32 = node->dux32, dvx32 = node->dvx32;
+    uint32_t duy32 = node->duy32, dvy32 = node->dvy32;
+    const uint8_t *restrict pbin = q->pbin;
+    const Material *restrict layers = q->layers;
+    Texel sum = {0};
+    if (inside_unit) {
+        double fu0 = bu0 - du_shift, fv0 = bv0 - dv_shift;
+        uint32_t u_row = (uint32_t)(uint64_t)(fu0 * 4294967296.0);
+        uint32_t v_row = (uint32_t)(uint64_t)(fv0 * 4294967296.0);
+        unsigned child_ready = 0;
+        uint32_t cu0[LAYERS], cv0[LAYERS];
+        for (int sj = 0; sj < 4; ++sj, u_row += duy32, v_row += dvy32) {
+            uint32_t ru = u_row, rv = v_row;
+            for (int si = 0; si < 4; ++si, ru += dux32, rv += dvx32) {
+                int j = (int)(((rv >> 25) << 7) | (ru >> 25));
+                uint8_t k = pbin[j];
+                int id = __builtin_expect(k < LAYERS, 1)
+                             ? (int)k
+                             : point_paint_border(q, j, (double)ru * 0x1p-32, (double)rv * 0x1p-32);
+                const Material *l = layers + id;
+                if (!l->child || unresolved(l->child)) {
+                    sum += l->ink;
+                    continue;
+                }
+                const Plane *child = l->child;
+                const Node *cn = node->next[id];
+                if (!(child_ready & (1u << id))) {
+                    double cx = l->m.a * fu0 + l->m.c * fv0 + l->m.e;
+                    double cy = l->m.b * fu0 + l->m.d * fv0 + l->m.f;
+                    cu0[id] = frac_u32_fast(cx);
+                    cv0[id] = frac_u32_fast(cy);
+                    child_ready |= 1u << id;
+                }
+                uint32_t cu = cu0[id] + (uint32_t)si * cn->dux32 + (uint32_t)sj * cn->duy32;
+                uint32_t cv = cv0[id] + (uint32_t)si * cn->dvx32 + (uint32_t)sj * cn->dvy32;
+                Texel c;
+                if (child->leaf_resolved) {
+                    int cj = (int)(((cv >> 25) << 7) | (cu >> 25));
+                    uint8_t ck = child->pbin[cj];
+                    c = __builtin_expect(ck < LAYERS, 1)
+                            ? child->layers[ck].ink
+                            : child->layers[point_paint_border(child, cj, (double)cu * 0x1p-32, (double)cv * 0x1p-32)].ink;
+                } else {
+                    c = point_plane_u32(child, cu, cv, 1);
+                }
+                sum += l->stack ? apply_stack(l, c, 1) : c;
+            }
+        }
+        return sum;
+    }
+    uint32_t u_row = to_u32_phase(bu0), v_row = to_u32_phase(bv0);
+    for (int sj = 0; sj < 4; ++sj, u_row += duy32, v_row += dvy32) {
+        uint32_t ru = u_row, rv = v_row;
+        for (int si = 0; si < 4; ++si, ru += dux32, rv += dvx32) sum += point_plane_u32(q, ru, rv, 0);
+    }
+    return sum;
+}
+
+static Texel ssaa_block4(const Node *node, double bu0, double bv0, double dux, double dvx, double duy, double dvy,
+                         double brx, double bry, bool px_inside, int depth)
+{
+    const Plane *q = node->plane;
+    if (q->leaf_resolved)
+        return leaf_grid_sum_u32(q, to_u32_phase(bu0), to_u32_phase(bv0), node->dux32, node->dvx32, node->duy32,
+                                 node->dvy32, 4, 4);
+    double cu = bu0 + 1.5 * (dux + duy), cv = bv0 + 1.5 * (dvx + dvy);
+    double du_shift, dv_shift, cux, cvy;
+    bool inside_unit;
+    if (px_inside) {
+        du_shift = 0.0;
+        dv_shift = 0.0;
+        cux = cu;
+        cvy = cv;
+        inside_unit = true;
+    } else {
+        du_shift = floor(cu);
+        dv_shift = floor(cv);
+        cux = cu - du_shift;
+        cvy = cv - dv_shift;
+        inside_unit = cux - brx >= 0.0 && cux + brx < 1.0 && cvy - bry >= 0.0 && cvy + bry < 1.0;
+    }
+    if (inside_unit) {
+        int k = uniform_pbin_box(q, cux - brx, cvy - bry, cux + brx, cvy + bry);
+        if (k < LAYERS) {
+            const Material *l = q->layers + k;
+            if (!l->child || unresolved(l->child) || depth >= 16) return l->ink * 16.f;
+            Point cp0 = map(l->m, bu0 - du_shift, bv0 - dv_shift);
+            const Node *cn = node->next[k];
+            Matrix cm = cn->m;
+            double cdux = cm.a * (1.0 / 16.0), cdvx = cm.b * (1.0 / 16.0);
+            double cduy = cm.c * (1.0 / 16.0), cdvy = cm.d * (1.0 / 16.0);
+            double cbrx = 0.125 * (fabs(cm.a) + fabs(cm.c)) + 1e-12;
+            double cbry = 0.125 * (fabs(cm.b) + fabs(cm.d)) + 1e-12;
+            Texel sub = ssaa_block4(cn, cp0.x, cp0.y, cdux, cdvx, cduy, cdvy, cbrx, cbry, false, depth + 1);
+            return l->stack ? apply_stack(l, sub, 16.f) : sub;
+        }
+    }
+    return ssaa_mixed4(node, bu0, bv0, du_shift, dv_shift, inside_unit);
+}
+
+static Texel ssaa16_node(const Node *node, Point p)
+{
+    const Plane *q = node->plane;
+    Matrix m = node->m;
+    double dux = m.a * (1.0 / 16.0), dvx = m.b * (1.0 / 16.0);
+    double duy = m.c * (1.0 / 16.0), dvy = m.d * (1.0 / 16.0);
+    double u0 = p.x - 0.5 * (m.a + m.c) + 0.5 * (dux + duy);
+    double v0 = p.y - 0.5 * (m.b + m.d) + 0.5 * (dvx + dvy);
+    if (q->leaf_resolved)
+        return leaf_grid_sum_u32(q, to_u32_phase(u0), to_u32_phase(v0), node->dux32, node->dvx32, node->duy32,
+                                 node->dvy32, 16, 16) *
+               (1.f / 256.f);
+
+    double px_rx = 0.5 * (fabs(m.a) + fabs(m.c)) + 1e-12;
+    double px_ry = 0.5 * (fabs(m.b) + fabs(m.d)) + 1e-12;
+    bool px_inside = p.x >= px_rx && p.x < 1.0 - px_rx && p.y >= px_ry && p.y < 1.0 - px_ry;
+    double brx = 0.25 * px_rx;
+    double bry = 0.25 * px_ry;
+    Texel sum = {0};
+    for (int bj = 0; bj < 4; ++bj) {
+        double bu = u0 + (4 * bj) * duy;
+        double bv = v0 + (4 * bj) * dvy;
+        for (int bi = 0; bi < 4; ++bi, bu += 4.0 * dux, bv += 4.0 * dvx) {
+            sum += ssaa_block4(node, bu, bv, dux, dvx, duy, dvy, brx, bry, px_inside, 0);
+        }
+    }
+    return sum * (1.f / 256.f);
+}
+
 static bool prepare_plane(Pyramid *p, Plane *q)
 {
-    if (q->side > (q->alpha ? 28 : 18)) return true;
-    if (!unresolved(q)) {
-        q->n = q->side < 3 ? 96 : (int)round(20 * q->side);
-        if (q->side >= 3 && p->pixels >= (size_t)q->n * q->n) q->n = 2 * (int)round(11.5 * q->side);
-        if (q->side >= 3 && q->alpha) {
-            if (!(q->major <= 36)) return false;
-            q->n = 2 * (int)ceil(7 * q->major);
-        }
-        if (q->n > 512) return false;
-        q->height = q->n;
-        q->pad = 40;
-        q->stride = q->n + 1 + 2 * q->pad;
-        q->prefix = texture_space(p, q->stride, q->n, q->side < 3);
-        if (!q->prefix) return false;
-    }
+    bool has_resolved_child = false;
     for (int i = 0; i < q->paints; ++i) {
         Material *l = q->layers + i;
         if (!l->child) continue;
-        if (!l->child->n) {
+        if (unresolved(l->child)) {
             if (!average_material(p, q, i)) return false;
         } else {
-            if (!q->n) return false;
-            Matrix m = concat(l->m, (Matrix){1. / q->n, 0, 0, 1. / q->n, 0, 0});
-            Plane *c = l->child;
-            Matrix b = c->footprint;
-            if (c->resampled.v && b.a == m.a && b.b == m.b && b.c == m.c && b.d == m.d) l->filtered = c->resampled;
-            else {
-                if (!phase_filter(p, c, m, &l->filtered, false, true)) return false;
-                c->footprint = m;
-                c->resampled = l->filtered;
-            }
+            if (unresolved(q)) return false;
+            l->m.e -= floor(l->m.e);
+            l->m.f -= floor(l->m.f);
+            has_resolved_child = true;
         }
     }
-    if (!q->n) return true;
-    if (!parallel(p->pool, q->n, texture_row, q)) return false;
-    area_prefix(q);
-    return true;
-}
-
-static inline bool crosses_piece(const CellPiece *s, double x0, double y0, double x1, double y1);
-
-// When just two convex pieces cover the expanded bin, the common
-// boundary must be a single line. Orient it towards the patterned side.
-static bool split_pair(const Plane *q, const CellPiece *a, const CellPiece *b, Split *s)
-{
-    if (!q->layers[a->paint].child) {
-        const CellPiece *tmp = a;
-        a = b;
-        b = tmp;
-    }
-    if (!q->layers[a->paint].child || q->layers[b->paint].child) return false;
-    s->child = a->paint;
-    s->solid = b->paint;
-    if (a->hi == b->lo || b->hi == a->lo) {
-        s->a = 0;
-        s->b = a->hi <= b->lo ? -1 : 1;
-        s->c = a->hi <= b->lo ? a->hi : -a->lo;
-    } else {
-        if (a->hi < b->lo || b->hi < a->lo) return false;
-        double y = .5 * (fmax(a->lo, b->lo) + fmin(a->hi, b->hi));
-        double ax = a->l0 + (a->l1 - a->l0) * (y - a->lo) / (a->hi - a->lo);
-        double bx = b->l0 + (b->l1 - b->l0) * (y - b->lo) / (b->hi - b->lo);
-        if (ax == bx) return false;
-        bool left = ax < bx;
-        double x0 = left ? a->r0 : a->l0, x1 = left ? a->r1 : a->l1;
-        s->a = left ? a->lo - a->hi : a->hi - a->lo;
-        s->b = left ? x1 - x0 : x0 - x1;
-        s->c = -s->a * x0 - s->b * a->lo;
-    }
-    return true;
-}
-
-static void split_bins(Plane *q, double r)
-{
-    int n = 0;
-    for (int j = 0; j < GRID * GRID; ++j) n += q->bin[j] == BORDER;
-    q->splits = take(&q->indices, (size_t)n, sizeof *q->splits);
-    if (!q->splits) return;
-    n = 0;
-    for (int j = 0; j < GRID * GRID; ++j) {
-        if (q->bin[j] != BORDER) continue;
-        double x = (j % GRID) / (double)GRID, y = (j / GRID) / (double)GRID;
-        double x0 = x - r, y0 = y - r, x1 = x + 1. / GRID + r, y1 = y + 1. / GRID + r;
-        if (x0 < 0 || y0 < 0 || x1 > 1 || y1 > 1) continue;
-        const CellPiece *a = NULL, *b = NULL;
-        int i = q->start[j];
-        for (; i < q->start[j + 1]; ++i) {
-            const CellPiece *s = q->pieces + q->index[i];
-            if (!crosses_piece(s, x0, y0, x1, y1)) continue;
-            if (!a) a = s;
-            else if (!b) b = s;
-            else break;
-        }
-        if (i < q->start[j + 1] || !a) continue;
-        if (!b || b->paint == a->paint) q->bin[j] = (uint16_t)a->paint;
-        else if (split_pair(q, a, b, q->splits + n)) q->bin[j] = (uint16_t)(LAYERS + n++);
-    }
+    if (unresolved(q)) return true;
+    q->leaf_resolved = !has_resolved_child;
+    return index_point_plane(q);
 }
 
 // For each possible pixel centre store only the trapezoids its footprint
 // could touch. Enclose every device orientation that uses this plane.
 static bool index_plane(Pyramid *p, Plane *q)
 {
+    (void)p;
     if (q->start) return true;
     enum { BINS = GRID * GRID };
     int *start = take(&q->indices, BINS + 1, sizeof(int));
@@ -2735,7 +2984,7 @@ static bool index_plane(Pyramid *p, Plane *q)
             if (!q->index) return false;
         }
     }
-    if (!q->alpha && p->pixels >= 4 * GRID * GRID) split_bins(q, r);
+    (void)0;
     if (q->rim == BORDER) {
         int margin = (int)ceil(r * GRID);
         for (int i = 0; i < GRID; ++i)
@@ -2796,19 +3045,18 @@ static bool prepare_node(Pyramid *p, Plane *q, Matrix m, Node **out, int depth)
     if (p->count >= MAX_NODES || !(norm(m) * q->side < 2)) return false;
     q->radius = fmax(q->radius, .5 * fmax(fabs(m.a) + fabs(m.c), fabs(m.b) + fabs(m.d)));
     Node *node = p->nodes + p->count++;
-    *node = (Node){.plane = q, .m = m};
+    *node = (Node){.plane = q,
+                   .m = m,
+                   .dux32 = to_u32_phase(m.a * (1.0 / 16.0)),
+                   .dvx32 = to_u32_phase(m.b * (1.0 / 16.0)),
+                   .duy32 = to_u32_phase(m.c * (1.0 / 16.0)),
+                   .dvy32 = to_u32_phase(m.d * (1.0 / 16.0))};
     *out = node;
-    if (q->n) {
-        int n = q->n;
-        if (q->side < 3 || (fabs(m.a) + fabs(m.c)) * q->n > q->pad - 1 || (fabs(m.b) + fabs(m.d)) * q->n > q->pad - 1)
-            return false;
-        if (p->pixels < (size_t)n * n) return true;
-        node->image.v = texture_space(p, n / 2 + 2, n / 2 + 2, false);
-        return node->image.v != NULL;
-    }
     for (int i = 0; i < q->paints; ++i) {
         Material *l = q->layers + i;
-        if (l->child && !prepare_node(p, l->child, concat(l->m, m), node->next + i, depth + 1)) return false;
+        if (l->child && !unresolved(l->child) &&
+            !prepare_node(p, l->child, concat(l->m, m), node->next + i, depth + 1))
+            return false;
     }
     return true;
 }
@@ -2822,7 +3070,7 @@ static bool finish_node(void *ctx, int i, int slot)
     Pyramid *p = ctx;
     Node *node = p->nodes + i;
     Plane *q = node->plane;
-    if (q->n) return !node->image.v || phase_filter(p, q, node->m, &node->image, true, false);
+    if (q->radius >= 0.25) return true;
     for (int j = 0; j < i; ++j)
         if (p->nodes[j].plane == q) return true;
     if (!index_plane(p, q)) return false;
@@ -2836,36 +3084,6 @@ typedef struct {
     Point p[POLY_LIMIT];
     int n;
 } Polygon;
-
-static inline const Polygon *half_plane(Polygon *work, const Polygon *s, double a, double b, double c)
-{
-    Polygon *part = s == work ? work + 1 : work;
-    Point *out = part->p;
-    const Point *v = s->p;
-    int n = s->n;
-    // A convex polygon gains at most one vertex per half plane, with
-    // four cuts at each of at most six levels. Bound degenerate inputs too.
-    if (n < 3 || n > POLY_LIMIT / 2) {
-        part->n = 0;
-        return part;
-    }
-    int k = 0;
-    Point prev = v[n - 1];
-    double d = a * prev.x + b * prev.y + c;
-    for (int i = 0; i < n; ++i) {
-        Point next = v[i];
-        double e = a * next.x + b * next.y + c;
-        if ((d > 0 && e < 0) || (d < 0 && e > 0)) {
-            double t = d / (d - e);
-            out[k++] = (Point){prev.x + t * (next.x - prev.x), prev.y + t * (next.y - prev.y)};
-        }
-        if (e >= 0) out[k++] = next;
-        prev = next;
-        d = e;
-    }
-    part->n = k;
-    return part;
-}
 
 static double oriented_area(const Polygon *s)
 {
@@ -2967,51 +3185,6 @@ static inline bool crosses_piece(const CellPiece *s, double x0, double y0, doubl
     return true;
 }
 
-static Texel fragment(const Node *node, const Polygon *s)
-{
-    const Plane *q = node->plane;
-    if (q->n) return partial_texture(q, s);
-    double x0 = s->p[0].x, y0 = s->p[0].y, x1 = x0, y1 = y0;
-    for (int i = 1; i < s->n; ++i) {
-        Point a = s->p[i];
-        if (a.x < x0) x0 = a.x;
-        if (a.y < y0) y0 = a.y;
-        if (a.x > x1) x1 = a.x;
-        if (a.y > y1) y1 = a.y;
-    }
-    Texel sum = {0};
-    for (double y = floor(y0); y < y1; ++y)
-        for (double x = floor(x0); x < x1; ++x) {
-            int j = cell((.5 * (y0 + y1) - y) * GRID) * GRID + cell((.5 * (x0 + x1) - x) * GRID);
-            for (int i = q->start[j]; i < q->start[j + 1]; ++i) {
-                const CellPiece *r = q->pieces + q->index[i];
-                if (!crosses_piece(r, x0 - x, y0 - y, x1 - x, y1 - y)) continue;
-                // Most pixels meet just one edge. Pass the original polygon
-                // through unchanged for each side that cannot clip it.
-                Polygon work[2];
-                const Polygon *part = s;
-                if (r->lo > y0 - y) part = half_plane(work, part, 0, 1, -y - r->lo);
-                if (r->hi < y1 - y) part = half_plane(work, part, 0, -1, y + r->hi);
-                double h = r->hi - r->lo, a = r->l1 - r->l0, b = r->r1 - r->r0;
-                if (r->l0 > x0 - x || r->l1 > x0 - x)
-                    part = half_plane(work, part, h, -a, a * (y + r->lo) - h * (x + r->l0));
-                if (r->r0 < x1 - x || r->r1 < x1 - x)
-                    part = half_plane(work, part, -h, b, h * (x + r->r0) - b * (y + r->lo));
-                if (part->n < 3) continue;
-                const Material *l = q->layers + r->paint;
-                if (!l->child) sum += l->ink * (float)polygon_area(part);
-                else {
-                    Polygon *local = part == work ? work + 1 : work;
-                    local->n = part->n;
-                    for (int z = 0; z < part->n; ++z) local->p[z] = map(l->m, part->p[z].x - x, part->p[z].y - y);
-                    Texel local_ink = fragment(node->next[r->paint], local) * (float)(1 / fabs(determinant(l->m)));
-                    sum += l->stack ? apply_stack(l, local_ink, (float)polygon_area(part)) : local_ink;
-                }
-            }
-        }
-    return sum;
-}
-
 // The last phase grid uses quadratic splines with a one-texel halo.
 
 static inline Texel spline_at(Texture t, int i, int j, float a, float b)
@@ -3046,46 +3219,6 @@ static inline int single_paint(const Plane *q, int j, Point p, double rx, double
     return k;
 }
 
-// Clip in child coordinates. The two half-axes point toward increasing
-// signed distance, so one opposite corner is in and the other is out.
-static inline Texel cut_child(const Node *node, const Split *s, Point p, double d, double a, double b)
-{
-    const Material *l = node->plane->layers + s->child;
-    const Node *child = node->next[s->child];
-    Matrix m = child->m;
-    Point c = map(l->m, p.x, p.y);
-    double ax = a >= 0 ? m.a : -m.a, ay = a >= 0 ? m.b : -m.b;
-    double bx = b >= 0 ? m.c : -m.c, by = b >= 0 ? m.d : -m.d;
-    double u = fabs(a), v = fabs(b), top = d + .5 * (u + v);
-    Point corner = {c.x + .5 * (ax + bx), c.y + .5 * (ay + by)};
-    Polygon poly;
-    Point *z = poly.p;
-    int n = 0;
-    z[n++] = corner;
-    if (top > v) {
-        Point r = {corner.x - bx, corner.y - by};
-        double t = (top - v) / u;
-        z[n++] = r;
-        z[n++] = (Point){r.x - t * ax, r.y - t * ay};
-    } else {
-        double t = top / v;
-        z[n++] = (Point){corner.x - t * bx, corner.y - t * by};
-    }
-    if (top > u) {
-        Point r = {corner.x - ax, corner.y - ay};
-        double t = (top - u) / v;
-        z[n++] = (Point){r.x - t * bx, r.y - t * by};
-        z[n++] = r;
-    } else {
-        double t = top / u;
-        z[n++] = (Point){corner.x - t * ax, corner.y - t * ay};
-    }
-    poly.n = n;
-    Texel part = child->plane->n ? partial_texture(child->plane, &poly) : fragment(child, &poly);
-    part *= (float)(1 / fabs(determinant(m)));
-    return part + (1 - part[3]) * node->plane->layers[s->solid].ink;
-}
-
 // The scanline has already wrapped the centre and located its bin.
 // Only recompute those coordinates when descending to another plane.
 static Texel sample_node(const Node *node, Point p, int j)
@@ -3098,29 +3231,11 @@ static Texel sample_node(const Node *node, Point p, int j)
             double rx = .5 * (fabs(m.a) + fabs(m.c)), ry = .5 * (fabs(m.b) + fabs(m.d));
             k = single_paint(q, j, p, rx, ry);
         }
-        if (k >= LAYERS && k < CLEAR) {
-            const Split *s = q->splits + (k - LAYERS);
-            double d = s->a * p.x + s->b * p.y + s->c;
-            double a = s->a * m.a + s->b * m.b, b = s->a * m.c + s->b * m.d;
-            double r = .5 * (fabs(a) + fabs(b));
-            if (d >= r) k = s->child;
-            else if (d <= -r) k = s->solid;
-            else return cut_child(node, s, p, d, a, b);
-        }
-        if (k == BORDER || k == CLEAR) {
-            Polygon s;
-            s.n = 4;
-            s.p[0] = (Point){p.x - .5 * (m.a + m.c), p.y - .5 * (m.b + m.d)};
-            s.p[1] = (Point){p.x + .5 * (m.a - m.c), p.y + .5 * (m.b - m.d)};
-            s.p[2] = (Point){p.x + .5 * (m.a + m.c), p.y + .5 * (m.b + m.d)};
-            s.p[3] = (Point){p.x - .5 * (m.a - m.c), p.y - .5 * (m.b - m.d)};
-            return fragment(node, &s) * (float)(1 / fabs(determinant(m)));
-        }
+        if (k == BORDER || k == CLEAR) return ssaa16_node(node, p);
         const Material *l = q->layers + k;
-        if (!l->child) return l->ink;
+        if (!l->child || unresolved(l->child)) return l->ink;
         p = map(l->m, p.x, p.y);
         node = node->next[k];
-        if (node->image.v) return apply_stack(l, interpolate(node->image, p.x, p.y), 1);
         p.x -= floor(p.x);
         p.y -= floor(p.y);
         j = cell(p.y * GRID) * GRID + cell(p.x * GRID);
@@ -3194,6 +3309,28 @@ static void paint_span(const Node *node, Byte *dst, int length, Point p)
 {
     const Plane *q = node->plane;
     Matrix m = node->m;
+    if (q->leaf_resolved) {
+        double dux = m.a * (1.0 / 16.0), dvx = m.b * (1.0 / 16.0);
+        double duy = m.c * (1.0 / 16.0), dvy = m.d * (1.0 / 16.0);
+        uint32_t dux32 = node->dux32, dvx32 = node->dvx32;
+        uint32_t duy32 = node->duy32, dvy32 = node->dvy32;
+        double u0 = p.x - 0.5 * (m.a + m.c) + 0.5 * (dux + duy);
+        double v0 = p.y - 0.5 * (m.b + m.d) + 0.5 * (dvx + dvy);
+        if (q->alpha && !node->on_paper) {
+            for (int i = 0; i < length; ++i, dst += 3, u0 += m.a, v0 += m.b) {
+                Texel c = leaf_grid_sum_u32(q, to_u32_phase(u0), to_u32_phase(v0), dux32, dvx32, duy32, dvy32, 16, 16) *
+                          (1.f / 256.f);
+                paint_texel(dst, c + (1 - c[3]) * (Texel){dst[0] / 255.f, dst[1] / 255.f, dst[2] / 255.f, 0});
+            }
+        } else {
+            for (int i = 0; i < length; ++i, dst += 3, u0 += m.a, v0 += m.b) {
+                Texel c = leaf_grid_sum_u32(q, to_u32_phase(u0), to_u32_phase(v0), dux32, dvx32, duy32, dvy32, 16, 16) *
+                          (1.f / 256.f);
+                paint_texel(dst, c);
+            }
+        }
+        return;
+    }
     if (node->image.v) {
         texture_span(node->image, dst, length, p, m, q->alpha && !node->on_paper, 1);
         return;
@@ -3214,7 +3351,7 @@ static void paint_span(const Node *node, Byte *dst, int length, Point p)
         if (q->bin && q->bin[j] < LAYERS) {
             int k = q->bin[j];
             const Material *l = q->layers + k;
-            if (l->child) {
+            if (l->child && !unresolved(l->child)) {
                 Point z = map(l->m, u.x, u.y);
                 const Node *c = node->next[k];
                 if (n == 1 && c->image.v) paint_texel(dst, interpolate(c->image, z.x, z.y));
@@ -3287,32 +3424,26 @@ static bool fractional_row(void *ctx, int row, int slot)
             x = end - 1;
             continue;
         }
-        Box b = intersect(job->clip, pixel);
-        double xs[MAX_CROSSINGS + 2] = {b.x0, b.x1}, ys[MAX_CROSSINGS + 2] = {b.y0, b.y1};
-        int nx = 2, ny = 2;
-        for (int i = 0; i < job->path.count; ++i) {
-            Point a = job->path.edges[i].a;
-            nx = split_at(xs, nx, a.x);
-            ny = split_at(ys, ny, a.y);
-        }
+        (void)pixel;
+        (void)scale;
         Texel sum = {0};
-        double covered = 0;
-        for (int j = 1; j < ny; ++j)
-            for (int i = 1; i < nx; ++i) {
-                double l = xs[i - 1], r = xs[i], t = ys[j - 1], u = ys[j];
-                if (!hit(&job->path, .5 * (l + r), .5 * (t + u))) continue;
-                Polygon s = {.n = 4};
-                s.p[0] = map(m, l, t);
-                s.p[1] = map(m, r, t);
-                s.p[2] = map(m, r, u);
-                s.p[3] = map(m, l, u);
-                sum += fragment(p->root, &s);
-                covered += (r - l) * (u - t);
+        int hits = 0;
+        for (int sj = 0; sj < 16; ++sj) {
+            double sy = row + (sj + 0.5) * (1.0 / 16.0);
+            if (sy < job->clip.y0 || sy >= job->clip.y1) continue;
+            for (int si = 0; si < 16; ++si) {
+                double sx = x + (si + 0.5) * (1.0 / 16.0);
+                if (sx < job->clip.x0 || sx >= job->clip.x1 || !hit(&job->path, sx, sy)) continue;
+                Point pt = map(m, sx, sy);
+                sum += point_plane(p->root->plane, pt.x, pt.y, 0);
+                ++hits;
             }
-        if (covered > 0) {
+        }
+        if (hits > 0) {
             Byte *d = dst + 3 * x;
-            double alpha = p->root->plane->alpha ? scale * sum[3] : covered;
-            for (int i = 0; i < 3; ++i) d[i] = channel(scale * sum[i] + (1 - alpha) * d[i] / 255.);
+            double inv = 1.0 / 256.0;
+            double alpha = p->root->plane->alpha ? sum[3] * inv : hits * inv;
+            for (int i = 0; i < 3; ++i) d[i] = channel(sum[i] * inv + (1.0 - alpha) * d[i] / 255.);
         }
     }
     return true;
@@ -3427,17 +3558,119 @@ static void finish_paper(Pyramid *p)
     root->on_paper = true;
 }
 
+static bool clipped_row(void *ctx, int row, int slot)
+{
+    (void)slot;
+    const Pyramid *p = ctx;
+    const JobData *job = p->job;
+    const Frame *im = job->im;
+    row += (int)floor(job->clip.y0);
+    edge_visits = 0;
+    uint64_t limit = (UINT64_C(1) << 35) / (unsigned)im->h;
+#ifdef EMIPDF_NO_TILE_INDEX
+    limit *= GRID;
+#endif
+    Byte *dst = im->data + (size_t)row * 3 * im->w;
+    const Byte *stamp_row = job->stamp ? job->stamp + 3 * (size_t)(row % job->ny) * job->nx : NULL;
+    Matrix m = p->root->m;
+    int col_start = (int)floor(job->clip.x0);
+    int col_end = (int)ceil(job->clip.x1);
+    enum { RUN = 32 };
+    int col = col_start;
+    while (col < col_end) {
+        if (edge_visits > limit) return false;
+        Box b = {col, row, col + 1, row + 1};
+        if (!nonempty(intersect(b, job->clip)) || !nonempty(intersect(b, job->path.box))) {
+            ++col;
+            continue;
+        }
+        bool out_clip = false;
+        for (int i = 0; i < job->nclips; ++i)
+            if (!nonempty(intersect(b, job->clips[i].box))) {
+                out_clip = true;
+                break;
+            }
+        if (out_clip) {
+            ++col;
+            continue;
+        }
+        int run_len = col_end - col;
+        if (run_len > RUN) run_len = RUN;
+        if (run_len >= 4 && !outer_boundary(job, (Box){col, row, col + run_len, row + 1})) {
+            if (!outer_hit(job, col + 0.5, row + 0.5)) {
+                col += run_len;
+                continue;
+            }
+            int end = col + run_len;
+            while (end < col_end && edge_visits <= limit) {
+                int step = col_end - end;
+                if (step > RUN) step = RUN;
+                if (step < 4 || outer_boundary(job, (Box){end, row, end + step, row + 1})) break;
+                if (!outer_hit(job, end + 0.5, row + 0.5)) break;
+                end += step;
+            }
+            if (stamp_row) {
+                int x = col;
+                while (x < end) {
+                    int phase = x % job->nx, len = job->nx - phase;
+                    if (len > end - x) len = end - x;
+                    memcpy(dst + 3 * x, stamp_row + 3 * phase, (size_t)len * 3);
+                    x += len;
+                }
+            } else {
+                sample_run(p->root, dst, row, col, end);
+            }
+            col = end;
+            continue;
+        }
+        if (!outer_boundary(job, b)) {
+            if (outer_hit(job, col + 0.5, row + 0.5)) {
+                if (stamp_row) {
+                    int phase = col % job->nx;
+                    memcpy(dst + 3 * col, stamp_row + 3 * phase, 3);
+                } else {
+                    sample_run(p->root, dst, row, col, col + 1);
+                }
+            }
+            ++col;
+            continue;
+        }
+        Texel sum = {0};
+        int hits = 0;
+        for (int sj = 0; sj < 16; ++sj) {
+            double sy = row + (sj + 0.5) * (1.0 / 16.0);
+            if (sy < job->clip.y0 || sy >= job->clip.y1) continue;
+            for (int si = 0; si < 16; ++si) {
+                double sx = col + (si + 0.5) * (1.0 / 16.0);
+                if (!outer_hit(job, sx, sy)) continue;
+                Point pt = map(m, sx, sy);
+                sum += point_plane(p->root->plane, pt.x, pt.y, 0);
+                ++hits;
+            }
+        }
+        if (hits > 0) {
+            Byte *d = dst + 3 * col;
+            double inv = 1.0 / 256.0;
+            double alpha = p->root->plane->alpha ? sum[3] * inv : hits * inv;
+            for (int i = 0; i < 3; ++i) d[i] = channel(sum[i] * inv + (1.0 - alpha) * d[i] / 255.);
+        }
+        ++col;
+    }
+    return true;
+}
+
 static int pyramid_fill(Pool *pool, JobData *job, Library *lib)
 {
-    if (!job->tile->has_child || job->outer_alpha != 1 || !rectilinear_mask(job, false))
+    if (!job->tile->has_child || job->outer_alpha != 1)
         return 0;
     bool aligned = rectilinear_mask(job, true);
+    bool rect_frac = !aligned && rectilinear_mask(job, false);
     Pyramid p = {.job = job, .pool = pool, .space = GRID_LIMIT};
     Matrix w;
     int rows = aligned ? (int)round(job->clip.y1) - (int)round(job->clip.y0)
                        : (int)ceil(job->clip.y1) - (int)floor(job->clip.y0);
     p.pixels = (size_t)rows * (int)ceil(job->clip.x1 - job->clip.x0);
-    if (aligned && job->tile->solid && axial(job->transform) && invert(job->transform, &w)) {
+    if (job->tile->solid && axial(job->transform) && invert(job->transform, &w)) {
         const Tile *t = job->tile;
         int nx = repeat_length(fabs(w.a) * t->dx + fabs(w.c) * t->dy, job->im->w);
         int ny = repeat_length(fabs(w.b) * t->dx + fabs(w.d) * t->dy, job->im->h);
@@ -3457,8 +3690,13 @@ static int pyramid_fill(Pool *pool, JobData *job, Library *lib)
             Plane *q = p.nodes[i].plane;
             if (p.nodes[i].image.v && q->height == q->n) pair_bands(q);
         }
-        bool ok = job->stamp ? parallel(pool, job->ny, sample_row, &p) && parallel(pool, rows, copy_period, job)
-                             : parallel(pool, rows, aligned ? sample_row : fractional_row, &p);
+        bool ok;
+        if (job->stamp) {
+            ok = parallel(pool, job->ny, sample_row, &p) &&
+                 (aligned ? parallel(pool, rows, copy_period, job) : parallel(pool, rows, clipped_row, &p));
+        } else {
+            ok = parallel(pool, rows, aligned ? sample_row : (rect_frac ? fractional_row : clipped_row), &p);
+        }
         result = ok ? 1 : -1;
     }
     job->stamp = NULL;
@@ -5426,6 +5664,7 @@ static bool draw_tile(Pool *pool, Frame *im, const Placed *op, BlendPixel *layer
                 reset(&lib.arena);
                 return true;
             }
+            index_region(&lib.arena, &job.clips[job.nclips]);
             job.clip = intersect(job.clip, job.clips[job.nclips].box);
             ++job.nclips;
         }

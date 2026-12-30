@@ -7,6 +7,8 @@
 #include "gradient.h"
 #if defined(__aarch64__) && !defined(EMIPDF_SCALAR)
 #include <arm_neon.h>
+#elif defined(__AVX2__) && !defined(EMIPDF_SCALAR)
+#include <immintrin.h>
 #endif
 #include <limits.h>
 #include <string.h>
@@ -3668,20 +3670,32 @@ int blend_run(File *file, Frame *im, const Placed *ops, int count)
 // of what is blended. So such a tree is blended at single points, and only finished points of the page are averaged.
 // Each group has a grid of points of its own, so that a point of the page reads one of them for each placement and is
 // not followed down to the marks. Groups that are large on the page have none and are followed where they are seen.
-enum { STEPS = 24, PATCH = 8, ALONG = 256, SMALLEST = 512, LARGEST = 4096, MARKS = 1024, DENSEST = 24576 };
-// Bound both the work per pixel and the total work for a placement.
-enum { LEAST = 8, READS = 4096 };
+enum { GRID_TILE = 256, STEPS = 40, PATCH = 8, ALONG = 384, SMALLEST = 512, LARGEST = 4096, MARKS = 1024, DENSEST = 40960 };
+enum { LEAST = 8, READS = 10240 };
 
 // Colours at points of a line
 typedef struct {
     float r[ALONG], g[ALONG], b[ALONG], a[ALONG];
 } Row;
 
-// Premultiplied colours at the points of a square, in blocks of 8 x 16
+// Coarse 16x16 block summary with 2D prefix sums for O(1) per-patch region queries:
+// empty pruning, uniform constant collapse, and exact opaque occlusion culling.
+typedef struct {
+    int blocks;           // side >> 4
+    uint32_t *val;        // blocks * blocks: first texel in each 16x16 block
+    uint32_t *non_zero;   // (blocks + 1) * (blocks + 1) 2D prefix sum
+    uint32_t *non_unif;   // (blocks + 1) * (blocks + 1) 2D prefix sum
+    uint32_t *non_opaque; // (blocks + 1) * (blocks + 1) 2D prefix sum
+    uint32_t *h_diff;     // (blocks + 1) * (blocks + 1) 2D prefix sum
+    uint32_t *v_diff;     // (blocks + 1) * (blocks + 1) 2D prefix sum
+} GridSummary;
+
+// Premultiplied colours at the points of a square, in 4 x 4 cache-line blocks
 typedef struct {
     int side;
     uint32_t *points;
     int nx, ny;    // repeats of this grid across the unit square
+    GridSummary *summary;
 } Grid;
 typedef struct Member Member;
 typedef struct Placing {
@@ -3703,7 +3717,9 @@ struct Member {
     double reads;       // for one point of it
     double sides;       // of all marks in it, each time they come
     int side;           // of its grids
-    Grid grid;          // of a group. It has no points if they are followed where they are seen.
+    int uses;           // remaining consumers of this member's cached grid/marks
+    bool will_cache;    // whether this member builds a cached fine grid
+    Grid grid;          // cached grid (side == 0 if traversed live)
 };
 
 // All equal-sized patches use the same lines of samples and pixel boundaries.
@@ -3714,11 +3730,15 @@ typedef struct {
 } SampleLine;
 
 typedef struct {
-    const Member *form;
-    Grid grid;
     SampleLine *lines;
     int count, samples;
     Point step, delta;
+} SampleBucket;
+
+typedef struct {
+    const Member *form;
+    Grid grid;
+    SampleBucket bucket;
     const Pixel *pixels;  // of a mark
     Frame *im;
     Byte *second;
@@ -3787,7 +3807,7 @@ static void read_grid(const Grid *g, Matrix unit, Point p, Point d, int from, in
     uint32_t v[ALONG];
     for (int i = 0; i < n; ++i) {
         const uint32_t x = (x0 + (uint32_t)i * dx) >> down, y = (y0 + (uint32_t)i * dy) >> down;
-        v[i] = ((y >> 4) << (bits - 3) | x >> 3) << 7 | (y & 15) << 3 | (x & 7);
+        v[i] = (((y >> 2) << (bits - 2) | (x >> 2)) << 4) | ((y & 3) << 2) | (x & 3);
     }
     for (int i = 0; i < n; ++i) v[i] = g->points[v[i]];
     float *restrict r = out->r + from, *restrict gr = out->g + from, *restrict b = out->b + from, *restrict a = out->a + from;
@@ -3916,13 +3936,19 @@ static void attenuate(Row *row, int from, int to, float k, const float *veil)
     }
 }
 
+static inline void clear_row_range(Row *row, int from, int to)
+{
+    if (from >= to) return;
+    const size_t bytes = (size_t)(to - from) * sizeof(float);
+    memset(row->r + from, 0, bytes);
+    memset(row->g + from, 0, bytes);
+    memset(row->b + from, 0, bytes);
+    memset(row->a + from, 0, bytes);
+}
+
 static void clear_row(Row *row, int n)
 {
-    const size_t bytes = (size_t)n * sizeof(float);
-    memset(row->r, 0, bytes);
-    memset(row->g, 0, bytes);
-    memset(row->b, 0, bytes);
-    memset(row->a, 0, bytes);
+    clear_row_range(row, 0, n);
 }
 
 // The colours of a form at n points of a line
@@ -3982,36 +4008,6 @@ static void follow(const Member *form, Point p, Point d, int n, Row *out)
 
 static inline uint32_t to_byte(float v, float f) { return (uint32_t)lesser(255, v * 255 + f); }
 
-static bool grid_cell(void *ctx, int job, int slot)
-{
-    (void)slot;
-    const Pointwise *t = ctx;
-    const int side = t->grid.side, x0 = job % t->across * ALONG, y0 = job / t->across * ALONG;
-    const int n = side - x0 < ALONG ? side - x0 : ALONG;
-    Row row;
-    for (int y = y0; y < y0 + ALONG && y < side; ++y) {
-        if (t->pixels) for (int i = 0; i < n; ++i) {
-            const Pixel p = t->pixels[(size_t)y * side + x0 + i];
-            row.r[i] = p.r, row.g[i] = p.g, row.b[i] = p.b, row.a[i] = p.a;
-        } else {
-            const Matrix m = t->form->back;
-            follow(t->form, map(m, (x0 + .5) / side, (y + .5) / side), (Point){m.a / side, m.b / side}, n, &row);
-        }
-        // What is rounded to a byte goes up as often as down, so that the mean stays the same.
-        double u = x0 * .7548776662466927 + y * .5698402909980532;
-        u -= floor(u);
-        for (int i = 0; i < n; ++i) {
-            const float f = (float)u;
-            const uint32_t x = (uint32_t)(x0 + i), v = (uint32_t)y, block = (v >> 4) * ((uint32_t)side >> 3) + (x >> 3);
-            t->grid.points[block << 7 | (v & 15) << 3 | (x & 7)] = to_byte(row.r[i], f) | to_byte(row.g[i], f) << 8 |
-                                                                  to_byte(row.b[i], f) << 16 | to_byte(row.a[i], f) << 24;
-            u += .7548776662466927;
-            u -= u >= 1;
-        }
-    }
-    return true;
-}
-
 static inline void put(Byte *q, Pixel p)
 {
     const float w = (1 - p.a) / 255;
@@ -4047,6 +4043,31 @@ static inline Pixel segment(const Row *v, int from, int n)
         sum = vaddq_f32(sum, vcombine_f32(vget_high_f32(z), vget_high_f32(w)));
     }
     return (Pixel){sum[0], sum[1], sum[2], sum[3]};
+#elif defined(__AVX2__) && !defined(EMIPDF_SCALAR)
+    __m256 sr = _mm256_setzero_ps(), sg = _mm256_setzero_ps();
+    __m256 sb = _mm256_setzero_ps(), sa = _mm256_setzero_ps();
+    int i = from;
+    const int end = from + n;
+    for (; i + 8 <= end; i += 8) {
+        sr = _mm256_add_ps(sr, _mm256_loadu_ps(v->r + i));
+        sg = _mm256_add_ps(sg, _mm256_loadu_ps(v->g + i));
+        sb = _mm256_add_ps(sb, _mm256_loadu_ps(v->b + i));
+        sa = _mm256_add_ps(sa, _mm256_loadu_ps(v->a + i));
+    }
+    const __m128 hr = _mm_add_ps(_mm256_castps256_ps128(sr), _mm256_extractf128_ps(sr, 1));
+    const __m128 hg = _mm_add_ps(_mm256_castps256_ps128(sg), _mm256_extractf128_ps(sg, 1));
+    const __m128 hb = _mm_add_ps(_mm256_castps256_ps128(sb), _mm256_extractf128_ps(sb, 1));
+    const __m128 ha = _mm_add_ps(_mm256_castps256_ps128(sa), _mm256_extractf128_ps(sa, 1));
+    const __m128 t0 = _mm_unpacklo_ps(hr, hg), t1 = _mm_unpacklo_ps(hb, ha);
+    const __m128 t2 = _mm_unpackhi_ps(hr, hg), t3 = _mm_unpackhi_ps(hb, ha);
+    const __m128 c0 = _mm_movelh_ps(t0, t1), c1 = _mm_movehl_ps(t1, t0);
+    const __m128 c2 = _mm_movelh_ps(t2, t3), c3 = _mm_movehl_ps(t3, t2);
+    const __m128 tot = _mm_add_ps(_mm_add_ps(c0, c1), _mm_add_ps(c2, c3));
+    float res[4];
+    _mm_storeu_ps(res, tot);
+    Pixel sum = {res[0], res[1], res[2], res[3]};
+    for (; i < end; ++i) sum = add(sum, (Pixel){v->r[i], v->g[i], v->b[i], v->a[i]});
+    return sum;
 #else
     Pixel s[8] = {{0}}, sum = {0};
     int i = from;
@@ -4064,43 +4085,44 @@ static inline Pixel segment(const Row *v, int from, int n)
 static inline int floor_div(int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
 static inline int ceil_div(int a, int b) { return a >= 0 ? (a + b - 1) / b : -((-a) / b); }
 
-// Coprime strides distribute sample positions along each axis.
-// Use the largest lattice within the selected sampling budget.
 static void lattice_pq(int steps, int *p, int *q)
 {
-    if (steps >= 24) { *p = 21; *q = 13; }
-    else if (steps >= 22) { *p = 19; *q = 11; }
+    if (steps >= 48) { *p = 41; *q = 25; }
+    else if (steps >= 40) { *p = 34; *q = 21; }
+    else if (steps >= 34) { *p = 29; *q = 18; }
+    else if (steps >= 30) { *p = 25; *q = 16; }
+    else if (steps >= 27) { *p = 23; *q = 14; }
+    else if (steps >= 24) { *p = 21; *q = 13; }
     else if (steps >= 20) { *p = 17; *q = 10; }
-    else if (steps >= 18) { *p = 16; *q = 9; }
     else if (steps >= 16) { *p = 14; *q = 9; }
-    else if (steps >= 14) { *p = 12; *q = 7; }
     else if (steps >= 12) { *p = 11; *q = 5; }
     else if (steps >= 10) { *p = 8; *q = 5; }
     else { *p = 7; *q = 4; }
 }
 
-// A line inside a patch crosses each vertical and horizontal boundary at most once.
 static bool sample_lines(Atlas *a, Pointwise *t)
 {
     int lp, lq;
     lattice_pq(t->steps, &lp, &lq);
+    SampleBucket *b = &t->bucket;
     const int parts = lp * lp + lq * lq, all = PATCH * parts;
     const int low = -lq * PATCH, high = lp * PATCH;
-    t->lines = take(&a->arena, (size_t)(high - low + 1), sizeof *t->lines);
-    if (!t->lines) return false;
-    t->samples = parts;
+    b->lines = take(&a->arena, (size_t)(high - low + 1), sizeof *b->lines);
+    if (!b->lines) return false;
+    b->count = 0;
+    b->samples = parts;
     const double part = 1. / parts;
     const Point step = {lp * part, lq * part};
     const Matrix m = t->to_form;
-    t->step = step;
-    t->delta = (Point){m.a * step.x + m.c * step.y, m.b * step.x + m.d * step.y};
+    b->step = step;
+    b->delta = (Point){m.a * step.x + m.c * step.y, m.b * step.x + m.d * step.y};
     for (int line = low; line <= high; ++line) {
         const int s1 = ceil_div(lq * line, lp), s2 = ceil_div(-lp * line, lq);
         const int start = s1 > s2 ? s1 : s2;
         const int e1 = floor_div(all - 1 + lq * line, lp), e2 = floor_div(all - 1 - lp * line, lq);
         const int end = (e1 < e2 ? e1 : e2) + 1;
         if (start >= end) continue;
-        SampleLine *r = t->lines + t->count++;
+        SampleLine *r = b->lines + b->count++;
         if (end - start > ALONG) return false;
         r->x = (lp * start - lq * line + .5) * part;
         r->y = (lq * start + lp * line + .5) * part;
@@ -4112,25 +4134,51 @@ static bool sample_lines(Atlas *a, Pointwise *t)
             const int nx = i + (parts * (column + 1) - x + lp - 1) / lp;
             const int ny = i + (parts * (down + 1) - y + lq - 1) / lq;
             if (r->count >= 2 * PATCH || (unsigned)column >= PATCH || (unsigned)down >= PATCH) return false;
-            i = nx < ny ? nx : ny;
+            const int next = nx < ny ? nx : ny;
+            const int seg_end = next < end ? next : end;
+            i = next;
             r->pixel[r->count].x = (uint8_t)column;
             r->pixel[r->count].y = (uint8_t)down;
-            r->pixel[r->count++].end = (uint16_t)((i < end ? i : end) - start);
+            r->pixel[r->count++].end = (uint16_t)(seg_end - start);
         }
     }
     return true;
 }
 
-// Check whole patches against transformed boxes once. Retain the
-// per-line clip at boundaries. Fall back for deep or crowded trees.
-enum { TILE_OPS = 16, TILE_DEPTH = 6 };
+// Check whole patches against transformed boxes once, simplify single-child
+// chains, prune guaranteed empty/occluded regions, fold consecutive constant
+// siblings, and precompute per-patch mask/grid transforms for fused SIMD lines.
+enum { TILE_OPS = 32, TILE_DEPTH = 8 };
+enum { OP_GROUP = 0, OP_GRID = 1, OP_CONST = 2 };
+enum { MASK_NONE = 0, MASK_RADIAL_QUAD = 1, MASK_RADIAL_EXACT = 2, MASK_GENERAL = 3 };
+
 typedef struct {
     const Placing *e;
-    Point step;
+    const Member *child;
+    const Grid *grid;
+    const Soft *mask_src;
+    Matrix from_root;       // root-form -> child's form (for edge clip)
+    Matrix clip_from_root;  // root-form -> parent's form (for cut clip)
+    Matrix mask_from_root;  // root-form -> mask owner's form (for MASK_GENERAL)
+    Matrix to_unit;         // root-form -> child's unit square (for OP_GRID)
+    Matrix to_grad;         // root-form -> normalized radial gradient (px, py)
+    Point step;             // root_d mapped by from_root
+    Point clip_step;        // root_d mapped by clip_from_root
+    Point mask_step;        // root_d mapped by mask_from_root
     GridStep stride;
+    float gdx, gdy;
+    float gbias, ggain;
+    unsigned ghalf_power;
+    int quad_chunk;
+    float alpha;
+    Blend mode;
+    Pixel const_rgba;       // premultiplied float RGBA for OP_CONST (unscaled by alpha)
     int next;
-    bool cut, edge;
+    uint8_t kind;
+    uint8_t mask_kind;
+    bool cut, edge, opaque;
 } TileOp;
+
 typedef struct {
     TileOp op[TILE_OPS];
     int count, visits;
@@ -4151,11 +4199,109 @@ static Box sample_bounds(Matrix m, Box b)
     return (Box){v.x0 - dx, v.y0 - dy, v.x1 + dx, v.y1 + dy};
 }
 
-static bool classify_tile(TilePlan *out, const Member *form, Box b, Point d, int depth)
+static inline uint32_t prefix_rect(const uint32_t *p, int S, int x0, int y0, int x1, int y1)
+{
+    return p[(size_t)(y1 + 1) * (size_t)S + (size_t)(x1 + 1)]
+         - p[(size_t)y0 * (size_t)S + (size_t)(x1 + 1)]
+         - p[(size_t)(y1 + 1) * (size_t)S + (size_t)x0]
+         + p[(size_t)y0 * (size_t)S + (size_t)x0];
+}
+
+// Returns 0 = mixed, 1 = guaranteed all transparent, 2 = guaranteed uniform color *val.
+// Sets *opaque = true iff every texel in the queried region has alpha == 255.
+static int grid_region_info(const Grid *g, Matrix unit, Box below, Box child_box, uint32_t *val, bool *opaque)
+{
+    *opaque = false;
+    const GridSummary *sm = g->summary;
+    if (!sm) return 0;
+    const Box clipped = intersect(below, child_box);
+    if (!nonempty(clipped)) return 1;
+    const Box ub = sample_bounds(unit, clipped);
+    const int B = sm->blocks, S = B + 1;
+    const double pad = 2.0 / g->side;
+    int bx0, bx1, by0, by1;
+    if (g->nx == 1) {
+        bx0 = (int)floor((ub.x0 - pad) * B);
+        bx1 = (int)floor((ub.x1 + pad) * B);
+        if (bx0 < 0) bx0 = 0;
+        if (bx0 >= B) bx0 = B - 1;
+        if (bx1 < 0) bx1 = 0;
+        if (bx1 >= B) bx1 = B - 1;
+    } else {
+        const double sx0 = ub.x0 * g->nx - pad, sx1 = ub.x1 * g->nx + pad;
+        if (sx1 - sx0 < 1.0 && floor(sx0) == floor(sx1)) {
+            const double f0 = floor(sx0);
+            bx0 = (int)floor((sx0 - f0) * B);
+            bx1 = (int)floor((sx1 - f0) * B);
+            if (bx0 < 0) bx0 = 0;
+            if (bx0 >= B) bx0 = B - 1;
+            if (bx1 < 0) bx1 = 0;
+            if (bx1 >= B) bx1 = B - 1;
+        } else { bx0 = 0; bx1 = B - 1; }
+    }
+    if (g->ny == 1) {
+        by0 = (int)floor((ub.y0 - pad) * B);
+        by1 = (int)floor((ub.y1 + pad) * B);
+        if (by0 < 0) by0 = 0;
+        if (by0 >= B) by0 = B - 1;
+        if (by1 < 0) by1 = 0;
+        if (by1 >= B) by1 = B - 1;
+    } else {
+        const double sy0 = ub.y0 * g->ny - pad, sy1 = ub.y1 * g->ny + pad;
+        if (sy1 - sy0 < 1.0 && floor(sy0) == floor(sy1)) {
+            const double f0 = floor(sy0);
+            by0 = (int)floor((sy0 - f0) * B);
+            by1 = (int)floor((sy1 - f0) * B);
+            if (by0 < 0) by0 = 0;
+            if (by0 >= B) by0 = B - 1;
+            if (by1 < 0) by1 = 0;
+            if (by1 >= B) by1 = B - 1;
+        } else { by0 = 0; by1 = B - 1; }
+    }
+    if (prefix_rect(sm->non_zero, S, bx0, by0, bx1, by1) == 0) return 1;
+    *opaque = (prefix_rect(sm->non_opaque, S, bx0, by0, bx1, by1) == 0);
+    if (prefix_rect(sm->non_unif, S, bx0, by0, bx1, by1) == 0 &&
+        (bx0 == bx1 || prefix_rect(sm->h_diff, S, bx0 + 1, by0, bx1, by1) == 0) &&
+        (by0 == by1 || prefix_rect(sm->v_diff, S, bx0, by0 + 1, bx1, by1) == 0)) {
+        *val = sm->val[(size_t)by0 * (size_t)B + (size_t)bx0];
+        return 2;
+    }
+    return 0;
+}
+
+static inline Pixel unpack_px(uint32_t px)
+{
+    return (Pixel){(float)(int)(px & 255) * (1.f / 255.f),
+                   (float)(int)((px >> 8) & 255) * (1.f / 255.f),
+                   (float)(int)((px >> 16) & 255) * (1.f / 255.f),
+                   (float)(int)(px >> 24) * (1.f / 255.f)};
+}
+
+static inline float eval_radial_r(float r, float bias, float gain, unsigned hp)
+{
+    float f = sqrtf(r < 1.f ? r : 1.f);
+    if (hp == 3) return bias + gain * (sqrtf(f) * f);
+    float res = (hp & 1u) ? sqrtf(f) : 1.f;
+    for (unsigned n = hp >> 1; n; n >>= 1) {
+        if (n & 1u) res *= f;
+        f *= f;
+    }
+    return bias + gain * res;
+}
+
+static inline float eval_radial_norm(float px, float py, float bias, float gain, unsigned hp)
+{
+    return eval_radial_r(px * px + py * py, bias, gain, hp);
+}
+
+static bool classify_tile(TilePlan *out, const Member *form, Matrix from_root, Box root_bounds, Box b, Point root_d,
+                          Point d, int depth)
 {
     if (depth >= TILE_DEPTH) return false;
+    const int group_start = out->count;
+    int prev_sib = -1;
     for (const Placing *e = form->first; e; e = e->next) {
-        if (++out->visits > 64) return false;
+        if (++out->visits > 128) return false;
         const bool cut = e->clipped && !contains(e->clip, b);
         if (cut && !nonempty(intersect(e->clip, b))) continue;
         const Member *child = e->child;
@@ -4165,55 +4311,942 @@ static bool classify_tile(TilePlan *out, const Member *form, Box b, Point d, int
         if (!safe_box(below)) return false;
         const bool edge = !contains(child->form->box, below);
         if (edge && !nonempty(intersect(child->form->box, below))) continue;
+
+        float alpha = (float)e->draw->ink.alpha;
+        uint8_t mask_kind = MASK_NONE;
+        Matrix to_grad = IDENTITY;
+        float gdx = 0, gdy = 0, gbias = 0, ggain = 0;
+        unsigned ghalf_power = 0;
+        int quad_chunk = 0;
+        if (e->mask.enabled) {
+            const Soft *s = &e->mask;
+            const Box mbox = sample_bounds(s->space, b);
+            if (s->half_power && safe_box(mbox) && contains(s->box, mbox)) {
+                const double inv_dr = 1.0 / s->gradient.dr;
+                const Matrix gm = concat(s->inverse, from_root);
+                to_grad = (Matrix){
+                    gm.a * inv_dr, gm.b * inv_dr, gm.c * inv_dr, gm.d * inv_dr,
+                    (gm.e - s->gradient.start.x) * inv_dr, (gm.f - s->gradient.start.y) * inv_dr
+                };
+                if (!matrix_ok(to_grad)) {
+                    mask_kind = MASK_GENERAL;
+                } else {
+                    const Box gb = sample_bounds(to_grad, root_bounds);
+                    const double mx = (gb.x0 <= 0 && gb.x1 >= 0) ? 0 : fmin(fabs(gb.x0), fabs(gb.x1));
+                    const double my = (gb.y0 <= 0 && gb.y1 >= 0) ? 0 : fmin(fabs(gb.y0), fabs(gb.y1));
+                    const double r_min = mx * mx + my * my;
+                    const double hx = fmax(fabs(gb.x0), fabs(gb.x1)), hy = fmax(fabs(gb.y0), fabs(gb.y1));
+                    const double r_max = hx * hx + hy * hy;
+                    if (r_min >= 1.0) {
+                        alpha *= (float)(s->bias + s->gain);
+                        mask_kind = MASK_NONE;
+                    } else {
+                        const float v_lo = eval_radial_r((float)r_min, (float)s->bias, (float)s->gain, s->half_power);
+                        const float v_hi = eval_radial_r((float)r_max, (float)s->bias, (float)s->gain, s->half_power);
+                        if (fabsf(v_hi - v_lo) <= 2e-4f) {
+                            alpha *= 0.5f * (v_lo + v_hi);
+                            mask_kind = MASK_NONE;
+                        } else {
+                            gdx = (float)(to_grad.a * root_d.x + to_grad.c * root_d.y);
+                            gdy = (float)(to_grad.b * root_d.x + to_grad.d * root_d.y);
+                            gbias = (float)s->bias;
+                            ggain = (float)s->gain;
+                            ghalf_power = s->half_power;
+                            mask_kind = MASK_RADIAL_EXACT;
+                            if (r_max <= 1.0) {
+                                if (ghalf_power == 4) {
+                                    mask_kind = MASK_RADIAL_QUAD;
+                                    quad_chunk = ALONG;
+                                } else if (r_min > 0.0) {
+                                    const double p = 0.5 * ghalf_power;
+                                    const double u_min = sqrt(r_min);
+                                    const double ds = hypot((double)gdx, (double)gdy);
+                                    const double c3 = 0.00802 * fabs(p * (p - 2.0)) * (3.0 + fabs(p - 4.0)) * fabs(s->gain);
+                                    const double s3 = (p < 3.0) ? pow(u_min, p - 3.0) : 1.0;
+                                    const double k3 = c3 * s3 * ds * ds * ds;
+                                    static const int chunks[] = {ALONG, 128, 64, 32, 16};
+                                    for (size_t ci = 0; ci < sizeof chunks / sizeof *chunks; ++ci) {
+                                        const double len = chunks[ci];
+                                        if (k3 * len * len * len <= 2e-5) {
+                                            mask_kind = MASK_RADIAL_QUAD;
+                                            quad_chunk = chunks[ci];
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                mask_kind = MASK_GENERAL;
+            }
+        }
+        if (alpha == 0.f && mask_kind == MASK_NONE) continue;
+
+        uint8_t op_kind = OP_GROUP;
+        uint32_t const_px = 0;
+        bool is_opaque = false;
+        const Grid *use_g = child->grid.side ? &child->grid : NULL;
+        if (use_g) {
+            const int rk = grid_region_info(use_g, child->unit, below, child->form->box, &const_px, &is_opaque);
+            if (rk == 1) continue;
+            op_kind = (rk == 2) ? OP_CONST : OP_GRID;
+        }
+
+        const Blend mode = e->draw->ink.mode;
+        const bool unclipped = !cut && !edge && mask_kind == MASK_NONE;
+
+        // Exact opaque occlusion culling: an unclipped Normal opaque layer completely hides
+        // every earlier sibling in this group.
+        if (op_kind != OP_GROUP && is_opaque && unclipped && mode == NORMAL && alpha == 1.f) {
+            out->count = group_start;
+            prev_sib = -1;
+        }
+
+        // Exact constant folding: merge consecutive unclipped constant siblings once per patch.
+        if (op_kind == OP_CONST && unclipped && prev_sib >= group_start &&
+            out->op[prev_sib].kind == OP_CONST && !out->op[prev_sib].cut && !out->op[prev_sib].edge &&
+            out->op[prev_sib].mask_kind == MASK_NONE) {
+            TileOp *prev = out->op + prev_sib;
+            const Pixel dst = times(prev->const_rgba, prev->alpha);
+            const Pixel src = times(unpack_px(const_px), alpha);
+            prev->const_rgba = over(dst, src, mode);
+            prev->alpha = 1.f;
+            prev->opaque = (prev->const_rgba.a >= 1.f - 1e-6f);
+            continue;
+        }
+
         if (out->count >= TILE_OPS) return false;
-        TileOp *op = out->op + out->count++;
-        op->e = e;
-        op->cut = cut;
-        op->edge = edge;
-        op->step = (Point){m.a * d.x + m.c * d.y, m.b * d.x + m.d * d.y};
-        if (child->grid.side) op->stride = grid_step(&child->grid, child->unit, op->step);
-        if (!child->grid.side && !classify_tile(out, child, below, op->step, depth + 1)) return false;
-        op->next = out->count;
+        const int self_idx = out->count++;
+        const Matrix child_from_root = concat(m, from_root);
+        const Point child_step = {child_from_root.a * root_d.x + child_from_root.c * root_d.y,
+                                  child_from_root.b * root_d.x + child_from_root.d * root_d.y};
+        TileOp *op = out->op + self_idx;
+        *op = (TileOp){
+            .e = e,
+            .child = child,
+            .grid = use_g,
+            .mask_src = &e->mask,
+            .from_root = child_from_root,
+            .clip_from_root = from_root,
+            .mask_from_root = from_root,
+            .to_grad = to_grad,
+            .step = child_step,
+            .clip_step = d,
+            .mask_step = d,
+            .gdx = gdx,
+            .gdy = gdy,
+            .gbias = gbias,
+            .ggain = ggain,
+            .ghalf_power = ghalf_power,
+            .quad_chunk = quad_chunk,
+            .alpha = alpha,
+            .mode = mode,
+            .const_rgba = op_kind == OP_CONST ? unpack_px(const_px) : (Pixel){0},
+            .kind = op_kind,
+            .mask_kind = mask_kind,
+            .cut = cut,
+            .edge = edge,
+            .opaque = is_opaque && unclipped && alpha == 1.f,
+        };
+        if (op_kind == OP_GRID) {
+            op->to_unit = concat(child->unit, child_from_root);
+            op->stride = grid_step(use_g, op->to_unit, root_d);
+        } else if (op_kind == OP_GROUP) {
+            if (!classify_tile(out, child, child_from_root, root_bounds, below, root_d, child_step, depth + 1))
+                return false;
+            const int end_idx = out->count;
+            if (end_idx == self_idx + 1) {
+                out->count = self_idx;
+                continue;
+            }
+            TileOp *first_ch = out->op + self_idx + 1;
+            if (first_ch->next == end_idx && !cut && !edge &&
+                (mask_kind == MASK_NONE || first_ch->mask_kind == MASK_NONE)) {
+                first_ch->alpha *= alpha;
+                first_ch->mode = mode;
+                first_ch->opaque = first_ch->opaque && (mask_kind == MASK_NONE) && alpha == 1.f;
+                if (mask_kind != MASK_NONE) {
+                    first_ch->mask_kind = mask_kind;
+                    first_ch->mask_src = &e->mask;
+                    first_ch->mask_from_root = from_root;
+                    first_ch->mask_step = d;
+                    first_ch->to_grad = to_grad;
+                    first_ch->gdx = gdx;
+                    first_ch->gdy = gdy;
+                    first_ch->gbias = gbias;
+                    first_ch->ggain = ggain;
+                    first_ch->ghalf_power = ghalf_power;
+                    first_ch->quad_chunk = quad_chunk;
+                }
+                const int shifted = end_idx - (self_idx + 1);
+                memmove(out->op + self_idx, out->op + self_idx + 1, (size_t)shifted * sizeof *op);
+                out->count = end_idx - 1;
+                for (int j = self_idx; j < out->count; ++j) out->op[j].next -= 1;
+
+                // Post-collapse occlusion or constant-fold into previous sibling!
+                TileOp *cur = out->op + self_idx;
+                const bool cur_unclipped = !cur->cut && !cur->edge && cur->mask_kind == MASK_NONE;
+                if (cur->kind != OP_GROUP && cur->opaque && cur_unclipped && cur->mode == NORMAL &&
+                    self_idx > group_start) {
+                    out->op[group_start] = *cur;
+                    out->op[group_start].next = group_start + 1;
+                    out->count = group_start + 1;
+                    prev_sib = group_start;
+                    continue;
+                }
+                if (cur->kind == OP_CONST && cur_unclipped && prev_sib >= group_start &&
+                    out->op[prev_sib].kind == OP_CONST && !out->op[prev_sib].cut && !out->op[prev_sib].edge &&
+                    out->op[prev_sib].mask_kind == MASK_NONE) {
+                    TileOp *prev = out->op + prev_sib;
+                    const Pixel dst = times(prev->const_rgba, prev->alpha);
+                    const Pixel src = times(cur->const_rgba, cur->alpha);
+                    prev->const_rgba = over(dst, src, cur->mode);
+                    prev->alpha = 1.f;
+                    prev->opaque = (prev->const_rgba.a >= 1.f - 1e-6f);
+                    out->count = self_idx;
+                    continue;
+                }
+                prev_sib = self_idx;
+                continue;
+            }
+        }
+        out->op[self_idx].next = out->count;
+        prev_sib = self_idx;
     }
     return true;
 }
 
-static void tile_line(const TileOp *v, int first, int last, Point p, Point d, int n, Row *out)
+static void fill_radial_mask(const TileOp *op, Point root_p, int from, int to, float scale, float *restrict out)
 {
+    const Point c = map(op->to_grad, root_p.x, root_p.y);
+    const float x = (float)c.x, y = (float)c.y, dx = op->gdx, dy = op->gdy;
+    const float bias = op->gbias * scale, gain = op->ggain * scale;
+    const unsigned hp = op->ghalf_power;
+    if (op->mask_kind == MASK_RADIAL_QUAD) {
+        const int chunk = op->quad_chunk;
+        for (int i0 = from; i0 < to; i0 += chunk) {
+            const int i1 = i0 + chunk < to ? i0 + chunk : to;
+            const int len = i1 - i0;
+            if (len <= 3) {
+                for (int i = i0; i < i1; ++i)
+                    out[i] = eval_radial_norm(x + (float)i * dx, y + (float)i * dy, bias, gain, hp);
+                continue;
+            }
+            const int im = i0 + (len >> 1), i2 = i1 - 1;
+            const float f0 = eval_radial_norm(x + (float)i0 * dx, y + (float)i0 * dy, bias, gain, hp);
+            const float f1 = eval_radial_norm(x + (float)im * dx, y + (float)im * dy, bias, gain, hp);
+            const float f2 = eval_radial_norm(x + (float)i2 * dx, y + (float)i2 * dy, bias, gain, hp);
+            const float h1 = (float)(im - i0), h2 = (float)(i2 - im), h12 = (float)(i2 - i0);
+            const float d01 = (f1 - f0) / h1, d12 = (f2 - f1) / h2;
+            const float c2 = (d12 - d01) / h12, c1 = d01 - c2 * h1, c0 = f0;
+            int j = 0;
+#if defined(__AVX2__) && !defined(EMIPDF_SCALAR)
+            const __m256 vc0 = _mm256_set1_ps(c0), vc1 = _mm256_set1_ps(c1), vc2 = _mm256_set1_ps(c2);
+            const __m256 v8 = _mm256_set1_ps(8.f);
+            __m256 vj = _mm256_setr_ps(0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f);
+            for (; j + 8 <= len; j += 8) {
+                const __m256 vm = _mm256_add_ps(vc0, _mm256_mul_ps(vj, _mm256_add_ps(vc1, _mm256_mul_ps(vj, vc2))));
+                _mm256_storeu_ps(out + i0 + j, vm);
+                vj = _mm256_add_ps(vj, v8);
+            }
+#elif defined(__aarch64__) && !defined(EMIPDF_SCALAR)
+            const float32x4_t vc0 = vdupq_n_f32(c0), vc1 = vdupq_n_f32(c1), vc2 = vdupq_n_f32(c2);
+            const float32x4_t v4 = vdupq_n_f32(4.f);
+            float32x4_t vj = {0.f, 1.f, 2.f, 3.f};
+            for (; j + 4 <= len; j += 4) {
+                const float32x4_t vm = vaddq_f32(vc0, vmulq_f32(vj, vaddq_f32(vc1, vmulq_f32(vj, vc2))));
+                vst1q_f32(out + i0 + j, vm);
+                vj = vaddq_f32(vj, v4);
+            }
+#endif
+            for (; j < len; ++j) {
+                const float fj = (float)j;
+                out[i0 + j] = c0 + fj * (c1 + fj * c2);
+            }
+        }
+        return;
+    }
+    int i = from;
+#if defined(__AVX2__) && !defined(EMIPDF_SCALAR)
+    if (hp == 3) {
+        const __m256 vx = _mm256_set1_ps(x), vy = _mm256_set1_ps(y);
+        const __m256 vdx = _mm256_set1_ps(dx), vdy = _mm256_set1_ps(dy);
+        const __m256 vbias = _mm256_set1_ps(bias), vgain = _mm256_set1_ps(gain);
+        const __m256 vone = _mm256_set1_ps(1.f), v8 = _mm256_set1_ps(8.f);
+        __m256 vi = _mm256_add_ps(_mm256_set1_ps((float)i), _mm256_setr_ps(0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f));
+        for (; i + 8 <= to; i += 8) {
+            const __m256 px = _mm256_add_ps(vx, _mm256_mul_ps(vi, vdx));
+            const __m256 py = _mm256_add_ps(vy, _mm256_mul_ps(vi, vdy));
+            const __m256 r = _mm256_add_ps(_mm256_mul_ps(px, px), _mm256_mul_ps(py, py));
+            const __m256 f = _mm256_sqrt_ps(_mm256_min_ps(r, vone));
+            const __m256 vm = _mm256_add_ps(vbias, _mm256_mul_ps(vgain, _mm256_mul_ps(_mm256_sqrt_ps(f), f)));
+            _mm256_storeu_ps(out + i, vm);
+            vi = _mm256_add_ps(vi, v8);
+        }
+    }
+#elif defined(__aarch64__) && !defined(EMIPDF_SCALAR)
+    if (hp == 3) {
+        const float32x4_t vx = vdupq_n_f32(x), vy = vdupq_n_f32(y);
+        const float32x4_t vdx = vdupq_n_f32(dx), vdy = vdupq_n_f32(dy);
+        const float32x4_t vbias = vdupq_n_f32(bias), vgain = vdupq_n_f32(gain);
+        const float32x4_t vone = vdupq_n_f32(1.f), v4 = vdupq_n_f32(4.f);
+        float32x4_t vi = vaddq_f32(vdupq_n_f32((float)i), (float32x4_t){0.f, 1.f, 2.f, 3.f});
+        for (; i + 4 <= to; i += 4) {
+            const float32x4_t px = vaddq_f32(vx, vmulq_f32(vi, vdx));
+            const float32x4_t py = vaddq_f32(vy, vmulq_f32(vi, vdy));
+            const float32x4_t r = vaddq_f32(vmulq_f32(px, px), vmulq_f32(py, py));
+            const float32x4_t f = vsqrtq_f32(vminq_f32(r, vone));
+            const float32x4_t vm = vaddq_f32(vbias, vmulq_f32(vgain, vmulq_f32(vsqrtq_f32(f), f)));
+            vst1q_f32(out + i, vm);
+            vi = vaddq_f32(vi, v4);
+        }
+    }
+#endif
+    for (; i < to; ++i) out[i] = eval_radial_norm(x + (float)i * dx, y + (float)i * dy, bias, gain, hp);
+}
+
+#if defined(__AVX2__) && !defined(EMIPDF_SCALAR)
+static inline void blend_avx2(__m256 sr, __m256 sg, __m256 sb, __m256 sa,
+                              float *restrict drp, float *restrict dgp, float *restrict dbp, float *restrict dap,
+                              int i, Blend mode)
+{
+    const __m256 vone = _mm256_set1_ps(1.f);
+    __m256 dr = _mm256_loadu_ps(drp + i), dg = _mm256_loadu_ps(dgp + i);
+    __m256 db = _mm256_loadu_ps(dbp + i), da = _mm256_loadu_ps(dap + i);
+    if (mode == DIFFERENCE) {
+        const __m256 vp = _mm256_sub_ps(vone, sa), vq = _mm256_sub_ps(vone, da);
+        const __m256 vsign = _mm256_set1_ps(-0.f);
+        dr = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(sr, vq), _mm256_mul_ps(dr, vp)),
+                           _mm256_andnot_ps(vsign, _mm256_sub_ps(_mm256_mul_ps(sr, da), _mm256_mul_ps(dr, sa))));
+        dg = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(sg, vq), _mm256_mul_ps(dg, vp)),
+                           _mm256_andnot_ps(vsign, _mm256_sub_ps(_mm256_mul_ps(sg, da), _mm256_mul_ps(dg, sa))));
+        db = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(sb, vq), _mm256_mul_ps(db, vp)),
+                           _mm256_andnot_ps(vsign, _mm256_sub_ps(_mm256_mul_ps(sb, da), _mm256_mul_ps(db, sa))));
+        da = _mm256_add_ps(sa, _mm256_mul_ps(da, vp));
+    } else if (mode == MULTIPLY) {
+        const __m256 vp = _mm256_sub_ps(vone, sa), vq = _mm256_sub_ps(vone, da);
+        dr = _mm256_add_ps(_mm256_mul_ps(sr, _mm256_add_ps(vq, dr)), _mm256_mul_ps(dr, vp));
+        dg = _mm256_add_ps(_mm256_mul_ps(sg, _mm256_add_ps(vq, dg)), _mm256_mul_ps(dg, vp));
+        db = _mm256_add_ps(_mm256_mul_ps(sb, _mm256_add_ps(vq, db)), _mm256_mul_ps(db, vp));
+        da = _mm256_add_ps(sa, _mm256_mul_ps(da, vp));
+    } else if (mode == SCREEN) {
+        dr = _mm256_add_ps(dr, _mm256_sub_ps(sr, _mm256_mul_ps(sr, dr)));
+        dg = _mm256_add_ps(dg, _mm256_sub_ps(sg, _mm256_mul_ps(sg, dg)));
+        db = _mm256_add_ps(db, _mm256_sub_ps(sb, _mm256_mul_ps(sb, db)));
+        da = _mm256_add_ps(da, _mm256_sub_ps(sa, _mm256_mul_ps(sa, da)));
+    } else if (mode == NORMAL) {
+        const __m256 vp = _mm256_sub_ps(vone, sa);
+        dr = _mm256_add_ps(sr, _mm256_mul_ps(dr, vp));
+        dg = _mm256_add_ps(sg, _mm256_mul_ps(dg, vp));
+        db = _mm256_add_ps(sb, _mm256_mul_ps(db, vp));
+        da = _mm256_add_ps(sa, _mm256_mul_ps(da, vp));
+    } else {
+        const __m256 vp = _mm256_sub_ps(vone, sa), vq = _mm256_sub_ps(vone, da);
+        const __m256 vmost = _mm256_mul_ps(sa, da);
+        const __m256 vc30 = _mm256_set1_ps(.3f), vc59 = _mm256_set1_ps(.59f), vc11 = _mm256_set1_ps(.11f);
+        const __m256 vlight = _mm256_mul_ps(
+            _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(vc30, sr), _mm256_mul_ps(vc59, sg)), _mm256_mul_ps(vc11, sb)), da);
+        const __m256 vmore = _mm256_sub_ps(vlight, _mm256_mul_ps(
+            _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(vc30, dr), _mm256_mul_ps(vc59, dg)), _mm256_mul_ps(vc11, db)), sa));
+        const __m256 vr = _mm256_add_ps(_mm256_mul_ps(dr, sa), vmore);
+        const __m256 vg = _mm256_add_ps(_mm256_mul_ps(dg, sa), vmore);
+        const __m256 vb = _mm256_add_ps(_mm256_mul_ps(db, sa), vmore);
+        const __m256 vlow = _mm256_min_ps(_mm256_min_ps(vr, vg), vb);
+        const __m256 vhigh = _mm256_max_ps(_mm256_max_ps(vr, vg), vb);
+        const __m256 vzero = _mm256_setzero_ps(), veps = _mm256_set1_ps(1e-20f);
+        const __m256 vup = _mm256_blendv_ps(vone,
+            _mm256_div_ps(vlight, _mm256_add_ps(_mm256_sub_ps(vlight, vlow), veps)),
+            _mm256_cmp_ps(vlow, vzero, _CMP_LT_OQ));
+        const __m256 vdn = _mm256_blendv_ps(vone,
+            _mm256_div_ps(_mm256_sub_ps(vmost, vlight), _mm256_add_ps(_mm256_sub_ps(vhigh, vlight), veps)),
+            _mm256_cmp_ps(vhigh, vmost, _CMP_GT_OQ));
+        const __m256 vboth = _mm256_mul_ps(vup, vdn);
+        dr = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(sr, vq), _mm256_mul_ps(dr, vp)),
+                           _mm256_add_ps(vlight, _mm256_mul_ps(_mm256_sub_ps(vr, vlight), vboth)));
+        dg = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(sg, vq), _mm256_mul_ps(dg, vp)),
+                           _mm256_add_ps(vlight, _mm256_mul_ps(_mm256_sub_ps(vg, vlight), vboth)));
+        db = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(sb, vq), _mm256_mul_ps(db, vp)),
+                           _mm256_add_ps(vlight, _mm256_mul_ps(_mm256_sub_ps(vb, vlight), vboth)));
+        da = _mm256_add_ps(sa, _mm256_mul_ps(da, vp));
+    }
+    _mm256_storeu_ps(drp + i, dr);
+    _mm256_storeu_ps(dgp + i, dg);
+    _mm256_storeu_ps(dbp + i, db);
+    _mm256_storeu_ps(dap + i, da);
+}
+#elif defined(__aarch64__) && !defined(EMIPDF_SCALAR)
+static inline void blend_neon(float32x4_t sr, float32x4_t sg, float32x4_t sb, float32x4_t sa,
+                              float *restrict drp, float *restrict dgp, float *restrict dbp, float *restrict dap,
+                              int i, Blend mode)
+{
+    const float32x4_t vone = vdupq_n_f32(1.f);
+    float32x4_t dr = vld1q_f32(drp + i), dg = vld1q_f32(dgp + i);
+    float32x4_t db = vld1q_f32(dbp + i), da = vld1q_f32(dap + i);
+    if (mode == DIFFERENCE) {
+        const float32x4_t vp = vsubq_f32(vone, sa), vq = vsubq_f32(vone, da);
+        dr = vaddq_f32(vaddq_f32(vmulq_f32(sr, vq), vmulq_f32(dr, vp)),
+                       vabsq_f32(vsubq_f32(vmulq_f32(sr, da), vmulq_f32(dr, sa))));
+        dg = vaddq_f32(vaddq_f32(vmulq_f32(sg, vq), vmulq_f32(dg, vp)),
+                       vabsq_f32(vsubq_f32(vmulq_f32(sg, da), vmulq_f32(dg, sa))));
+        db = vaddq_f32(vaddq_f32(vmulq_f32(sb, vq), vmulq_f32(db, vp)),
+                       vabsq_f32(vsubq_f32(vmulq_f32(sb, da), vmulq_f32(db, sa))));
+        da = vaddq_f32(sa, vmulq_f32(da, vp));
+    } else if (mode == MULTIPLY) {
+        const float32x4_t vp = vsubq_f32(vone, sa), vq = vsubq_f32(vone, da);
+        dr = vaddq_f32(vmulq_f32(sr, vaddq_f32(vq, dr)), vmulq_f32(dr, vp));
+        dg = vaddq_f32(vmulq_f32(sg, vaddq_f32(vq, dg)), vmulq_f32(dg, vp));
+        db = vaddq_f32(vmulq_f32(sb, vaddq_f32(vq, db)), vmulq_f32(db, vp));
+        da = vaddq_f32(sa, vmulq_f32(da, vp));
+    } else if (mode == SCREEN) {
+        dr = vaddq_f32(dr, vsubq_f32(sr, vmulq_f32(sr, dr)));
+        dg = vaddq_f32(dg, vsubq_f32(sg, vmulq_f32(sg, dg)));
+        db = vaddq_f32(db, vsubq_f32(sb, vmulq_f32(sb, db)));
+        da = vaddq_f32(da, vsubq_f32(sa, vmulq_f32(sa, da)));
+    } else if (mode == NORMAL) {
+        const float32x4_t vp = vsubq_f32(vone, sa);
+        dr = vaddq_f32(sr, vmulq_f32(dr, vp));
+        dg = vaddq_f32(sg, vmulq_f32(dg, vp));
+        db = vaddq_f32(sb, vmulq_f32(db, vp));
+        da = vaddq_f32(sa, vmulq_f32(da, vp));
+    } else {
+        const float32x4_t vp = vsubq_f32(vone, sa), vq = vsubq_f32(vone, da);
+        const float32x4_t vmost = vmulq_f32(sa, da);
+        const float32x4_t vc30 = vdupq_n_f32(.3f), vc59 = vdupq_n_f32(.59f), vc11 = vdupq_n_f32(.11f);
+        const float32x4_t vlight = vmulq_f32(
+            vaddq_f32(vaddq_f32(vmulq_f32(vc30, sr), vmulq_f32(vc59, sg)), vmulq_f32(vc11, sb)), da);
+        const float32x4_t vmore = vsubq_f32(vlight, vmulq_f32(
+            vaddq_f32(vaddq_f32(vmulq_f32(vc30, dr), vmulq_f32(vc59, dg)), vmulq_f32(vc11, db)), sa));
+        const float32x4_t vr = vaddq_f32(vmulq_f32(dr, sa), vmore);
+        const float32x4_t vg = vaddq_f32(vmulq_f32(dg, sa), vmore);
+        const float32x4_t vb = vaddq_f32(vmulq_f32(db, sa), vmore);
+        const float32x4_t vlow = vminq_f32(vminq_f32(vr, vg), vb);
+        const float32x4_t vhigh = vmaxq_f32(vmaxq_f32(vr, vg), vb);
+        const float32x4_t vzero = vdupq_n_f32(0.f), veps = vdupq_n_f32(1e-20f);
+        const float32x4_t vup = vbslq_f32(vcltq_f32(vlow, vzero),
+            vdivq_f32(vlight, vaddq_f32(vsubq_f32(vlight, vlow), veps)), vone);
+        const float32x4_t vdn = vbslq_f32(vcgtq_f32(vhigh, vmost),
+            vdivq_f32(vsubq_f32(vmost, vlight), vaddq_f32(vsubq_f32(vhigh, vlight), veps)), vone);
+        const float32x4_t vboth = vmulq_f32(vup, vdn);
+        dr = vaddq_f32(vaddq_f32(vmulq_f32(sr, vq), vmulq_f32(dr, vp)),
+                       vaddq_f32(vlight, vmulq_f32(vsubq_f32(vr, vlight), vboth)));
+        dg = vaddq_f32(vaddq_f32(vmulq_f32(sg, vq), vmulq_f32(dg, vp)),
+                       vaddq_f32(vlight, vmulq_f32(vsubq_f32(vg, vlight), vboth)));
+        db = vaddq_f32(vaddq_f32(vmulq_f32(sb, vq), vmulq_f32(db, vp)),
+                       vaddq_f32(vlight, vmulq_f32(vsubq_f32(vb, vlight), vboth)));
+        da = vaddq_f32(sa, vmulq_f32(da, vp));
+    }
+    vst1q_f32(drp + i, dr);
+    vst1q_f32(dgp + i, dg);
+    vst1q_f32(dbp + i, db);
+    vst1q_f32(dap + i, da);
+}
+#endif
+
+static inline void blend_scalar_one(float sr, float sg, float sb, float sa,
+                                    float *restrict drp, float *restrict dgp, float *restrict dbp, float *restrict dap,
+                                    int i, Blend mode)
+{
+    const float dr = drp[i], dg = dgp[i], db = dbp[i], da = dap[i];
+    if (mode == DIFFERENCE) {
+        const float p = 1 - sa, q = 1 - da;
+        drp[i] = sr * q + dr * p + fabsf(sr * da - dr * sa);
+        dgp[i] = sg * q + dg * p + fabsf(sg * da - dg * sa);
+        dbp[i] = sb * q + db * p + fabsf(sb * da - db * sa);
+        dap[i] = sa + da * p;
+    } else if (mode == MULTIPLY) {
+        const float p = 1 - sa, q = 1 - da;
+        drp[i] = sr * (q + dr) + dr * p;
+        dgp[i] = sg * (q + dg) + dg * p;
+        dbp[i] = sb * (q + db) + db * p;
+        dap[i] = sa + da * p;
+    } else if (mode == SCREEN) {
+        drp[i] = dr + sr - sr * dr;
+        dgp[i] = dg + sg - sg * dg;
+        dbp[i] = db + sb - sb * db;
+        dap[i] = da + sa - sa * da;
+    } else if (mode == NORMAL) {
+        const float p = 1 - sa;
+        drp[i] = sr + dr * p;
+        dgp[i] = sg + dg * p;
+        dbp[i] = sb + db * p;
+        dap[i] = sa + da * p;
+    } else if (mode == LUMINOSITY) {
+        const float p = 1 - sa, q = 1 - da, most = sa * da;
+        const float light = (.3f * sr + .59f * sg + .11f * sb) * da;
+        const float more = light - (.3f * dr + .59f * dg + .11f * db) * sa;
+        const float r = dr * sa + more, g = dg * sa + more, b = db * sa + more;
+        const float low = lesser(lesser(r, g), b), high = greater(greater(r, g), b);
+        const float up = low < 0 ? light / (light - low + 1e-20f) : 1;
+        const float both = up * (high > most ? (most - light) / (high - light + 1e-20f) : 1);
+        drp[i] = sr * q + dr * p + light + (r - light) * both;
+        dgp[i] = sg * q + dg * p + light + (g - light) * both;
+        dbp[i] = sb * q + db * p + light + (b - light) * both;
+        dap[i] = sa + da * p;
+    } else {
+        const Pixel p = over((Pixel){dr, dg, db, da}, (Pixel){sr, sg, sb, sa}, mode);
+        drp[i] = p.r, dgp[i] = p.g, dbp[i] = p.b, dap[i] = p.a;
+    }
+}
+
+static inline bool fast_mode(Blend mode)
+{
+    return mode == NORMAL || mode == MULTIPLY || mode == SCREEN || mode == DIFFERENCE || mode == LUMINOSITY;
+}
+
+static inline void gather_grid_texels(const TileOp *op, Point root_p, Point root_d, int from, int n, uint32_t *restrict v)
+{
+    const Grid *g = op->grid;
+    const GridStep *step = &op->stride;
+    const Point q = map(op->to_unit, root_p.x + from * root_d.x, root_p.y + from * root_d.y);
+    const uint32_t x0 = turns(q.x * step->kx + (g->nx == 1 ? 0x1p15 : 0)), dx = step->dx;
+    const uint32_t y0 = turns(q.y * step->ky + (g->ny == 1 ? 0x1p15 : 0)), dy = step->dy;
+    const int bits = step->bits, down = 32 - bits;
+    const uint32_t *restrict pts = g->points;
+    int k = 0;
+#if defined(__AVX2__) && !defined(EMIPDF_SCALAR)
+    {
+        const __m256i v07 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        __m256i vx = _mm256_add_epi32(_mm256_set1_epi32((int)x0), _mm256_mullo_epi32(v07, _mm256_set1_epi32((int)dx)));
+        __m256i vy = _mm256_add_epi32(_mm256_set1_epi32((int)y0), _mm256_mullo_epi32(v07, _mm256_set1_epi32((int)dy)));
+        const __m256i vdx8 = _mm256_set1_epi32((int)(dx << 3));
+        const __m256i vdy8 = _mm256_set1_epi32((int)(dy << 3));
+        const __m256i vmask3 = _mm256_set1_epi32(3);
+        const int shift_row = bits - 2;
+        for (; k + 8 <= n; k += 8) {
+            const __m256i ix = _mm256_srli_epi32(vx, down);
+            const __m256i iy = _mm256_srli_epi32(vy, down);
+            const __m256i blk = _mm256_or_si256(_mm256_slli_epi32(_mm256_srli_epi32(iy, 2), shift_row),
+                                                _mm256_srli_epi32(ix, 2));
+            const __m256i loc = _mm256_or_si256(_mm256_slli_epi32(_mm256_and_si256(iy, vmask3), 2),
+                                                _mm256_and_si256(ix, vmask3));
+            _mm256_storeu_si256((__m256i *)(v + k), _mm256_or_si256(_mm256_slli_epi32(blk, 4), loc));
+            vx = _mm256_add_epi32(vx, vdx8);
+            vy = _mm256_add_epi32(vy, vdy8);
+        }
+    }
+#elif defined(__aarch64__) && !defined(EMIPDF_SCALAR)
+    {
+        const uint32x4_t v03 = {0u, 1u, 2u, 3u};
+        uint32x4_t vx = vaddq_u32(vdupq_n_u32(x0), vmulq_u32(v03, vdupq_n_u32(dx)));
+        uint32x4_t vy = vaddq_u32(vdupq_n_u32(y0), vmulq_u32(v03, vdupq_n_u32(dy)));
+        const uint32x4_t vdx4 = vdupq_n_u32(dx << 2);
+        const uint32x4_t vdy4 = vdupq_n_u32(dy << 2);
+        const uint32x4_t vmask3 = vdupq_n_u32(3u);
+        const int32x4_t vdown = vdupq_n_s32(-down);
+        const int32x4_t vrow = vdupq_n_s32(bits - 2);
+        for (; k + 4 <= n; k += 4) {
+            const uint32x4_t ix = vshlq_u32(vx, vdown);
+            const uint32x4_t iy = vshlq_u32(vy, vdown);
+            const uint32x4_t blk = vorrq_u32(vshlq_u32(vshrq_n_u32(iy, 2), vrow), vshrq_n_u32(ix, 2));
+            const uint32x4_t loc = vorrq_u32(vshlq_n_u32(vandq_u32(iy, vmask3), 2), vandq_u32(ix, vmask3));
+            vst1q_u32(v + k, vorrq_u32(vshlq_n_u32(blk, 4), loc));
+            vx = vaddq_u32(vx, vdx4);
+            vy = vaddq_u32(vy, vdy4);
+        }
+    }
+#endif
+    for (; k < n; ++k) {
+        const uint32_t x = (x0 + (uint32_t)k * dx) >> down, y = (y0 + (uint32_t)k * dy) >> down;
+        v[k] = (((y >> 2) << (bits - 2) | (x >> 2)) << 4) | ((y & 3) << 2) | (x & 3);
+    }
+    int g_i = 0;
+    for (; g_i + 16 < n; ++g_i) {
+        __builtin_prefetch(pts + v[g_i + 16], 0, 1);
+        v[g_i] = pts[v[g_i]];
+    }
+    for (; g_i < n; ++g_i) v[g_i] = pts[v[g_i]];
+}
+
+static __attribute__((noinline)) void apply_grid_leaf_masked(const TileOp *op, Point root_p, Point root_d,
+                                                             int from, int to, bool bare, Row *restrict out)
+{
+    const float base_scale = op->alpha * (1.f / 255.f);
+    float veil_buf[ALONG];
+    if (op->mask_kind == MASK_RADIAL_QUAD || op->mask_kind == MASK_RADIAL_EXACT) {
+        fill_radial_mask(op, root_p, from, to, base_scale, veil_buf);
+    } else {
+        const Point mp = map(op->mask_from_root, root_p.x, root_p.y);
+        opacities(op->mask_src, mp, op->mask_step, from, to, veil_buf);
+        for (int i = from; i < to; ++i) veil_buf[i] *= base_scale;
+    }
+    uint32_t v[ALONG];
+    gather_grid_texels(op, root_p, root_d, from, to - from, v);
+    float *restrict dr = out->r, *restrict dg = out->g, *restrict db = out->b, *restrict da = out->a;
+    const Blend mode = op->mode;
+    int i = from;
+#if defined(__AVX2__) && !defined(EMIPDF_SCALAR)
+    if (bare || fast_mode(mode)) {
+        const __m256i vmask255 = _mm256_set1_epi32(255);
+        for (; i + 8 <= to; i += 8) {
+            const __m256i vpx = _mm256_loadu_si256((const __m256i *)(v + (i - from)));
+            const __m256 vm = _mm256_loadu_ps(veil_buf + i);
+            const __m256 sr = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(vpx, vmask255)), vm);
+            const __m256 sg = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(vpx, 8), vmask255)), vm);
+            const __m256 sb = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(vpx, 16), vmask255)), vm);
+            const __m256 sa = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(vpx, 24)), vm);
+            if (bare) {
+                _mm256_storeu_ps(dr + i, sr); _mm256_storeu_ps(dg + i, sg);
+                _mm256_storeu_ps(db + i, sb); _mm256_storeu_ps(da + i, sa);
+            } else blend_avx2(sr, sg, sb, sa, dr, dg, db, da, i, mode);
+        }
+    }
+#elif defined(__aarch64__) && !defined(EMIPDF_SCALAR)
+    if (bare || fast_mode(mode)) {
+        const uint32x4_t vmask255 = vdupq_n_u32(255u);
+        for (; i + 4 <= to; i += 4) {
+            const uint32x4_t vpx = vld1q_u32(v + (i - from));
+            const float32x4_t vm = vld1q_f32(veil_buf + i);
+            const float32x4_t sr = vmulq_f32(vcvtq_f32_u32(vandq_u32(vpx, vmask255)), vm);
+            const float32x4_t sg = vmulq_f32(vcvtq_f32_u32(vandq_u32(vshrq_n_u32(vpx, 8), vmask255)), vm);
+            const float32x4_t sb = vmulq_f32(vcvtq_f32_u32(vandq_u32(vshrq_n_u32(vpx, 16), vmask255)), vm);
+            const float32x4_t sa = vmulq_f32(vcvtq_f32_u32(vshrq_n_u32(vpx, 24)), vm);
+            if (bare) {
+                vst1q_f32(dr + i, sr); vst1q_f32(dg + i, sg);
+                vst1q_f32(db + i, sb); vst1q_f32(da + i, sa);
+            } else blend_neon(sr, sg, sb, sa, dr, dg, db, da, i, mode);
+        }
+    }
+#endif
+    for (; i < to; ++i) {
+        const uint32_t px = v[i - from];
+        const float m = veil_buf[i];
+        const float sr = (float)(int)(px & 255) * m;
+        const float sg = (float)(int)((px >> 8) & 255) * m;
+        const float sb = (float)(int)((px >> 16) & 255) * m;
+        const float sa = (float)(int)(px >> 24) * m;
+        if (bare) { dr[i] = sr; dg[i] = sg; db[i] = sb; da[i] = sa; }
+        else blend_scalar_one(sr, sg, sb, sa, dr, dg, db, da, i, mode);
+    }
+}
+
+// Fast unmasked leaf path: avoids 2 KB veil_buf stack allocation and per-vector mask branch.
+static void apply_grid_leaf(const TileOp *op, Point root_p, Point root_d, int from, int to, bool bare, Row *restrict out)
+{
+    if (op->mask_kind != MASK_NONE) {
+        apply_grid_leaf_masked(op, root_p, root_d, from, to, bare, out);
+        return;
+    }
+    uint32_t v[ALONG];
+    gather_grid_texels(op, root_p, root_d, from, to - from, v);
+    float *restrict dr = out->r, *restrict dg = out->g, *restrict db = out->b, *restrict da = out->a;
+    const Blend mode = op->mode;
+    const float base_scale = op->alpha * (1.f / 255.f);
+    int i = from;
+#if defined(__AVX2__) && !defined(EMIPDF_SCALAR)
+    if (bare || fast_mode(mode)) {
+        const __m256i vmask255 = _mm256_set1_epi32(255);
+        const __m256 vscale = _mm256_set1_ps(base_scale);
+        if (bare) {
+            for (; i + 8 <= to; i += 8) {
+                const __m256i vpx = _mm256_loadu_si256((const __m256i *)(v + (i - from)));
+                _mm256_storeu_ps(dr + i, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(vpx, vmask255)), vscale));
+                _mm256_storeu_ps(dg + i, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(vpx, 8), vmask255)), vscale));
+                _mm256_storeu_ps(db + i, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(vpx, 16), vmask255)), vscale));
+                _mm256_storeu_ps(da + i, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(vpx, 24)), vscale));
+            }
+        } else {
+            for (; i + 8 <= to; i += 8) {
+                const __m256i vpx = _mm256_loadu_si256((const __m256i *)(v + (i - from)));
+                const __m256 sr = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(vpx, vmask255)), vscale);
+                const __m256 sg = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(vpx, 8), vmask255)), vscale);
+                const __m256 sb = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(vpx, 16), vmask255)), vscale);
+                const __m256 sa = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(vpx, 24)), vscale);
+                blend_avx2(sr, sg, sb, sa, dr, dg, db, da, i, mode);
+            }
+        }
+    }
+#elif defined(__aarch64__) && !defined(EMIPDF_SCALAR)
+    if (bare || fast_mode(mode)) {
+        const uint32x4_t vmask255 = vdupq_n_u32(255u);
+        const float32x4_t vscale = vdupq_n_f32(base_scale);
+        if (bare) {
+            for (; i + 4 <= to; i += 4) {
+                const uint32x4_t vpx = vld1q_u32(v + (i - from));
+                vst1q_f32(dr + i, vmulq_f32(vcvtq_f32_u32(vandq_u32(vpx, vmask255)), vscale));
+                vst1q_f32(dg + i, vmulq_f32(vcvtq_f32_u32(vandq_u32(vshrq_n_u32(vpx, 8), vmask255)), vscale));
+                vst1q_f32(db + i, vmulq_f32(vcvtq_f32_u32(vandq_u32(vshrq_n_u32(vpx, 16), vmask255)), vscale));
+                vst1q_f32(da + i, vmulq_f32(vcvtq_f32_u32(vshrq_n_u32(vpx, 24)), vscale));
+            }
+        } else {
+            for (; i + 4 <= to; i += 4) {
+                const uint32x4_t vpx = vld1q_u32(v + (i - from));
+                const float32x4_t sr = vmulq_f32(vcvtq_f32_u32(vandq_u32(vpx, vmask255)), vscale);
+                const float32x4_t sg = vmulq_f32(vcvtq_f32_u32(vandq_u32(vshrq_n_u32(vpx, 8), vmask255)), vscale);
+                const float32x4_t sb = vmulq_f32(vcvtq_f32_u32(vandq_u32(vshrq_n_u32(vpx, 16), vmask255)), vscale);
+                const float32x4_t sa = vmulq_f32(vcvtq_f32_u32(vshrq_n_u32(vpx, 24)), vscale);
+                blend_neon(sr, sg, sb, sa, dr, dg, db, da, i, mode);
+            }
+        }
+    }
+#endif
+    for (; i < to; ++i) {
+        const uint32_t px = v[i - from];
+        const float sr = (float)(int)(px & 255) * base_scale;
+        const float sg = (float)(int)((px >> 8) & 255) * base_scale;
+        const float sb = (float)(int)((px >> 16) & 255) * base_scale;
+        const float sa = (float)(int)(px >> 24) * base_scale;
+        if (bare) { dr[i] = sr; dg[i] = sg; db[i] = sb; da[i] = sa; }
+        else blend_scalar_one(sr, sg, sb, sa, dr, dg, db, da, i, mode);
+    }
+}
+
+static void apply_const_leaf(const TileOp *op, Point root_p, int from, int to, bool bare, Row *restrict out)
+{
+    const float cr = op->const_rgba.r, cg = op->const_rgba.g;
+    const float cb = op->const_rgba.b, ca = op->const_rgba.a;
+    const float base_scale = op->alpha;
+    float *restrict dr = out->r, *restrict dg = out->g, *restrict db = out->b, *restrict da = out->a;
+    const Blend mode = op->mode;
+
+    float veil_buf[ALONG];
+    const float *restrict mvec = NULL;
+    if (op->mask_kind == MASK_RADIAL_QUAD || op->mask_kind == MASK_RADIAL_EXACT) {
+        fill_radial_mask(op, root_p, from, to, base_scale, veil_buf);
+        mvec = veil_buf;
+    } else if (op->mask_kind == MASK_GENERAL) {
+        const Point mp = map(op->mask_from_root, root_p.x, root_p.y);
+        opacities(op->mask_src, mp, op->mask_step, from, to, veil_buf);
+        for (int i = from; i < to; ++i) veil_buf[i] *= base_scale;
+        mvec = veil_buf;
+    }
+
+    int i = from;
+#if defined(__AVX2__) && !defined(EMIPDF_SCALAR)
+    if (bare || fast_mode(mode)) {
+        const __m256 vcr = _mm256_set1_ps(cr), vcg = _mm256_set1_ps(cg);
+        const __m256 vcb = _mm256_set1_ps(cb), vca = _mm256_set1_ps(ca);
+        const __m256 vscale = _mm256_set1_ps(base_scale);
+        for (; i + 8 <= to; i += 8) {
+            const __m256 vm = mvec ? _mm256_loadu_ps(mvec + i) : vscale;
+            const __m256 sr = _mm256_mul_ps(vcr, vm), sg = _mm256_mul_ps(vcg, vm);
+            const __m256 sb = _mm256_mul_ps(vcb, vm), sa = _mm256_mul_ps(vca, vm);
+            if (bare) {
+                _mm256_storeu_ps(dr + i, sr);
+                _mm256_storeu_ps(dg + i, sg);
+                _mm256_storeu_ps(db + i, sb);
+                _mm256_storeu_ps(da + i, sa);
+            } else {
+                blend_avx2(sr, sg, sb, sa, dr, dg, db, da, i, mode);
+            }
+        }
+    }
+#elif defined(__aarch64__) && !defined(EMIPDF_SCALAR)
+    if (bare || fast_mode(mode)) {
+        const float32x4_t vcr = vdupq_n_f32(cr), vcg = vdupq_n_f32(cg);
+        const float32x4_t vcb = vdupq_n_f32(cb), vca = vdupq_n_f32(ca);
+        const float32x4_t vscale = vdupq_n_f32(base_scale);
+        for (; i + 4 <= to; i += 4) {
+            const float32x4_t vm = mvec ? vld1q_f32(mvec + i) : vscale;
+            const float32x4_t sr = vmulq_f32(vcr, vm), sg = vmulq_f32(vcg, vm);
+            const float32x4_t sb = vmulq_f32(vcb, vm), sa = vmulq_f32(vca, vm);
+            if (bare) {
+                vst1q_f32(dr + i, sr);
+                vst1q_f32(dg + i, sg);
+                vst1q_f32(db + i, sb);
+                vst1q_f32(da + i, sa);
+            } else {
+                blend_neon(sr, sg, sb, sa, dr, dg, db, da, i, mode);
+            }
+        }
+    }
+#endif
+    for (; i < to; ++i) {
+        const float m = mvec ? mvec[i] : base_scale;
+        const float sr = cr * m, sg = cg * m, sb = cb * m, sa = ca * m;
+        if (bare) {
+            dr[i] = sr; dg[i] = sg; db[i] = sb; da[i] = sa;
+        } else {
+            blend_scalar_one(sr, sg, sb, sa, dr, dg, db, da, i, mode);
+        }
+    }
+}
+
+static void tile_line(const TileOp *v, int first, int last, Point root_p, Point root_d, int from_in, int to_in, Row *out);
+
+static __attribute__((noinline)) void tile_group_op(const TileOp *v, int i, Point root_p, Point root_d,
+                                                    int from, int to, bool bare, Row *out)
+{
+    const TileOp *op = v + i;
     Row own;
-    float veil[ALONG];
-    int left = n, right = 0;
+    Row *row = bare ? out : &own;
+    tile_line(v, i + 1, op->next, root_p, root_d, from, to, row);
+    float veil_buf[ALONG];
+    const float *thin = NULL;
+    float k = op->alpha;
+    if (op->mask_kind == MASK_RADIAL_QUAD || op->mask_kind == MASK_RADIAL_EXACT) {
+        fill_radial_mask(op, root_p, from, to, k, veil_buf);
+        thin = veil_buf;
+        k = 1.f;
+    } else if (op->mask_kind == MASK_GENERAL) {
+        const Point mp = map(op->mask_from_root, root_p.x, root_p.y);
+        opacities(op->mask_src, mp, op->mask_step, from, to, veil_buf);
+        thin = veil_buf;
+    }
+#if defined(__AVX2__) && !defined(EMIPDF_SCALAR)
+    if (bare) {
+        if (thin || k != 1.f) {
+            int j = from;
+            const __m256 vk = _mm256_set1_ps(k);
+            for (; j + 8 <= to; j += 8) {
+                const __m256 vm = thin ? _mm256_mul_ps(vk, _mm256_loadu_ps(thin + j)) : vk;
+                _mm256_storeu_ps(row->r + j, _mm256_mul_ps(_mm256_loadu_ps(row->r + j), vm));
+                _mm256_storeu_ps(row->g + j, _mm256_mul_ps(_mm256_loadu_ps(row->g + j), vm));
+                _mm256_storeu_ps(row->b + j, _mm256_mul_ps(_mm256_loadu_ps(row->b + j), vm));
+                _mm256_storeu_ps(row->a + j, _mm256_mul_ps(_mm256_loadu_ps(row->a + j), vm));
+            }
+            if (j < to) attenuate(row, j, to, k, thin);
+        }
+    } else if (fast_mode(op->mode)) {
+        int j = from;
+        const __m256 vk = _mm256_set1_ps(k);
+        for (; j + 8 <= to; j += 8) {
+            const __m256 vm = thin ? _mm256_mul_ps(vk, _mm256_loadu_ps(thin + j)) : vk;
+            const __m256 sr = _mm256_mul_ps(_mm256_loadu_ps(row->r + j), vm);
+            const __m256 sg = _mm256_mul_ps(_mm256_loadu_ps(row->g + j), vm);
+            const __m256 sb = _mm256_mul_ps(_mm256_loadu_ps(row->b + j), vm);
+            const __m256 sa = _mm256_mul_ps(_mm256_loadu_ps(row->a + j), vm);
+            blend_avx2(sr, sg, sb, sa, out->r, out->g, out->b, out->a, j, op->mode);
+        }
+        if (j < to) lay(out, row, j, to, k, thin, op->mode);
+    } else lay(out, row, from, to, k, thin, op->mode);
+#elif defined(__aarch64__) && !defined(EMIPDF_SCALAR)
+    if (bare) {
+        if (thin || k != 1.f) {
+            int j = from;
+            const float32x4_t vk = vdupq_n_f32(k);
+            for (; j + 4 <= to; j += 4) {
+                const float32x4_t vm = thin ? vmulq_f32(vk, vld1q_f32(thin + j)) : vk;
+                vst1q_f32(row->r + j, vmulq_f32(vld1q_f32(row->r + j), vm));
+                vst1q_f32(row->g + j, vmulq_f32(vld1q_f32(row->g + j), vm));
+                vst1q_f32(row->b + j, vmulq_f32(vld1q_f32(row->b + j), vm));
+                vst1q_f32(row->a + j, vmulq_f32(vld1q_f32(row->a + j), vm));
+            }
+            if (j < to) attenuate(row, j, to, k, thin);
+        }
+    } else if (fast_mode(op->mode)) {
+        int j = from;
+        const float32x4_t vk = vdupq_n_f32(k);
+        for (; j + 4 <= to; j += 4) {
+            const float32x4_t vm = thin ? vmulq_f32(vk, vld1q_f32(thin + j)) : vk;
+            const float32x4_t sr = vmulq_f32(vld1q_f32(row->r + j), vm);
+            const float32x4_t sg = vmulq_f32(vld1q_f32(row->g + j), vm);
+            const float32x4_t sb = vmulq_f32(vld1q_f32(row->b + j), vm);
+            const float32x4_t sa = vmulq_f32(vld1q_f32(row->a + j), vm);
+            blend_neon(sr, sg, sb, sa, out->r, out->g, out->b, out->a, j, op->mode);
+        }
+        if (j < to) lay(out, row, j, to, k, thin, op->mode);
+    } else lay(out, row, from, to, k, thin, op->mode);
+#else
+    if (bare) attenuate(row, from, to, k, thin);
+    else lay(out, row, from, to, k, thin, op->mode);
+#endif
+}
+
+static void tile_line(const TileOp *v, int first, int last, Point root_p, Point root_d, int from_in, int to_in, Row *out)
+{
+    int left = to_in, right = from_in;
     for (int i = first; i < last; i = v[i].next) {
-        const Placing *e = v[i].e;
-        const Member *child = e->child;
-        const Ink *ink = &e->draw->ink;
-        const Point q = map(e->local, p.x, p.y), s = v[i].step;
-        int from = 0, to = n;
-        if (v[i].cut) within_box(p, d, e->clip, &from, &to);
-        if (v[i].edge) within_box(q, s, child->form->box, &from, &to);
+        const TileOp *op = v + i;
+        int from = from_in, to = to_in;
+        if (op->cut) {
+            const Point cp = map(op->clip_from_root, root_p.x, root_p.y);
+            within_box(cp, op->clip_step, op->e->clip, &from, &to);
+        }
+        if (op->edge && from < to) {
+            const Point qp = map(op->from_root, root_p.x, root_p.y);
+            within_box(qp, op->step, op->child->form->box, &from, &to);
+        }
         if (from >= to) continue;
-        const bool bare = (from >= right || to <= left) && (!from || child->grid.side);
-        if (!right && (from || to != n)) clear_row(out, n);
+        const bool bare = (from >= right || to <= left);
+        if (right == from_in) {
+            if (from > from_in) clear_row_range(out, from_in, from);
+            if (to < to_in) clear_row_range(out, to, to_in);
+        }
         if (left > from) left = from;
         if (right < to) right = to;
-        Row *row = bare ? out : &own;
-        if (child->grid.side) read_grid(&child->grid, child->unit, q, s, from, to, row, &v[i].stride);
-        else if (!from) tile_line(v, i + 1, v[i].next, q, s, to, row);
-        else {
-            Row part;
-            const size_t some = (size_t)(to - from) * sizeof(float);
-            tile_line(v, i + 1, v[i].next, (Point){q.x + from * s.x, q.y + from * s.y}, s, to - from, &part);
-            memcpy(own.r + from, part.r, some);
-            memcpy(own.g + from, part.g, some);
-            memcpy(own.b + from, part.b, some);
-            memcpy(own.a + from, part.a, some);
-        }
-        if (e->mask.enabled) opacities(&e->mask, p, d, from, to, veil);
-        const float *thin = e->mask.enabled ? veil : NULL;
-        if (bare) attenuate(row, from, to, (float)ink->alpha, thin);
-        else lay(out, row, from, to, (float)ink->alpha, thin, ink->mode);
+        if (op->kind == OP_GRID) apply_grid_leaf(op, root_p, root_d, from, to, bare, out);
+        else if (op->kind == OP_CONST) apply_const_leaf(op, root_p, from, to, bare, out);
+        else tile_group_op(v, i, root_p, root_d, from, to, bare, out);
     }
-    if (!right) clear_row(out, n);
+    if (right == from_in) clear_row_range(out, from_in, to_in);
+}
+
+static bool grid_cell(void *ctx, int job, int slot)
+{
+    (void)slot;
+    const Pointwise *t = ctx;
+    const int side = t->grid.side, x0 = job % t->across * GRID_TILE, y0 = job / t->across * GRID_TILE;
+    const int n = side - x0 < GRID_TILE ? side - x0 : GRID_TILE;
+    const int h = side - y0 < GRID_TILE ? side - y0 : GRID_TILE;
+    const int bits = __builtin_ctz((unsigned)side);
+    Row row;
+    if (t->pixels) {
+        for (int y = y0; y < y0 + h; ++y) {
+            for (int i = 0; i < n; ++i) {
+                const Pixel p = t->pixels[(size_t)y * side + x0 + i];
+                row.r[i] = p.r, row.g[i] = p.g, row.b[i] = p.b, row.a[i] = p.a;
+            }
+            double u = x0 * .7548776662466927 + y * .5698402909980532;
+            u -= floor(u);
+            const uint32_t y_hi = ((uint32_t)y >> 2) << (bits - 2);
+            const uint32_t y_lo = ((uint32_t)y & 3u) << 2;
+            for (int i = 0; i < n; ++i) {
+                const float f = (float)u;
+                const uint32_t x = (uint32_t)(x0 + i);
+                const size_t pos = ((size_t)(y_hi | (x >> 2)) << 4) | y_lo | (x & 3u);
+                t->grid.points[pos] = to_byte(row.r[i], f) | to_byte(row.g[i], f) << 8 |
+                                      to_byte(row.b[i], f) << 16 | to_byte(row.a[i], f) << 24;
+                u += .7548776662466927;
+                u -= u >= 1;
+            }
+        }
+    } else {
+        const Matrix m = t->form->back;
+        const Point d = {m.a / side, m.b / side};
+        for (int y = y0; y < y0 + h; ++y) {
+            follow(t->form, map(m, (x0 + .5) / side, (y + .5) / side), d, n, &row);
+            double u = x0 * .7548776662466927 + y * .5698402909980532;
+            u -= floor(u);
+            const uint32_t y_hi = ((uint32_t)y >> 2) << (bits - 2);
+            const uint32_t y_lo = ((uint32_t)y & 3u) << 2;
+            for (int i = 0; i < n; ++i) {
+                const float f = (float)u;
+                const uint32_t x = (uint32_t)(x0 + i);
+                const size_t pos = ((size_t)(y_hi | (x >> 2)) << 4) | y_lo | (x & 3u);
+                t->grid.points[pos] = to_byte(row.r[i], f) | to_byte(row.g[i], f) << 8 |
+                                      to_byte(row.b[i], f) << 16 | to_byte(row.a[i], f) << 24;
+                u += .7548776662466927;
+                u -= u >= 1;
+            }
+        }
+    }
+    if (t->grid.summary) {
+        GridSummary *sm = t->grid.summary;
+        const int B = sm->blocks, S = B + 1;
+        for (int by = y0 >> 4; by < (y0 + h) >> 4; ++by) {
+            for (int bx = x0 >> 4; bx < (x0 + n) >> 4; ++bx) {
+                const uint32_t bx4 = (uint32_t)(bx << 2), by4 = (uint32_t)(by << 2);
+                const uint32_t first = t->grid.points[(size_t)((by4 << (bits - 2)) | bx4) << 4];
+                uint32_t diff = 0, and_a = 0xff000000u;
+                for (int ty = 0; ty < 4; ++ty) {
+                    const uint32_t *p = t->grid.points + ((size_t)(((by4 + (uint32_t)ty) << (bits - 2)) | bx4) << 4);
+                    for (int q = 0; q < 64; ++q) {
+                        const uint32_t w = p[q];
+                        diff |= w ^ first;
+                        and_a &= w;
+                    }
+                }
+                sm->val[(size_t)by * (size_t)B + (size_t)bx] = first;
+                const size_t pidx = (size_t)(by + 1) * (size_t)S + (size_t)(bx + 1);
+                sm->non_unif[pidx] = diff != 0;
+                sm->non_zero[pidx] = (diff != 0) || (first != 0);
+                sm->non_opaque[pidx] = (and_a & 0xff000000u) != 0xff000000u;
+            }
+        }
+    }
+    return true;
 }
 
 static bool page_cell(void *ctx, int job, int slot)
@@ -4221,40 +5254,70 @@ static bool page_cell(void *ctx, int job, int slot)
     (void)slot;
     const Pointwise *t = ctx;
     const int x0 = t->x0 + job % t->across * PATCH, y0 = t->y0 + job / t->across * PATCH;
-    const double part = 1. / t->samples;
-    const Point d = t->delta;
-    Pixel sum[PATCH][PATCH] = {{{0}}};
     const Box patch = {x0, y0, x0 + PATCH, y0 + PATCH};
-    const Box bounds = sample_bounds(t->to_form, patch);
+    const bool clip_in = contains(t->clip, patch);
+    const Box sub_patch = clip_in ? patch : intersect(patch, t->clip);
+    if (!nonempty(sub_patch)) return true;
+    const Box bounds = sample_bounds(t->to_form, sub_patch);
+    const bool box_in = safe_box(bounds) && contains(t->form->form->box, bounds);
+    const Box sub_bounds = box_in ? bounds : intersect(bounds, t->form->form->box);
+    if (!nonempty(sub_bounds)) return true;
+    const int pw = t->im->w - x0 < PATCH ? t->im->w - x0 : PATCH;
+    const int ph = t->im->h - y0 < PATCH ? t->im->h - y0 : PATCH;
+
+    const SampleBucket *b = &t->bucket;
     TilePlan plan = {0};
-    const bool whole = contains(t->clip, patch) && safe_box(bounds) && contains(t->form->form->box, bounds) &&
-                       classify_tile(&plan, t->form, bounds, d, 0);
-    if (whole && !plan.count) return true;
-    for (int line = 0; line < t->count; ++line) {
-        const SampleLine *r = t->lines + line;
+    const bool tiled = safe_box(sub_bounds) &&
+                       classify_tile(&plan, t->form, IDENTITY, sub_bounds, sub_bounds, b->delta, b->delta, 0);
+    if (tiled && !plan.count) return true;
+    int first_op = 0;
+    double patch_alpha = t->alpha;
+    if (tiled && plan.op[0].next == plan.count && !plan.op[0].cut && !plan.op[0].edge &&
+        plan.op[0].mask_kind == MASK_NONE) {
+        patch_alpha *= plan.op[0].alpha;
+        plan.op[0].alpha = 1.f;
+        if (plan.op[0].kind == OP_CONST && clip_in && box_in) {
+            const Pixel p = times(plan.op[0].const_rgba, (float)patch_alpha);
+            if (p.a > 0) {
+                for (int y = 0; y < ph; ++y)
+                    for (int x = 0; x < pw; ++x) {
+                        const size_t place = ((size_t)(y0 + y) * t->im->w + (x0 + x)) * 3;
+                        put(t->im->data + place, p);
+                        if (t->second) put(t->second + place, p);
+                    }
+            }
+            return true;
+        }
+        if (plan.op[0].kind == OP_GROUP) first_op = 1;
+    }
+
+    Pixel sum[PATCH][PATCH] = {{{0}}};
+    const Point step = b->step, d = b->delta;
+    for (int line = 0; line < b->count; ++line) {
+        const SampleLine *r = b->lines + line;
         const Point p = {x0 + r->x, y0 + r->y};
         const Point q = map(t->to_form, p.x, p.y);
         int from = 0, to = r->length;
+        if (!clip_in) within_box(p, step, t->clip, &from, &to);
+        if (!box_in && from < to) within_box(q, d, t->form->form->box, &from, &to);
+        if (from >= to) continue;
         Row row;
-        if (whole) tile_line(plan.op, 0, plan.count, q, d, to, &row);
-        else {
-            within_box(p, t->step, t->clip, &from, &to);
-            within_box(q, d, t->form->form->box, &from, &to);
-            if (from >= to) continue;
-            follow(t->form, (Point){q.x + from * d.x, q.y + from * d.y}, d, to - from, &row);
-        }
+        if (tiled) tile_line(plan.op, first_op, plan.count, q, d, from, to, &row);
+        else follow(t->form, (Point){q.x + from * d.x, q.y + from * d.y}, d, to - from, &row);
+        const int base_off = tiled ? 0 : from;
         for (int k = 0, i = from; k < r->count && i < to; ++k) {
             int next = r->pixel[k].end;
             if (next <= i) continue;
             if (next > to) next = to;
-            Pixel *s = &sum[r->pixel[k].y][r->pixel[k].x];
-            *s = add(*s, segment(&row, i - from, next - i));
+            Pixel *s_px = &sum[r->pixel[k].y][r->pixel[k].x];
+            *s_px = add(*s_px, segment(&row, i - base_off, next - i));
             i = next;
         }
     }
-    for (int y = 0; y < PATCH && y0 + y < t->im->h; ++y)
-        for (int x = 0; x < PATCH && x0 + x < t->im->w; ++x) {
-            const Pixel p = times(sum[y][x], (float)(t->alpha * part));
+    const float final_scale = (float)(patch_alpha / b->samples);
+    for (int y = 0; y < ph; ++y)
+        for (int x = 0; x < pw; ++x) {
+            const Pixel p = times(sum[y][x], final_scale);
             const size_t place = ((size_t)(y0 + y) * t->im->w + (x0 + x)) * 3;
             if (p.a > 0) put(t->im->data + place, p);
             if (p.a > 0 && t->second) put(t->second + place, p);
@@ -4262,13 +5325,54 @@ static bool page_cell(void *ctx, int job, int slot)
     return true;
 }
 
-static bool grid_fill(Atlas *a, Pointwise *t, Grid *g, int side)
+static bool grid_fill(Atlas *a, Pointwise *t, Grid *g, int side, bool with_summary)
 {
     uint32_t *points = mem_new((size_t)side * side, sizeof *points);
-    if (!points || !adopt(&a->arena, points)) return false;
-    *g = t->grid = (Grid){side, points, 1, 1};
-    t->across = (side + ALONG - 1) / ALONG;
-    return parallel(file_pool(a->file), t->across * t->across, grid_cell, t);
+    if (!points) return false;
+    GridSummary *sm = NULL;
+    if (with_summary && side >= 16) {
+        const int B = side >> 4, S = B + 1;
+        const size_t b2 = (size_t)B * (size_t)B, s2 = (size_t)S * (size_t)S;
+        sm = take(&a->arena, 1, sizeof *sm);
+        if (sm) {
+            sm->blocks = B;
+            sm->val = take(&a->arena, b2, sizeof *sm->val);
+            sm->non_zero = take(&a->arena, s2, sizeof *sm->non_zero);
+            sm->non_unif = take(&a->arena, s2, sizeof *sm->non_unif);
+            sm->non_opaque = take(&a->arena, s2, sizeof *sm->non_opaque);
+            sm->h_diff = take(&a->arena, s2, sizeof *sm->h_diff);
+            sm->v_diff = take(&a->arena, s2, sizeof *sm->v_diff);
+            if (!sm->val || !sm->non_zero || !sm->non_unif || !sm->non_opaque || !sm->h_diff || !sm->v_diff) sm = NULL;
+        }
+    }
+    *g = t->grid = (Grid){side, points, 1, 1, sm};
+    t->across = (side + GRID_TILE - 1) / GRID_TILE;
+    if (!parallel(file_pool(a->file), t->across * t->across, grid_cell, t)) {
+        mem_free(points);
+        g->points = NULL;
+        g->side = 0;
+        return false;
+    }
+    if (sm) {
+        const int B = sm->blocks, S = B + 1;
+        for (int y = 0; y < B; ++y) {
+            for (int x = 0; x < B; ++x) {
+                const uint32_t v = sm->val[(size_t)y * (size_t)B + (size_t)x];
+                const size_t p = (size_t)(y + 1) * (size_t)S + (size_t)(x + 1);
+                const size_t up = (size_t)y * (size_t)S + (size_t)(x + 1);
+                const size_t lf = (size_t)(y + 1) * (size_t)S + (size_t)x;
+                const size_t ul = (size_t)y * (size_t)S + (size_t)x;
+                const uint32_t hd = x > 0 ? (v != sm->val[(size_t)y * (size_t)B + (size_t)(x - 1)]) : 0u;
+                const uint32_t vd = y > 0 ? (v != sm->val[(size_t)(y - 1) * (size_t)B + (size_t)x]) : 0u;
+                sm->non_zero[p] += sm->non_zero[up] + sm->non_zero[lf] - sm->non_zero[ul];
+                sm->non_unif[p] += sm->non_unif[up] + sm->non_unif[lf] - sm->non_unif[ul];
+                sm->non_opaque[p] += sm->non_opaque[up] + sm->non_opaque[lf] - sm->non_opaque[ul];
+                sm->h_diff[p] = hd + sm->h_diff[up] + sm->h_diff[lf] - sm->h_diff[ul];
+                sm->v_diff[p] = vd + sm->v_diff[up] + sm->v_diff[lf] - sm->v_diff[ul];
+            }
+        }
+    }
+    return true;
 }
 
 static bool grid_of_mark(Atlas *a, const Member *form, Placing *e, int side)
@@ -4282,7 +5386,7 @@ static bool grid_of_mark(Atlas *a, const Member *form, Placing *e, int side)
     const Box box = form->form->box;
     Pointwise t = {.pixels = l.data};
     const bool ok = l.data && paint_mark(&job, a->file, &mark, to_level(box, side), box, side, side, &a->budget) &&
-                    grid_fill(a, &t, &e->grid, side);
+                    grid_fill(a, &t, &e->grid, side, false);
     raster_drop(&job.raster);
     mem_free(l.data);
     return ok;
@@ -4327,9 +5431,101 @@ static double plan(Member *const *v, int count, double pixels, int steps, double
             work += form->reads * form->side * form->side;
         }
     }
+    if (points > (32u << 20)) return INFINITY;
     int x, y;
     lattice_pq(steps, &x, &y);
-    return points > (32u << 20) ? INFINITY : work + pixels * (x * x + y * y) * v[0]->reads;
+    return work + pixels * (x * x + y * y) * v[0]->reads;
+}
+
+// Compute live grid consumer counts and simulate exact peak live grid points
+// when intermediate grids are freed as soon as all their consumers finish.
+static double live_peak_points(Member *const *v, int count, double density)
+{
+    for (int k = 0; k < count; ++k) {
+        v[k]->uses = 0;
+        v[k]->will_cache = !v[k]->cell && k && v[k]->form->group && v[k]->size * density <= LARGEST;
+    }
+    for (int k = 0; k < count; ++k) {
+        if (v[k]->cell) continue;
+        for (const Placing *e = v[k]->first; e; e = e->next) {
+            if (!e->child) continue;
+            Member *c = e->child->cell ? e->child->cell : e->child;
+            if (v[k]->will_cache) c->uses += 1;
+            else c->uses += 1000000;  // needed during page_cell
+        }
+    }
+    double live = 0, peak = 0;
+    for (int k = count - 1; k >= 0; --k) {
+        if (v[k]->cell) continue;
+        for (const Placing *e = v[k]->first; e; e = e->next)
+            if (!e->child) {
+                const double s = fmin(v[k]->side, MARKS);
+                live += s * s;
+            }
+        if (v[k]->will_cache) live += (double)v[k]->side * v[k]->side;
+        if (live > peak) peak = live;
+        if (v[k]->will_cache) {
+            for (const Placing *e = v[k]->first; e; e = e->next) {
+                if (!e->child) {
+                    const double s = fmin(v[k]->side, MARKS);
+                    live -= s * s;
+                } else {
+                    Member *c = e->child->cell ? e->child->cell : e->child;
+                    if (--c->uses == 0) {
+                        if (c->will_cache) live -= (double)c->side * c->side;
+                        else {
+                            for (const Placing *m = c->first; m; m = m->next)
+                                if (!m->child) {
+                                    const double s = fmin(c->side, MARKS);
+                                    live -= s * s;
+                                }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return peak;
+}
+
+// Greedily raise resolution of deep cached grids and leaf marks while keeping
+// peak live grid memory strictly bounded (<= 16M texels ~ 64 MB, lower RSS than dense atlas).
+static void refine_deep_grids(Member *const *v, int count, double density)
+{
+    const double cap = (double)(16u << 20);
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int k = count - 1; k > 0; --k) {
+            Member *form = v[k];
+            if (form->cell) continue;
+            const bool cached = form->form->group && form->size * density <= LARGEST;
+            int nmarks = 0;
+            for (const Placing *e = form->first; e; e = e->next)
+                if (!e->child) ++nmarks;
+            if (!cached && !nmarks) continue;
+            const int cur = form->side;
+            const int limit = cached ? 2048 : MARKS;
+            if (cur >= limit) continue;
+            if (pass == 1 && cached && form->size * density * 4.0 <= cur) continue;
+            form->side = cur * 2;
+            if (live_peak_points(v, count, density) > cap) form->side = cur;
+        }
+    }
+    // Recompute final consumer counts for live freeing during build.
+    (void)live_peak_points(v, count, density);
+}
+
+static void release_member_grids(Member *form)
+{
+    if (!form->cell && form->grid.points) {
+        mem_free(form->grid.points);
+        form->grid.points = NULL;
+    }
+    for (Placing *e = form->first; e; e = e->next) {
+        if (!e->child && e->grid.points) {
+            mem_free(e->grid.points);
+            e->grid.points = NULL;
+        }
+    }
 }
 
 static Member *member(Member *list, const Program *p)
@@ -4471,38 +5667,63 @@ static bool pointwise(Atlas *a, Frame *im, Byte *second, const Placed *op, Matri
     const double pixels = area_of(t.clip), across = sqrt(pixels);
     // Means are as good if there are few sides in a pixel.
     if (pixels < 16 || list->sides < pixels) return false;
-    const double most = fmin(READS * pixels, (double)a->budget * 4);
+    const double most = fmin((double)READS * pixels, (double)a->budget * 10);
     t.steps = (int)fmin(STEPS, DENSEST / across);
-    // Bound the density requested of a cache separately from the page.
-    // Once there are 18 grid cells per pixel, additional layers of
-    // per-sample traversal cost more than the detail they recover.
-    // Match the work estimate to a lattice we can actually draw. A modest
-    // change in scale should not halve the sampling density.
-    static const int steps[] = {24, 22, 20, 18, 16, 14, 12, 10, LEAST};
+    static const struct { int steps; double density; } tiers[] = {
+        {34, 34.0}, {30, 34.0},
+        {40, 24.0}, {34, 24.0}, {30, 24.0}, {27, 24.0}, {24, 24.0},
+        {20, 20.0}, {16, 18.0}, {12, 15.0}, {LEAST, 10.0},
+    };
     double density = 0;
     bool found = false;
-    for (size_t j = 0; j < sizeof steps / sizeof *steps; ++j) {
-        density = fmin(18.0, steps[j] * 1.25);
-        if (steps[j] <= t.steps && plan(v, count, pixels, steps[j], density) <= most) {
-            t.steps = steps[j];
+    for (size_t j = 0; j < sizeof tiers / sizeof *tiers; ++j) {
+        if (tiers[j].steps <= t.steps && plan(v, count, pixels, tiers[j].steps, tiers[j].density) <= most) {
+            t.steps = tiers[j].steps;
+            density = tiers[j].density;
             found = true;
             break;
         }
     }
     if (!found || !sample_lines(a, &t)) return false;
+    refine_deep_grids(v, count, density);
+    // Reset uses counts for actual live-freeing during build.
+    for (int i = 0; i < count; ++i) v[i]->uses = 0;
+    for (int i = 0; i < count; ++i) {
+        if (v[i]->cell) continue;
+        for (const Placing *e = v[i]->first; e; e = e->next) {
+            if (!e->child) continue;
+            Member *c = e->child->cell ? e->child->cell : e->child;
+            c->uses += v[i]->will_cache ? 1 : 1000000;
+        }
+    }
     *ok = true;
     while (*ok && --k >= 0) {
         if (v[k]->cell) {
             const Grid *g = &v[k]->cell->grid;
             v[k]->grid.side = g->side;
             v[k]->grid.points = g->points;
+            v[k]->grid.summary = g->summary;
             continue;
         }
         for (Placing *e = v[k]->first; *ok && e; e = e->next)
             if (!e->child) *ok = grid_of_mark(a, v[k], e, v[k]->side < MARKS ? v[k]->side : MARKS);
         Pointwise g = {.form = v[k]};
-        if (*ok && k && v[k]->form->group && v[k]->size * density <= LARGEST)
-            *ok = grid_fill(a, &g, &v[k]->grid, v[k]->side);
+        if (*ok && v[k]->will_cache) {
+            *ok = grid_fill(a, &g, &v[k]->grid, v[k]->side, v[k]->uses >= 1000000);
+            if (*ok) {
+                for (Placing *e = v[k]->first; e; e = e->next) {
+                    if (!e->child) {
+                        if (e->grid.points) {
+                            mem_free(e->grid.points);
+                            e->grid.points = NULL;
+                        }
+                    } else {
+                        Member *c = e->child->cell ? e->child->cell : e->child;
+                        if (--c->uses == 0) release_member_grids(c);
+                    }
+                }
+            }
+        }
     }
     t.form = list;
     t.x0 = (int)floor(t.clip.x0) / PATCH * PATCH;
@@ -4511,8 +5732,12 @@ static bool pointwise(Atlas *a, Frame *im, Byte *second, const Placed *op, Matri
     const int down = ((int)ceil(t.clip.y1) - t.y0 + PATCH - 1) / PATCH;
     // Until page_cell runs the only writes have been to private grids.
     // If a mark could not be cached, leave it to the original compositor.
-    if (!*ok) return false;
+    if (!*ok) {
+        for (int i = 0; i < count; ++i) release_member_grids(v[i]);
+        return false;
+    }
     *ok = parallel(pool, t.across * down, page_cell, &t);
+    for (int i = 0; i < count; ++i) release_member_grids(v[i]);
     return true;
 }
 

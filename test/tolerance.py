@@ -308,6 +308,10 @@ if __name__ == "__main__":
     ticks = [f"{i} 20 m {i} 24 l S" for i in range(10, 85)] + ["5 20 m 90 20 l S"]
     square = "q 90 0 0 90 0 0 cm BI /W 2 /H 2 /BPC 8 "
     same = {
+        "opaque paint over a painted text clip": (
+            text(WORDS + "4 Tr (Rag) Tj ET 1 0 0 rg 0 0 96 80 re f"),
+            text(WORDS + "7 Tr (Rag) Tj ET 1 0 0 rg 0 0 96 80 re f"),
+        ),
         "ticks followed by an axis": (document(" ".join(ticks)), document(" n ".join(ticks))),
         "unknown words": (document(BLOCK + "frob 1 2 (a) whatever /N zz " + AFTER), plain),
         "a picture in the text with a space that has a name": (
@@ -674,7 +678,9 @@ if __name__ == "__main__":
             "/XObject << /X 4 0 R /Y 5 0 R >>",
         ),
         "text without a font": text(WORDS + "/F Tf (abc) Tj"),
-        "a mark in text that is shown": text(WORDS + "4 Tr (Rag) Tj ET 1 0 0 rg 0 0 96 80 re f"),
+        "translucent paint over a painted text clip": document(
+            WORDS + "4 Tr (Rag) Tj ET /G gs 1 0 0 rg 0 0 96 80 re f", [FONT], "/Font << /F 4 0 R >> " + HALF
+        ),
         "a layer that the page has": form(
             "/OC /L BDC " + inner + "EMC", FORM + "/Resources << >>", "/Properties << /L 5 0 R >>", ["<< /Type /OCG >>"]
         ),

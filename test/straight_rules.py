@@ -19,6 +19,23 @@ def check(binary):
         def coverage(data, length=56):
             return sum(255 - v for v in data) / (255 * length)
 
+        states = "/ExtGState << /A << /SA true >> /B << /SA false >> >>"
+        frame = "8 8 40 30 re S"
+        natural = draw(".2 w " + frame)
+        adjusted = draw("1 w " + frame)
+        assert natural != adjusted
+        assert draw("/A gs .2 w " + frame, resources=states) == adjusted
+        assert draw("/A gs /B gs .2 w " + frame, resources=states) == natural
+        assert draw("q /A gs Q .2 w " + frame, resources=states) == natural
+        assert draw("q /A gs .1 w 2 0 0 2 0 0 cm 4 4 20 15 re S Q", resources=states) == adjusted
+        assert draw("/A gs 2 w " + frame, resources=states) == draw("2 w " + frame)
+        dashed = "[2 2] 0 d .2 w " + frame
+        assert draw("/A gs " + dashed, resources=states) == draw(dashed)
+        form = stream(".2 w " + frame, "/Type /XObject /Subtype /Form /BBox [0 0 64 64]")
+        resources = states + " /XObject << /F 4 0 R >>"
+        assert draw("/A gs /F Do", [form], resources) == adjusted
+        assert draw("/F Do", [form], resources) == natural
+
         line = "4 20.25 m 60 20.25 l"
         target = draw(".15 w " + line + " S")
         assert abs(coverage(target) - .75) < .01
@@ -75,6 +92,23 @@ def check(binary):
         # Off-clip vertices cannot make a visible part of a line wider.
         clipped = "0 0 64 16 re W n " + elbow
         assert draw(".2 w " + clipped) != draw(".75 w " + clipped)
+        # All these small elbows share a form, but each placement is a
+        # distinct pair of strokes. They exhaust the small-copy allowance.
+        part = stream("0 0 m 1 1 l S 1 1 m 2 0 l S", "/Type /XObject /Subtype /Form /BBox [0 0 2 1]")
+        mesh = " ".join(f"q 1 0 0 1 {2 + i * .25} {2 + j * .25} cm /A Do Q"
+                        for i in range(66) for j in range(66))
+        mark = "34 33 m 47 52 l S 47 52 m 60 33 l S"
+        expected = draw(".75 w " + mark)[:30 * 64]
+        for code in (mesh + " " + mark, mark + " " + mesh):
+            actual = draw(".2 w " + code, (part,), "/XObject << /A 4 0 R >>")
+            assert actual[:30 * 64] == expected
+
+        # A short run may be packed, but the longer strokes after it still
+        # join at the same corner as they would before the run.
+        chain = " ".join(f"2 {i / 4} m 3 {1 + i / 4} l S" for i in range(1, 65))
+        for code in (chain + " " + mark, mark + " " + chain):
+            assert draw(".2 w " + code)[:30 * 64] == expected
+
         # A single high-degree join is left alone, in either order.
         spokes = [f"32 32 m {x} 5 l S" for x in range(68) if x != 32]
         for seq in (spokes, spokes[::-1]):

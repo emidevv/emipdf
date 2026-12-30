@@ -1844,7 +1844,7 @@ static bool hand_down(List *list, const Placed *op, Arena *arena)
         if (from.mask) ink.mask_ctm = concat(back, from.mask_ctm);
         const double stroke = form->child->glyph ? ink.alpha : form->stroke_alpha;
         inherit_ink(&q->ink, &q->stroke_alpha, q->kind == STROKE, &ink, stroke);
-        if (q->kind == FORM && is_pair(q->child)) {
+        if (q->kind == FORM && own_opacities(q->child)) {
             Program *pair = take(arena, 1, sizeof *pair);
             if (!pair) return false;
             *pair = *q->child;
@@ -2706,17 +2706,20 @@ static bool needs_all(const Ahead *a, List l, const Scene *s)
 // Whether the painter of whole pages knows a way for marks that failed.
 static bool compositor(const Ahead *a) { return transparency_required(a->list, (Box){0, 0, a->im->w, a->im->h}); }
 
+static void rule_contrast(List list, Arena *arena);
 static void join_outlines(List list, Arena *arena);
 
 // Paints the marks in the list if they need no others: 1, or 0 if they do, 2 if a long page can do
 // without them, -1 if that failed. known: nothing that comes later depends on the page as a whole.
 static int paint_ahead(Ahead *a, Arena *arena, bool known)
 {
+    if (a->scene->painted_clip) return -1;
     const List l = next_marks(a);
     const bool all = needs_all(a, l, a->scene);
     if (all && a->covered) return 2;
     if (all || !(a->begun || a->covered || known)) return 0;
     a->r->contours.path = NULL;  // of a clip that will be gone
+    rule_contrast(l, arena);
     join_outlines(l, arena);
     bool ok = room_to_paint(a->im) && page_marks(a->r, a->im, l, arena, !a->begun, NULL);
     a->r->contours.path = NULL;
@@ -2901,6 +2904,22 @@ static bool isolated_rule(const Ruling *lines, int n, int begin, int end, const 
     return true;
 }
 
+// A stroke adjustment requested by the document also applies to a lone
+// rectangular frame. Use the same minimum as a device hairline, measured
+// along the wider axis so a stretched pen cannot grow past a pixel.
+static bool adjust_frame(Placed *op, NibChoice *choice)
+{
+    const Draw *d = op->draw;
+    Box box;
+    if (!d->adjust || d->path.n < 5 || !path_box(d->path, &box) || !nonempty(box)) return false;
+    const Vertex *v = d->path.v, *last = v + d->path.n - 1;
+    if (last->verb != CLOSE && (last->p.x != v->p.x || last->p.y != v->p.y)) return false;
+    const double scale = longest(op->ctm), width = scale * d->pen.width;
+    if (!(width > 0 && width < 1) || !isfinite(1 / scale)) return false;
+    *choice = (NibChoice){op, 1 / scale, true};
+    return true;
+}
+
 static void rule_contrast(List list, Arena *arena)
 {
     // Bound the sort and the number of copies even on large engineering drawings.
@@ -2920,6 +2939,10 @@ static void rule_contrast(List list, Arena *arena)
         int n = 0, m = 0;
         for (int i = 0; i < list.n; ++i)
             if (possible_rule(list.v + i)) {
+                if (adjust_frame(list.v + i, pens + m)) {
+                    ++m;
+                    continue;
+                }
                 int count = rulings(list.v + i, lines + n, pens + m);
                 n += count;
                 if (count) ++m;
@@ -3053,6 +3076,17 @@ static void join_outlines(List list, Arena *arena)
         }
         int needed = 0;
         for (int i = 0; i < count; ++i) needed += pens[i].joined;
+        // A dense mesh can exhaust the allowance for copies by itself.
+        // In that case keep the larger outlines, where a lost corner is
+        // visible. Decide by extent, independent of the order of painting.
+        if (needed > COPIES) {
+            needed = 0;
+            for (int i = 0; i < count; ++i) {
+                const Box b = pens[i].box;
+                if (fmax(b.x1 - b.x0, b.y1 - b.y0) < 8 * RULE_WIDTH) pens[i].joined = false;
+                needed += pens[i].joined;
+            }
+        }
         Draw *copy = needed && needed <= COPIES ? take(arena, (size_t)needed, sizeof *copy) : NULL;
         if (copy) for (int i = 0; i < count; ++i)
             if (pens[i].joined) {
@@ -3071,10 +3105,13 @@ static bool paint_rest(Ahead *a, Scene *s)
     Renderer *r = a->r;
     int left = 1 << 22;
     bool apart = blended(&s->notes, false, 0, &left);
+    if (s->painted_clip && !page_letters(s, true)) return false;
     if (!place_page(a, s, apart ? NOTES_APART : NOTES) || !room_to_paint(a->im)) return false;
     const List l = a->begun ? next_marks(a) : a->list;
-    if (!a->begun) rule_contrast(l, &s->marks);
+    rule_contrast(l, &s->marks);
     join_outlines(l, &s->marks);
+    if (s->painted_clip)
+        return !a->begun && !apart && clip_text(r->pool, a->im, l.v, l.n, &r->spare);
     if (a->begun && needs_all(a, l, s)) {
         a->whole = true;
         return false;

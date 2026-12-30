@@ -13,6 +13,7 @@ static inline Bytes piece(Bytes b, size_t at, size_t len)
     if (at >= b.len) return (Bytes){0};
     return (Bytes){b.data + at, len < b.len - at ? len : b.len - at};
 }
+Bytes sfnt_subtable(Bytes file, int which, const char *tag);
 Bytes sfnt_table(Bytes file, const char *tag);
 // Whether this font of a collection has the compact outlines of the first.
 bool sfnt_alike(Bytes file, int which);

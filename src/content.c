@@ -39,6 +39,8 @@ typedef struct {
     uint8_t text_mode;
     bool lent;     // the form is drawn with an opacity, a mode or a mask that its marks get from the painter
     bool dyed;     // in a cell without a color of its own or behind d1: no operator changes the color
+    bool separate; // TK false lets translucent glyphs darken one another
+    bool adjust;   // automatic stroke adjustment (SA)
     bool shape;    // opacity and masks belong to the shape of a mark (AIS)
     bool knocks;   // in a knockout group, where a mark without any opacity makes a hole
     double unit;   // how many pixels a unit of the program is long at most
@@ -94,6 +96,7 @@ typedef struct Parser {
     Matrix text_m, line_m;
     Builder path, glyphs;
     bool clipping_text;
+    Draw *text_group;  // a knockout for successive translucent letters of this BT
     bool shown;  // and it is painted, too
     Draw *first_letter, *last_letter;
     unsigned short_run, letter_batches;
@@ -463,12 +466,14 @@ static Program *glyph_program(Parser *parent, Obj dict, Matrix placed)
     if (p && p->lines) {
         // Only for lines and texts the rest of the state around matters (ISO 32000-1, 9.6.5).
         initial.pen = g->pen;
+        initial.adjust = g->adjust;
         initial.leading = g->leading;
         initial.char_space = g->char_space;
         initial.word_space = g->word_space;
         initial.hscale = g->hscale;
         initial.rise = g->rise;
         initial.text_mode = g->text_mode;
+        initial.separate = g->separate;
         p = glyph_from(parent, dict, res, initial);
     }
     return nest(parent->program, p, placed);
@@ -517,7 +522,7 @@ static double pen_reach(Path path, Pen pen)
 static Box mark_box(const Draw *d)
 {
     Box b = {INFINITY, INFINITY, -INFINITY, -INFINITY};
-    if (d->kind == FORM && d->child && is_pair(d->child)) {
+    if (d->kind == FORM && d->child && own_opacities(d->child)) {
         // Its group is as large as the program that it lies in, however little it paints.
         for (const Draw *e = d->child->first; e; e = e->next) b = hull(b, mark_box(e));
         return b;
@@ -1278,9 +1283,13 @@ static bool settle(Parser *p)
 static Draw *emit_into(Parser *p, Program *program, DrawKind kind)
 {
     Scene *s = p->scene;
-    // Text that is painted and is a clip then has the same edges twice, and its
-    // colour shines through what lies in the clip. fallback.c draws that finer.
-    if (++s->nodes > MAX_DRAWS || (p->g.clip && p->g.clip->shown)) return NULL;
+    if (++s->nodes > MAX_DRAWS) return NULL;
+    // A painted text clip shares its edges with the marks that follow.
+    // Keep this page together for a single coverage calculation.
+    if (p->g.clip && p->g.clip->shown) {
+        if (program != &s->page || s->flowing || s->dusty || (kind != FILL && kind != STROKE)) return NULL;
+        s->painted_clip = true;
+    }
     if (s->dusty && page_text(p) && !settle(p)) return NULL;
     Draw *op = take(marks(p), 1, sizeof *op);
     if (!op) return NULL;
@@ -1291,6 +1300,7 @@ static Draw *emit_into(Parser *p, Program *program, DrawKind kind)
     *op = (Draw){.kind = kind,
                  .ctm = p->g.ctm,
                  .clip = program == p->program ? p->g.clip : NULL,  // the parts of a pair are cut as a whole
+                 .adjust = kind == STROKE && p->g.adjust,
                  .shaped = shaped,
                  .stroke_alpha = p->g.stroke.alpha,
                  .ink = kind == STROKE ? p->g.stroke : p->g.fill,
@@ -1364,10 +1374,12 @@ static bool emit_points(Parser *p, PointRun *run, bool stroke)
     const int n = points_joined(run, longest(m)) ? 0 : points_count(run, FEW - p->loosened);
     const bool fits = points_fit(run, m, p->g.pen);
     const int most = p->loosened + n;
+    const double unit = stroke && n && !fits ? fabs(m.a) + fabs(m.b) : 0;
     bool together = fits && (!n || (!stroke && layer));
     while (run && !together) {
         Draw *d = emit(p, stroke ? STROKE : FILL);
-        const int made = d ? points_next(marks(p), &run, &d->path, &d->pen, &d->ink.color) : 0;
+        const int made = d ? points_next(marks(p), &run, &d->path, &d->pen, &d->ink.color,
+                                         p->loosened < FEW ? unit : 0) : 0;
         if (!made || (stroke && !show_line(p, p->program, d))) return false;
         p->loose = p->program->last;
         p->loosened += made + PATH;
@@ -1522,7 +1534,7 @@ static Program *paired_group(Parser *p)
 static int paint_now(Parser *p);
 
 // Whether marks can be painted before all of the page is read.
-static bool in_parts(const Scene *s) { return s->painter.paint && (!s->waits || s->decoded > LONG_TEXT); }
+static bool in_parts(const Scene *s) { return !s->painted_clip && s->painter.paint && (!s->waits || s->decoded > LONG_TEXT); }
 
 static bool in_window(Parser *p)
 {
@@ -2027,6 +2039,69 @@ static bool needless(const State *g, bool fill, bool stroke, int times)
     return (!fill || settled(&g->fill, times)) && (!stroke || settled(&g->stroke, times));
 }
 
+// A glyph drawn by itself has no earlier one to knock out. Where successive
+// fills are disjoint we can use the ordinary painter, even in a long text.
+static void close_letters(Parser *p)
+{
+    Draw *call = p->text_group;
+    if (!call) return;
+    p->text_group = NULL;
+    Program *group = call->child;
+    if (!group->first) return;
+    if (group->first != group->last) {
+        if (!group->text_group) return;  // the fill and outline of one glyph
+        Box box = {INFINITY, INFINITY, -INFINITY, -INFINITY};
+        bool overlap = false;
+        for (const Draw *d = group->first; d; d = d->next) {
+            if (d->kind != FILL) return;
+            const Box b = mark_box(d);
+            overlap |= nonempty(intersect(box, b));
+            box = hull(box, b);
+        }
+        if (overlap) {
+            Box bounds = intersect(group->box, widened(p->g.unit, box));
+            if (nonempty(bounds)) group->box = bounds;
+            return;
+        }
+        p->program->drawn += group->drawn - 1;
+        if (call == p->program->last) p->program->last = group->last;
+    }
+    for (Draw *d = group->first; d; d = d->next) d->clip = call->clip;
+    group->last->next = call->next;
+    *call = *group->first;
+}
+
+// The letters of a text object normally knock one another out (ISO 32000-1,
+// 9.3.8). Group adjacent translucent outlines of plain ink. An opaque run
+// already hides the ink beneath it. TK false paints glyphs one at a time.
+static Program *glyph_paint(Parser *p, bool fill, bool stroke)
+{
+    State *g = &p->g;
+    if (p->text && !g->separate && !g->knocks && !g->shape &&
+        !g->fill.mask && !g->stroke.mask && !g->fill.pattern && !g->stroke.pattern &&
+        g->fill.mode == NORMAL && g->stroke.mode == NORMAL) {
+        Draw *last = p->program->last;
+        if (last && last == p->text_group && last->clip == g->clip && !g->lent) {
+            last->child->text_group = true;
+            return last->child;
+        }
+        if ((fill && g->fill.alpha != 1) || (stroke && g->stroke.alpha != 1)) {
+            p->program->lending = true;
+            if (!g->lent) {
+                close_letters(p);
+                Program *group = paired_group(p);
+                if (group) {
+                    group->text_group = !(fill && stroke);
+                    p->text_group = p->program->last;
+                }
+                return group;
+            }
+        }
+    }
+    if (p->text_group) close_letters(p);
+    return fill && stroke && paired(p->program, g) ? paired_group(p) : p->program;
+}
+
 static bool show(Parser *p, Obj str)
 {
     if (!p->g.font && !p->g.font_size) return true;  // none was chosen
@@ -2078,8 +2153,8 @@ static bool show(Parser *p, Obj str)
             } else if (seen && mode != 3) {
                 if (((fill && p->g.fill.pattern) || (stroke && p->g.stroke.pattern)) && ++p->patterned > MAX_PATTERNED)
                     return false;
-                Program *target = p->program;
-                if (fill && stroke && paired(target, &p->g) && !(target = paired_group(p))) return false;
+                Program *target = glyph_paint(p, fill, stroke);
+                if (!target) return false;
                 if (!stroke) hold(p, glyph.path, m, 0);
                 bool ok = (!fill || letter(p, target, glyph.path, stroke ? NULL : glyph.stamp, m,
                                            !stroke && !clip && !glyph.procedure.kind)) &&
@@ -2637,13 +2712,16 @@ static bool graphics(Parser *p, Obj d)
         Obj v = resolve(f, object(&s));
         if (k.kind != NAME || v.kind <= INVALID) return false;
         if (name(k, "Type") || name(k, "OPM") || name(k, "RI") || word(v, "null") || vendor(k)) continue;
-        // Overprint concerns printing inks and has no effect on RGB. Stroke
-        // adjustment moves a line by less than a pixel, which our coverage
-        // does not need. Whether glyphs that overlap count as one (TK) is left to
-        // their order. Shape and opacity (AIS) only differ under a knockout group.
+        // Overprint concerns printing inks and has no effect on RGB.
+        // Shape and opacity (AIS) only differ under a knockout group.
         if (word(v, "true") || word(v, "false")) {
-            if (name(k, "OP") || name(k, "op") || name(k, "SA")) continue;
+            if (name(k, "SA")) {
+                p->g.adjust = word(v, "true");
+                continue;
+            }
+            if (name(k, "OP") || name(k, "op")) continue;
             if (name(k, "AIS")) p->g.shape = word(v, "true");
+            if (name(k, "TK")) p->g.separate = word(v, "false");
             if (name(k, "AIS") || name(k, "TK")) continue;
         }
         // The screen renderer uses its own curve and shading accuracy.
@@ -3314,6 +3392,7 @@ static bool operate(Parser *p, Obj *a, int count, unsigned op)
         // In a knockout group it makes no difference whether a text is one mark or
         // its glyphs are: the later ones replace the earlier ones in any case.
         if (p->clipping_text) return false;
+        close_letters(p);
         p->text = true;
         p->line_m = p->text_m = IDENTITY;
         return true;
@@ -3332,6 +3411,7 @@ static bool operate(Parser *p, Obj *a, int count, unsigned op)
             p->clipping_text = p->shown = false;
             p->glyphs.n = 0;
         }
+        close_letters(p);
         p->text = false;
         return true;
     case OP2('T', 'f'): {
@@ -3575,7 +3655,7 @@ static void allow(Scene *s, size_t more)
 // Take along what a parser still needs of the marks on the page, and forget the rest.
 static bool let_marks_go(Parser *p, Arena *kept)
 {
-    p->below = p->line = p->first_letter = p->last_letter = NULL;
+    p->below = p->line = p->first_letter = p->last_letter = p->text_group = NULL;
     p->tail = NULL;
     p->hand = NULL;
     p->seen_clip = NULL;
@@ -6523,6 +6603,7 @@ static bool parse(Scene *s, Program *program, State initial, Obj streams)
     }
     program->draws = s->nodes;
     bool valid = empty || read_text(p, streams);
+    if (valid && p->text_group) close_letters(p);
     if (!s->depth) {
         p->g = defaults();
         p->g.unit = initial.unit;

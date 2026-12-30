@@ -30,9 +30,10 @@ static inline void inherit_ink(Ink *ink, double *stroke_alpha, bool line, const 
         ink->mask_ctm = form->mask_ctm;
     }
 }
-// The group that content.c makes of a fill and its outline. As a whole it has the mode and the mask of its
-// marks, but the opacity is that of each.
-static inline bool is_pair(const Program *p) { return p->knockout && !p->object.kind; }
+// A synthetic knockout group inherits the outer opacity on its marks.
+// Only a fill paired with its own outline can use the two-mark shortcuts.
+static inline bool own_opacities(const Program *p) { return p->knockout && !p->object.kind; }
+static inline bool is_pair(const Program *p) { return own_opacities(p) && !p->text_group; }
 // Whether a mark is too transparent for a picture of 8 bits. What nobody sees when it is drawn once must
 // not become visible in some places when it is drawn a thousand times.
 static inline bool faint(const Draw *d, double alpha)

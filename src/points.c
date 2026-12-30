@@ -4,7 +4,7 @@
 #include <float.h>
 #include <string.h>
 
-enum { BAND = 4, PACK = 1024, STYLES = 256 };
+enum { BAND = 4, PACK = 1024, STYLES = 256, SPAN = 32 };
 typedef struct {
     double x0, y0, x1, y1;
 } Mark;
@@ -355,7 +355,7 @@ PointRun *points_scan(Arena *arena, Lexer *s, bool *stroke, Matrix ctm, Pen pen,
         if (!mark(&test, &m, &line)) return NULL;
         double sx = fabs(ctm.a) + fabs(ctm.b), sy = fabs(ctm.c) + fabs(ctm.d);
         if ((line && (pen.width <= 0 || !sy || fabs(sx / sy - 1) > 1e-10)) ||
-            fabs(m.x0 - m.x1) * sx + fabs(m.y0 - m.y1) * sy + (line ? sx * pen.width : 0) > 32)
+            fabs(m.x0 - m.x1) * sx + fabs(m.y0 - m.y1) * sy + (line ? sx * pen.width : 0) > SPAN)
             return NULL;
     }
     if (ahead) {
@@ -568,7 +568,7 @@ bool points_joined(const PointRun *run, double scale)
 
 // How many of the next marks have one pen and colour, and are neither on top of one of the last
 // few nor drawn before? At most a pack.
-static int alike(const PointRun *r, double width)
+static int alike(const PointRun *r, double width, double unit)
 {
     enum { SLOTS = 2 * PACK, LAST = 4 };
     uint32_t seen[SLOTS] = {0};
@@ -580,6 +580,10 @@ static int alike(const PointRun *r, double width)
             if (r->styles && r->dots[j].style != style) return n;
             for (int k = 0; k < w.n; ++k, ++n) {
                 const Mark m = in_row(&w, k);
+                // The prefix check in points_scan only sees the first few marks. A long
+                // stroke later in the run still needs its own pen and its own endpoints.
+                if (unit > 0 && (fabs(m.x1 - m.x0) + fabs(m.y1 - m.y0) + width) * unit > SPAN)
+                    return n ? n : 1;
                 if (n == PACK || noted(seen, SLOTS, place_key(m))) return n;
                 for (int i = 0; i < n && i < LAST; ++i)
                     if (on_top(m, last[i], r->stroke, width_of(r, j, width))) return n;
@@ -591,10 +595,10 @@ static int alike(const PointRun *r, double width)
 
 bool points_whole(const PointRun *run) { return !run->first; }
 
-int points_next(Arena *arena, PointRun **run, Path *path, Pen *pen, Color *color)
+int points_next(Arena *arena, PointRun **run, Path *path, Pen *pen, Color *color, double unit)
 {
     PointRun *r = *run;
-    const int points = r->stroke ? 2 : 5, all = alike(r, pen ? pen->width : 0);
+    const int points = r->stroke ? 2 : 5, all = alike(r, pen ? pen->width : 0, unit);
     if (r->styles) {
         const DotStyle *style = r->styles->v + r->dots[r->first].style;
         pen->width = style->width;
@@ -860,7 +864,7 @@ static bool shape(Shape *m, Point p, Point q, double r, int cap)
                  fmin(p.y, q.y) - margin,
                  fmax(p.y, q.y) + margin,
                  round};
-    return fabs(dx) + fabs(dy) + 2 * r <= 32;
+    return fabs(dx) + fabs(dy) + 2 * r <= SPAN;
 }
 
 // A run can go on with a mark much longer than the ones in the prefix.

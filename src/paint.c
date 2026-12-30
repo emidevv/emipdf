@@ -236,11 +236,36 @@ static bool room_for_one(Layout *o)
 
 static bool place_program(Layout *o, const Program *p, Matrix m, Box box, int depth);
 
+// A Type 3 glyph with multiple marks or internal clips stays as one form so the
+// joint clip sweep resolves abutting shapes and subpixel clips without seams.
+static bool keep_glyph(const Program *form, int depth)
+{
+    if (!form || !form->complete || form->group || !form->first || depth > 8) return false;
+    if (!depth) {
+        if (!form->glyph || form->drawn > 256 || form->blends || form->mingles) return false;
+        if (form->first == form->last && !form->first->clip && form->first->kind != FORM) return false;
+    }
+    for (const Draw *o = form->first; o; o = o->next) {
+        if (o->ink.pattern || o->ink.mask || o->ink.mode != NORMAL) return false;
+        if (o->kind == FILL || o->kind == STROKE) {
+            if (o->path.n > 8192) return false;
+        } else if (o->kind == SHADING) {
+            // vector_paint checks whether the shading is linear.
+        } else if (o->kind == FORM) {
+            if (!plain(o->ink) || o->stroke_alpha != 1 || !keep_glyph(o->child, depth + 1)) return false;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Puts the marks of a plain form in its place: 1, or 0 if it has to stay one mark, -1 if that failed.
 static int open_form(Layout *o, const Placed *op, Box seen, int depth)
 {
     List *l = o->list;
     const Program *form = op->draw->child;
+    if (keep_glyph(form, 0)) return 0;
     const Matrix inside = concat(op->ctm, form->matrix);
     const int start = l->n;
     int inspect = 4096;

@@ -458,10 +458,10 @@ static bool prepare(Plan *plan, Sequence *seq, Placed op, const Clip *clips, con
         bool knockout = plan->knockout;
         plan->knockout |= p->knockout;
         const Ink around = {.alpha = inherit ? inherit->alpha : 1};
-        const bool pair = inherit && is_pair(p);
+        const bool inside = inherit && own_opacities(p);
         const Load others = plan->load;
         plan->load = (Load){0};
-        if (!expand(plan, &children, p, base, op.bounds, clips, pair ? &around : NULL, stroke, depth + 1)) return false;
+        if (!expand(plan, &children, p, base, op.bounds, clips, inside ? &around : NULL, stroke, depth + 1)) return false;
         load = plan->load;
         plan->load = both(others, load);
         plan->knockout = knockout;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "installed.h"
 #include "memory.h"
+#include "program.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -31,7 +32,14 @@ typedef struct Font {
     bool mapped;
     char path[];
 } Font;
+typedef struct Standard {
+    struct Standard *next;
+    char name[32];
+    Bytes program;
+} Standard;
 struct Installed {
+    Standard *base;
+    bool scanned;
     Arena arena;
     Font *fonts;
     int entries;
@@ -101,14 +109,88 @@ static Bytes map_font(const char *path)
     return p == MAP_FAILED ? (Bytes){0} : (Bytes){p, (size_t)st.st_size};
 }
 
+#ifdef __APPLE__
+// Consult an installed collection only for an exact match of a standard
+// font's PostScript name. The rest of the engine reads the first face.
+static bool named_face(Bytes table, const char *wanted)
+{
+    size_t n = half(table, 2);
+    size_t len = strlen(wanted);
+    size_t strings = half(table, 4);
+    if (table.len < 6 + 12 * n || strings < 6 + 12 * n) return false;
+    for (size_t i = 0; i < n; i++) {
+        size_t row = 6 + 12 * i;
+        if (half(table, row + 6) != 6) continue;
+        unsigned platform = half(table, row);
+        if (platform != 1 && platform != 0 && platform != 3) continue;
+        size_t step = platform == 1 ? 1 : 2;
+        if (half(table, row + 8) != len * step) continue;
+        Bytes name = piece(table, strings + half(table, row + 10), len * step);
+        if (name.len != len * step) continue;
+        size_t j = 0;
+        for (; j < len; j++) {
+            unsigned ch = step == 1 ? byte_at(name, j) : half(name, 2 * j);
+            if (ch != (Byte)wanted[j]) break;
+        }
+        if (j == len) return true;
+    }
+    return false;
+}
+
+Bytes standard_program(Installed **all, const char *name)
+{
+    const char *file = NULL;
+    if (!strncmp(name, "Times-", 6)) file = "/System/Library/Fonts/Times.ttc";
+    if (!file || strlen(name) >= 32) return (Bytes){0};
+    if (!*all) {
+        // Use the existing cache. Standard faces do not need the directory scan.
+        if (!(*all = mem_zero(1, sizeof **all))) return (Bytes){0};
+    }
+    for (Standard *f = (*all)->base; f; f = f->next)
+        if (!strcmp(f->name, name)) return f->program;
+    Standard *f = take(&(*all)->arena, 1, sizeof *f);
+    if (!f) return (Bytes){0};
+    *f = (Standard){.next = (*all)->base};
+    strcpy(f->name, name);
+    (*all)->base = f;
+    Bytes b = map_font(file);
+    if (!b.len) return (Bytes){0};
+    size_t count = full(b, 8);
+    if (full(b, 0) == 0x74746366 && count && count <= 32 && 12 + 4 * count <= b.len && b.len <= (4u << 20)) {
+        for (size_t i = 0; i < count; i++) {
+            if (!named_face(sfnt_subtable(b, (int)i, "name"), name)) continue;
+            // A cache entry owns the view. Collection offsets are relative
+            // to the start of the file, so only its first index must change.
+            Byte *view = take(&(*all)->arena, b.len, 1);
+            if (view) {
+                memcpy(view, b.data, b.len);
+                memcpy(view + 12, b.data + 12 + 4 * i, 4);
+                f->program = (Bytes){view, b.len};
+            }
+            break;
+        }
+    }
+    munmap((void *)b.data, b.len);
+    return f->program;
+}
+#else
+Bytes standard_program(Installed **all, const char *name)
+{
+    (void)all;
+    (void)name;
+    return (Bytes){0};
+}
+#endif
+
 Bytes installed_font(Installed **all, const char *name)
 {
     static const char *const folders[] = {EMIPDF_FONTS};
     Name wanted;
     if (strlen(name) > 7 && name[6] == '+') name += 7;  // a part of the font
     if (!read_name(name, strlen(name), &wanted)) return (Bytes){0};
-    if (!*all) {
-        if (!(*all = mem_zero(1, sizeof **all))) return (Bytes){0};
+    if (!*all && !(*all = mem_zero(1, sizeof **all))) return (Bytes){0};
+    if (!(*all)->scanned) {
+        (*all)->scanned = true;
         for (size_t i = 0; i < sizeof folders / sizeof *folders; ++i) read_folder(*all, folders[i], 0);
     }
     Font *found = NULL;

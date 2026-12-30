@@ -74,9 +74,9 @@ bool codec_group_4(File *file, Obj params, int w, int h, bool *aligned, bool *bl
 bool load_mask(File *file, Obj mask, DecodedMask *out);
 // The two halves of a picture with an ordinary soft mask of eight bits: its
 // colours, and how much of each place is seen, a byte per sample. The mask is
-// nothing if it hides nothing. False if the mask has something special.
+// nothing if it hides nothing. Paired selects only planes on the same sample grid.
 bool load_colors(File *file, Obj resource, DecodedImage *img);
-bool load_veil(File *file, Obj resource, Buffer *samples, int *w, int *h);
+bool load_veil(File *file, Obj resource, Buffer *samples, bool paired, int *w, int *h);
 
 // Convert an inline Samples object (including 16-bit, CMYK, and deferred
 // CCITT/DCT inline streams) into a DecodedImage.

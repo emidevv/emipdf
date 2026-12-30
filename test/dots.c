@@ -107,7 +107,7 @@ int main(void)
         Path path;
         Pen pen = {.cap = 1};
         Color c;
-        CHECK(run && points_next(&arena, &run, &path, &pen, &c) && path.n == 2);
+        CHECK(run && points_next(&arena, &run, &path, &pen, &c, 0) && path.n == 2);
         CHECK(path.v[0].verb == MOVE && path.v[1].verb == LINE && path.v[0].p.x == circles[i].x &&
               path.v[1].p.y == circles[i].y);
         CHECK(pen.width == 2 * circles[i].r && c.r == circles[i].color.r && c.g == circles[i].color.g &&
@@ -130,7 +130,7 @@ int main(void)
     CHECK(run && !points_joined(run, 1));
     while (run) {
         Path path;
-        CHECK(points_next(&arena, &run, &path, NULL, NULL) && path.n % 5 == 0);
+        CHECK(points_next(&arena, &run, &path, NULL, NULL, 0) && path.n % 5 == 0);
         for (int i = 0; i < path.n; i += 5, ++seen) {
             const Vertex *p = path.v + i;
             double x = seen < EVEN ? 1000 + 3 * seen : 1000 + seen * seen % 97, back = seen % 3 && seen >= EVEN ? 2 : 0;
@@ -151,7 +151,7 @@ int main(void)
     seen = 0;
     for (run = points_scan(&arena, &q, &stroke, IDENTITY, (Pen){.width = 1}, false, NULL); run;) {
         Path path;
-        CHECK(stroke && points_next(&arena, &run, &path, NULL, NULL) && path.n >= 2 && path.n <= 4);
+        CHECK(stroke && points_next(&arena, &run, &path, NULL, NULL, 0) && path.n >= 2 && path.n <= 4);
         CHECK(path.n == 2 || path.v[0].p.x != path.v[2].p.x);
         seen += path.n / 2;
     }

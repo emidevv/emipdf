@@ -105,6 +105,7 @@ struct Draw {
     Draw *next;
     DrawKind kind;
     bool even, pattern_glyph;  // a patterned glyph retained in its own coordinates
+    bool adjust;               // automatic stroke adjustment requested by the graphics state
     bool letter, cell;         // a picture in a Type 3 glyph, one that is cut by the cell of a pattern
     bool vast;                 // a picture of so many samples that it is no strip of a larger one
     bool shaped;               // its opacity is one of its shape (AIS), which only matters in a knockout group
@@ -130,6 +131,7 @@ struct Program {
     Box box;
     Matrix matrix;
     bool isolated, group, knockout, pattern, complete;
+    bool text_group;  // an internal knockout enclosing translucent glyphs
     bool sets_paint;  // an opacity, a mode or a mask, in its own text
     bool inside;   // all marks lie within the box, which so clips nothing
     bool glyph;    // a Type 3 procedure, which starts with d0 or d1
@@ -191,6 +193,7 @@ struct Scene {
     struct Tones *tones;  // of shadings and pictures
     int width, height;
     struct Fragments *fragments;  // of the texts that were decoded by several threads
+    bool painted_clip;            // paint glyphs and what they clip in the same sweep
     bool flowing;                 // those of one are still coming, and the threads are busy with them
     struct Memo **memo, *running;  // programs by what they ran with, and those still being read
     unsigned memo_size, memo_count;

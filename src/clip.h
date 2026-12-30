@@ -15,6 +15,8 @@ int clip_run(const Placed *ops, int count);
 // This run takes at most so much of it.
 enum { SPARE_WORK = 40000000, SOME_WORK = 2000000 };  // less than a second for one thread, and 40 ms
 int clip_sequence(Pool *pool, Frame *im, const Placed *ops, int count, int64_t *spare, int64_t most);
+// A whole page of opaque paths with painted text clips.
+bool clip_text(Pool *pool, Frame *im, const Placed *ops, int count, int64_t *spare);
 // How many of the marks from a place on are painted from the front, where what is seen of a mark is what those after it
 // leave open: opaque ones, most of them in a few clips, that lie over each other nearly everywhere, or 0. What comes
 // before and after them is in no clip with them but boxes, as the edge of a clip must not be applied twice. So many

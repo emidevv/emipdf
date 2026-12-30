@@ -51,11 +51,15 @@ def check(work, binary):
 
     assert (255, 0, 0) in colors(modes[1]) and (0, 0, 255) not in colors(modes[1])
     assert {(255, 0, 0), (0, 0, 255)} <= colors(modes[2])
-    # Text that is shown and clips what follows is for the library. Text
-    # that only clips shows that inside its outlines and nowhere else.
+    # An opaque repaint must reach every covered part of a pixel exactly once.
+    # Mode 4 should leave no blue fringe, modes 5 and 6 the same red outline.
     green = "0 1 0 rg 0 0 100 72 re f 0 0 100 72 re W n 0 0 100 72 re f"
-    for mode in (4, 5, 6):
-        assert draw(mode, suffix=green) is None
+    for matrix in ("1 0 0 1", "1 .15 -.08 1", ".76 0 .22 .83"):
+        inside, stroke, both, only = [draw(mode, matrix, suffix=green) for mode in range(4, 8)]
+        assert inside and stroke and inside == only and stroke == both and inside != stroke
+        assert all(r == b and g == 255 for r, g, b in colors(inside))
+        assert (255, 0, 0) in colors(stroke) and all(r >= b for r, g, b in colors(stroke))
+        assert (0, 255, 0) in colors(inside) & colors(stroke)
     clipped = colors(draw(7, suffix=green))
     assert {(0, 255, 0), (255, 255, 255)} <= clipped and all(r == b and g == 255 for r, g, b in clipped)
     # The library cannot run a mask or a pattern while such a text is open.
@@ -131,4 +135,4 @@ if __name__ == "__main__":
         check(work, sys.argv[1])
         procedures(work, sys.argv[1])
         many(work, sys.argv[1])
-    print("Eight text modes, 16 pen or scale checks, two delayed clips, 16 procedures, eight refusals and 6000 patterned letters passed")
+    print("Eight text modes, 16 pen or scale checks, three shared-edge transforms, 16 procedures, five refusals and 6000 patterned letters passed")

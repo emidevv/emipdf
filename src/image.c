@@ -70,6 +70,7 @@ typedef struct {
     double dec_lo[3], dec_span[3];
     Box bounds;
     size_t row_bytes, bytes, used;
+    const Byte *opacity;  // attached gray samples, one weight per source pixel
     Byte *carry, *cur_buf, *prev_buf, *unpack_buf, *seen;
     uint16_t *u16_buf, *color_buf;
     void *pile;  // see add_pile()
@@ -267,9 +268,11 @@ static inline __attribute__((always_inline)) void lay_pixels(const Image *s, con
         const Footprint *c = &s->cols[x];
         const Sum64 *mid = &b->mid[x], *left = &b->left[x], *right = &b->right[x];
         double weight = k.area * c->area;
-        if (key)
-            weight = fmin(1, b->cov_vert[x] + (double)b->cov_mid[x] * ksx +
-                                 ((double)b->cov_left[x] * c->left + (double)b->cov_right[x] * c->right) * s->sy);
+        if (key) {
+            weight = b->cov_vert[x] + (double)b->cov_mid[x] * ksx +
+                     ((double)b->cov_left[x] * c->left + (double)b->cov_right[x] * c->right) * s->sy;
+            weight = fmin(1, s->opacity ? weight / 255 : weight);
+        }
         if (cover) *cover = 0;
         if (weight <= 0) continue;
         double v[3] = {b->vert[x].r + mid->r * k.both};
@@ -654,14 +657,14 @@ static inline __attribute__((always_inline)) void sum_samples(SampleKind kind, c
     uint64_t r = 0, g = 0, b = 0;
     if (seen) {
         for (int i = 0; i < n; ++i) {
-            const uint64_t k = seen[from + i], all = -k;
+            const uint64_t k = seen[from + i];
             const uint16_t *deep = kind == DEEP_COLORS ? q + 3 * i : kind == DEEP_PLACES ? e->pal16[p[i]] : NULL;
             const Byte *byte = kind == COLORS ? p + 3 * i : kind == PLACES ? e->pal8[p[i]] : NULL;
             *count += k;
-            r += all & (kind == GRAYS ? p[i] : kind == DEEP_GRAYS ? q[i] : byte ? byte[0] : deep[0]);
+            r += k * (kind == GRAYS ? p[i] : kind == DEEP_GRAYS ? q[i] : byte ? byte[0] : deep[0]);
             if (kind == GRAYS || kind == DEEP_GRAYS) continue;
-            g += all & (byte ? byte[1] : deep[1]);
-            b += all & (byte ? byte[2] : deep[2]);
+            g += k * (byte ? byte[1] : deep[1]);
+            b += k * (byte ? byte[2] : deep[2]);
         }
     } else if (kind == GRAYS) {
         for (int part; n > 0; n -= part, p += part) {
@@ -766,7 +769,7 @@ static bool sum_row(Image *s, int r, const void *row, bool may_advance_ring)
     if (may_advance_ring) advance_ring(s, y);
     const bool complete = start >= s->bounds.y0 && end <= s->bounds.y1 && end <= y + 1;
     Band *b = complete ? &s->ring[y % s->ring_count] : &s->split;
-    const Byte *seen = s->has_ckey ? s->seen : NULL;
+    const Byte *seen = s->opacity ? s->opacity + (size_t)r * s->width : s->has_ckey ? s->seen : NULL;
     b->active = true;
 #define ADD(kind)                                                   \
     case kind:                                                      \
@@ -1024,7 +1027,7 @@ static const void *row_samples(Image *s, const Byte *raw)
         unpack_sub8_row(raw, s->unpack_buf, count, s->bpc, scale);
         row = s->unpack_buf;
     } else row = raw;
-    if (s->has_ckey) mark_seen(s, row, s->seen);
+    if (s->has_ckey && !s->opacity) mark_seen(s, row, s->seen);
     if (e && e->grid) {
         codec_grid_row(e->grid, row, s->bpc == 16, s->width, s->color_buf);
         return s->color_buf;
@@ -2724,7 +2727,7 @@ static bool stream_picture(File *file, Frame *im, const Placed *op, bool bare, b
 // =========================================================================
 // Tier 2: Exact General Image Rasterizer
 //   - Axial & 90/270-degree transposed (fast row-coalesced exact box filter)
-//   - SMask / explicit ImageMask of any size, each pixel seen through its mean
+//   - SMask / explicit ImageMask, filtered with the colour on matching upright grids
 //   - Arbitrary rotated & skewed affine (exact convex polygon-vs-texel clipping)
 //   - Arbitrary non-rectangular clip paths, all 16 blend modes, gs soft masks
 // =========================================================================
@@ -5035,6 +5038,23 @@ static bool render_upright(Pool *pool, RenderJob *j, Matrix m)
     DecodedMask mask = {0};
     Veil veil = {0};
     bool ok = true;
+    // On matching grids filter colour times opacity. Otherwise a completely
+    // hidden sample can darken its visible neighbour. Borrow the planes for
+    // this draw only, since the same image can also be drawn at an angle.
+    DecodedImage paired;
+    RenderJob together;
+    if (j->mask && j->mask->w == j->img->w && j->mask->h == j->img->h &&
+        j->mask->interpolate == j->img->interpolate && !j->img->alpha && !j->img->bits && !j->img->stencil) {
+        const DecodedImage view = view_mask(j->mask);
+        if (view.alpha || (view.bits && reduced(pool, &view, view.w, view.h, &hole))) {
+            paired = *j->img;
+            paired.alpha = view.alpha ? view.alpha : hole.alpha;
+            together = *j;
+            together.img = &paired;
+            together.mask = NULL;
+            j = &together;
+        }
+    }
     if (j->mask) {
         mask = *j->mask;
         j->mask = &mask;
@@ -5377,7 +5397,8 @@ static void close_slant(Slant *k)
 
 // The part of a vast picture that is seen: its pixels, or its samples if they are larger. A mask or a stencil
 // has an opacity in each. place: where that part is.
-static bool load_part(File *file, Obj d, bool veil, Matrix m, Box seen, DecodedImage *img, Matrix *place)
+static bool load_part(File *file, Obj d, bool veil, Matrix m, Box seen, DecodedImage *img, Matrix *place,
+                      const Byte *opacity)
 {
     Image s;
     Axis x, y;
@@ -5385,6 +5406,13 @@ static bool load_part(File *file, Obj d, bool veil, Matrix m, Box seen, DecodedI
     pthread_mutex_init(&slant.lock, NULL);
     *img = (DecodedImage){0};
     bool ok = open_rows(file, d, veil, &s);
+    if (ok && opacity) {
+        // Use the colour-key accumulator with weights from 0 to 255 instead of 0 or 1.
+        ok = axial(m) && !s.jpeg && !s.has_ckey && desk_rows(&s) <= LENGTHY;
+        s.opacity = opacity;
+        s.has_ckey = true;
+        s.sample_scale /= 255;
+    }
     Box part = seen_part(m, seen), box = intersect(seen, mapped_box(m, (Box){0, 0, 1, 1}));
     box = (Box){floor(box.x0), floor(box.y0), ceil(box.x1), ceil(box.y1)};
     const bool slanted = ok && !axial(m) && too_many(m, part, box, s.width, s.height);
@@ -5436,7 +5464,7 @@ static bool draw_alone(File *file, Obj d, bool veil, Matrix m, int w, int h, Fin
     Frame im = {.w = w, .h = h};
     DecodedImage img = {0};
     DecodedMask mask = {0};
-    bool ok = beyond_codec(file, d) ? load_part(file, d, veil, m, op.bounds, &img, &op.ctm)
+    bool ok = beyond_codec(file, d) ? load_part(file, d, veil, m, op.bounds, &img, &op.ctm, NULL)
               : veil        ? load_mask(file, d, &mask)
                             : load_colors(file, d, &img) && all_opaque(&img, NULL);
     if (ok && mask.w) img = view_mask(&mask);
@@ -5483,8 +5511,14 @@ static bool reduced_picture(File *file, Frame *im, const Placed *op, View *view)
     if (view) seen = page;
     DecodedImage img = {0};
     bool ok = true;
-    if (!masked) ok = load_part(file, d, stencil, op->ctm, seen, &img, &part.ctm);
-    else {
+    Buffer opacity = {0};
+    int mw, mh;
+    if (!masked) ok = load_part(file, d, stencil, op->ctm, seen, &img, &part.ctm, NULL);
+    else if (!stencil && axial(op->ctm) && load_veil(file, d, &opacity, true, &mw, &mh) &&
+             load_part(file, d, false, op->ctm, seen, &img, &part.ctm, opacity.data)) {
+        discard(&opacity);
+    } else {
+        discard(&opacity);
         // Each pixel shows the mean of the colours in it through the mean of the mask.
         if (stencil || field(resolve(file, soft), "Matte").kind) return false;
         const Box box = intersect(seen, mapped_box(op->ctm, (Box){0, 0, 1, 1}));
@@ -5530,7 +5564,7 @@ static bool veiled_cutout(File *file, const Placed *op, Cutout *s)
     Buffer samples = {0};
     int w, h;
     if (!soft.kind || field(d, "Mask").kind || field(d, "SMaskInData").kind || maybe_smoothed(file, d, m) ||
-        maybe_smoothed(file, soft, m) || !load_veil(file, d, &samples, &w, &h))
+        maybe_smoothed(file, soft, m) || !load_veil(file, d, &samples, false, &w, &h))
         return false;
     Frame im = {.w = s->w, .h = s->h, .data = mem_zero((size_t)s->w * (size_t)s->h, 3)};
     DecodedImage own = {0};

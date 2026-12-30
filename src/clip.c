@@ -852,7 +852,11 @@ static bool add_mark(Drawing *d, Scope *scope, const Draw *op, Matrix m, int dep
         const Matrix base = concat(m, p->matrix);
         const bool whole = only_boxes(scope, op->clip) && matrix_ok(base) && axial(base);
         Outline window = {0};
-        Scope child = {.root = &window, .base = base, .bounds = scope->bounds, .group = scope->group, .curbed = !whole};
+        Scope child = {.root = p->glyph ? r : &window,
+                       .base = base,
+                       .bounds = scope->bounds,
+                       .group = scope->group,
+                       .curbed = !whole || p->glyph};
         Group *group = NULL;
         if (p->group) {
             group = take(&d->arena, 1, sizeof *group);
@@ -861,9 +865,9 @@ static bool add_mark(Drawing *d, Scope *scope, const Draw *op, Matrix m, int dep
             d->last = group;
             child.group = group;
         }
-        bool ok = matrix_ok(base) && box_clip(d, r, child.bounds, whole ? IDENTITY : base,
-                                              whole ? clip_area(base, p->box) : p->box, &window);
-        for (const Draw *o = p->first; ok && window.n && o; o = o->next)
+        bool ok = matrix_ok(base) && (p->glyph || box_clip(d, r, child.bounds, whole ? IDENTITY : base,
+                                                           whole ? clip_area(base, p->box) : p->box, &window));
+        for (const Draw *o = p->first; ok && child.root->n && o; o = o->next)
             ok = add_mark(d, &child, o, concat(base, o->ctm), depth + 1);
         if (group) group->end = d->count;
         release_scope(&child);
@@ -2676,15 +2680,18 @@ int clip_run(const Placed *ops, int count)
     const Draw *d = ops->draw;
     int left = 2000000;
     if (!d->clip) {
-        // place() leaves non-axial form BBoxes in the draw list.
+        // place() leaves non-axial form BBoxes and multi-part/clipped Type 3 glyphs in the draw list.
         if (d->kind != FORM || !d->child || d->child->group || !plain(d->ink) ||
-            axial(concat(ops->ctm, d->child->matrix)))
+            (!d->child->glyph && axial(concat(ops->ctm, d->child->matrix))))
             return 0;
         return vector_paint(d, ops->ctm, 0, false, &left);
     }
     bool nested = count > 1 && ops[1].draw->clip && ops[1].draw->clip->parent == d->clip;
     Box box;
     Placed part[2];
+    if (d->kind == FORM && d->child && d->child->glyph && !d->child->group && plain(d->ink) &&
+        rectangular_clip(ops, &box))
+        return vector_paint(d, ops->ctm, 0, false, &left);
     if (!nested && (d->kind != FORM || plain_pair(ops, part)) && rectangular_clip(ops, &box)) {
         // Intersect an isolated curved fill with a restrictive box at
         // the same tolerance as a box filled through a curved clip.
@@ -2723,7 +2730,8 @@ int clip_run(const Placed *ops, int count)
     return n;
 }
 
-int clip_sequence(Pool *pool, Frame *im, const Placed *ops, int count, int64_t *spare, int64_t most)
+static int sequence(Pool *pool, Frame *im, const Placed *ops, int count, int64_t *spare, int64_t most,
+                    int64_t extra)
 {
     if (count < 1) return 0;
     // A box as the only clip takes all pixels that it touches, as it does among other marks.
@@ -2755,7 +2763,7 @@ int clip_sequence(Pool *pool, Frame *im, const Placed *ops, int count, int64_t *
         // putting the boundaries of unrelated marks into the same sweep.
         if (framed_marks(ops, count, false)) return 0;
     }
-    Drawing d = {.sweep.work = 2000000 + INT64_C(20000) * count};
+    Drawing d = {.sweep.work = 2000000 + INT64_C(20000) * count + extra};
     Shares *shares = NULL;
     Cover cover = {0};
     int ok = -1;
@@ -2763,6 +2771,7 @@ int clip_sequence(Pool *pool, Frame *im, const Placed *ops, int count, int64_t *
         ok = boxes ? clipped_boxes(ops, count, &d) == count : place_shares(pool, &d, &cover, ops, count, &shares);
         if (ok && boxes) cover_marks(&cover, &d);
         if (ok) {
+            if (d.sweep.work < extra) *spare -= extra - d.sweep.work;
             ok = raster_scene(pool, im, &d, &cover, spare, most);
             if (ok == 2 && peel(pool, im, &d)) ok = 1;
         } else if (d.sweep.work < 0) ok = 2;
@@ -2772,6 +2781,24 @@ int clip_sequence(Pool *pool, Frame *im, const Placed *ops, int count, int64_t *
     mem_free(cover.top);
     mem_free(cover.known);
     return ok;
+}
+
+int clip_sequence(Pool *pool, Frame *im, const Placed *ops, int count, int64_t *spare, int64_t most)
+{
+    return sequence(pool, im, ops, count, spare, most, 0);
+}
+
+bool clip_text(Pool *pool, Frame *im, const Placed *ops, int count, int64_t *spare)
+{
+    if (count < 1 || count > 4096) return false;
+    for (int i = 0; i < count; ++i) {
+        const Draw *d = ops[i].draw;
+        if ((d->kind != FILL && d->kind != STROKE) || !plain(d->ink)) return false;
+    }
+    // Computing separate coverages would leave fringes of the glyph colour.
+    // Outlining the letters can use part of the page's own work allowance.
+    memset(im->data, 255, (size_t)im->w * im->h * 3);
+    return sequence(pool, im, ops, count, spare, SPARE_WORK, *spare) == 1;
 }
 
 // Repeated words, emblems and masks often differ only by a translation.

@@ -8121,7 +8121,7 @@ bool load_colors(File *file, Obj orig, DecodedImage *img)
     return load_decoded_image_uncached(file, resolve(file, orig), true, img, &none);
 }
 
-bool load_veil(File *file, Obj orig, Buffer *samples, int *width, int *height)
+bool load_veil(File *file, Obj orig, Buffer *samples, bool paired, int *width, int *height)
 {
     const Obj picture = resolve(file, orig), d = get(file, picture, "SMask");
     if (picture.kind != DICT || d.kind != DICT || !name(get(file, d, "Subtype"), "Image") || field(d, "Matte").kind ||
@@ -8134,7 +8134,14 @@ bool load_veil(File *file, Obj orig, Buffer *samples, int *width, int *height)
         (decode.kind && !word(decode, "null") && !numbers(decode, range, 2)) || range[0] != 0 || range[1] != 1 ||
         !natural(get(file, d, "BitsPerComponent"), 8, &bits) || bits != 8 ||
         !natural(get(file, d, "Width"), 32768, &w) || !natural(get(file, d, "Height"), 32768, &h) || !w || !h ||
-        w * h > MAX_IMAGE_PIXELS)
+        w * h > (paired ? MAX_STREAM_BYTES : MAX_IMAGE_PIXELS))
+        return false;
+    // Aligned planes should be resampled together by the regular decoder.
+    size_t iw, ih;
+    const bool aligned = natural(get(file, picture, "Width"), 32768, &iw) &&
+                         natural(get(file, picture, "Height"), 32768, &ih) && iw == w && ih == h &&
+                         word(get(file, picture, "Interpolate"), "true") == word(get(file, d, "Interpolate"), "true");
+    if (paired != aligned)
         return false;
     bool jpx = false, empty = false;
     if (!decode_image_stream(file, d, (int)w, (int)h, 1, 8, samples, &jpx, &empty) || jpx || empty ||

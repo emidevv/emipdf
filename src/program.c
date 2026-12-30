@@ -23,6 +23,7 @@ static Bytes table_of(Bytes file, int which, const char *tag)
     size_t at = sfnt_entry(file, which, tag);
     return at ? piece(file, full(file, at + 8), full(file, at + 12)) : (Bytes){0};
 }
+Bytes sfnt_subtable(Bytes file, int which, const char *tag) { return table_of(file, which, tag); }
 Bytes sfnt_table(Bytes file, const char *tag) { return table_of(file, 0, tag); }
 
 bool sfnt_alike(Bytes file, int which)
@@ -149,8 +150,11 @@ Charts charts(Bytes file, int which)
         // Nobody believes one of these if anything is wrong with its groups. More than a few are not looked through.
         if ((format == 8 || format > 10) && (++looks > 16 || !rising(map))) continue;
         m.any = true;
-        const int rank = owner == 3 && kind == 10 ? 4 : owner == 3 && kind == 1 ? 3
-                         : owner ? 0 : kind == 4 || kind == 6 ? 2 : 1;
+        const int rank = owner == 3 && kind == 10 ? 5
+                         : !owner && (kind == 4 || kind == 6) && format >= 10 ? 4
+                         : owner == 3 && kind == 1 ? 3
+                         : !owner && kind == 3 ? 2
+                         : !owner ? 1 : 0;
         if (rank > best) {
             best = rank;
             m.unicode.text = map;

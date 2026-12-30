@@ -1368,6 +1368,13 @@ static int program(Face *f, File *file, Obj desc)
 
 enum { FIXED = 1, SERIF = 2, SYMBOLIC = 4, NONSYMBOLIC = 32, ITALIC = 64, FORCE_BOLD = 1 << 18 };
 
+static bool use_installed(Face *f, Bytes b)
+{
+    if (!b.len || program_kind(b) != TRUETYPE || !other_program(f, b)) return false;
+    f->kind = TRUETYPE;
+    return f->installed = f->stretch = true;
+}
+
 // A stand-in for a font that is not in the file. The library knows the usual
 // names of the standard fonts, whose widths fit. Other fonts are chosen by
 // their style and fitted to the widths in the PDF.
@@ -1387,6 +1394,7 @@ static bool substitute(Face *f, Obj d, unsigned flags, bool described)
     // Without a description there is no better guess than Times.
     if (known == given && !described && !f->cid) {
         known = "Times-Roman";
+        if (use_installed(f, standard_program(&f->owner->installed, known))) return true;
         f->stretch = true;
     }
     if (known != given) data = fz_lookup_base14_font(NULL, known, &len);
@@ -1404,8 +1412,8 @@ static bool substitute(Face *f, Obj d, unsigned flags, bool described)
     return built_in(f);
 }
 
-// The font itself, if the file only names it or brings it damaged and it is installed
-// on this machine. The standard fonts have stand-ins that are the same everywhere.
+// Prefer an installed face when a file only names the font or brings it damaged.
+// For a standard name use the matching PostScript face, never a guess.
 static bool installed(Face *f, Obj d)
 {
     char text[128];
@@ -1413,11 +1421,11 @@ static bool installed(Face *f, Obj d)
     const char *given = n.kind == NAME ? plain_name(n.raw, text) : NULL;
     if (!given) return false;
     const char *known = pdf_clean_font_name(given);
-    if (known != given && (!strcmp(known, given) || !strcmp(known, "Symbol") || !strcmp(known, "ZapfDingbats"))) return false;
-    const Bytes b = installed_font(&f->owner->installed, given);
-    if (program_kind(b) != TRUETYPE || !other_program(f, b)) return false;
-    f->kind = TRUETYPE;
-    return f->installed = f->stretch = true;
+    if (known != given && (!strcmp(known, given) || !strcmp(known, "Symbol") || !strcmp(known, "ZapfDingbats"))) {
+        if (f->cid || strcmp(given, known)) return false;
+        return use_installed(f, standard_program(&f->owner->installed, given));
+    }
+    return use_installed(f, installed_font(&f->owner->installed, given));
 }
 
 static const char *const *known_encoding(Obj v)
@@ -1623,11 +1631,12 @@ static bool load(Face *f, File *file, Obj d)
     if (!d.kind) {
         // A missing font name supplies neither an encoding nor widths.
         // Like the library, use a standard serif face at its own advances.
-        int len = 0;
-        const Byte *data = fz_lookup_base14_font(NULL, "Times-Roman", &len);
         f->base = fz_glyph_name_from_adobe_standard;
         f->usual = NAN;
         f->limit = 256;
+        if (use_installed(f, standard_program(&f->owner->installed, "Times-Roman"))) return true;
+        int len = 0;
+        const Byte *data = fz_lookup_base14_font(NULL, "Times-Roman", &len);
         return data && len > 0 && stands_in(f, data, len);
     }
     Obj type = get(file, d, "Subtype");
@@ -1902,7 +1911,7 @@ static int simple_glyph(Face *f, int code, bool *blank)
 static int composite_glyph(Face *f, int cid, bool *blank)
 {
     if (f->unicode.part[0]) {
-        int unicode = map_character(&f->unicode, (unsigned)cid);
+        int unicode = map_character(&f->unicode, (unsigned)cid, 0);
         *blank = unicode == 32 || unicode == 160 || unicode == 0x3000;
         int gid = unicode > 0 ? by_character(f, unicode) : 0;
         if (gid || !f->installed) return gid ? gid : unicode > 0 ? -1 : -2;
@@ -2038,9 +2047,10 @@ static bool next_character(const Face *f, Bytes text, size_t *i, int *code)
     }
     const Bytes rest = piece(text, *i, SIZE_MAX);
     unsigned value = 0;
-    int n = map_code(&f->cmap, rest, &value);
+    int matched = 0;
+    int n = map_code(&f->cmap, rest, &value, &matched);
     if (!n) return false;
-    *code = map_character(&f->cmap, value);
+    *code = matched ? map_character(&f->cmap, value, matched) : -1;
     if (*code >= f->limit || (*code < 0 && f->local)) return false;
     // Viewers do not agree on the width of the other characters.
     if (*code >= 0 && f->local && n == 1 && (*rest.data != ' ' || rest.len > 1)) return false;

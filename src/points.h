@@ -30,7 +30,8 @@ bool points_joined(const PointRun *run, double scale);
 // The next ones of the same pen and colour, as long as none of them lies on one of the last few or
 // at the place of another one: all readers paint such marks one by one, which makes their edges darker.
 // How many are they? 0 without memory.
-int points_next(Arena *arena, PointRun **run, Path *path, Pen *pen, Color *color);
+// With a positive device scale, emit any stroke too long for a packet as a path of its own.
+int points_next(Arena *arena, PointRun **run, Path *path, Pen *pen, Color *color, double unit);
 // Has none of the marks of the first pack become a path?
 bool points_whole(const PointRun *run);
 // Front-to-back continuous span subtraction counts opaque overlaps once.
