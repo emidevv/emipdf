@@ -1724,13 +1724,13 @@ static bool compressed(Bits *b, Output *o, const Decoder *dec, bool use_fast)
 // end, and neither a final block nor a checksum.
 static bool ends_flushed(Bytes in) { return !memcmp(in.data + in.len - 4, "\0\0\377\377", 4); }
 
-static bool decode(Bytes in, Output *o)
+static bool decode(Bytes in, Output *o, size_t *consumed)
 {
     if (in.len < 6 || in.len > SIZE_MAX / 8 || (in.data[0] & 15) != 8 || in.data[0] > 0x78 || (in.data[1] & 32) ||
         (in.data[0] * 256 + in.data[1]) % 31)
         return false;
     const size_t all = in.len * 8;
-    const bool flushed = ends_flushed(in);
+    const bool flushed = !consumed && ends_flushed(in);
     Bits b = {in.data, 16, flushed ? all : all - 32};
     size_t released = 0;
     Decoder dec;
@@ -1771,7 +1771,10 @@ static bool decode(Bytes in, Output *o)
     } while (!final);
     if (b.bit > all - 32) return false;
     const Byte *z = in.data + ((b.bit + 7) >> 3);
-    return emit(o, true) && o->adler == ((uint32_t)z[0] << 24 | (uint32_t)z[1] << 16 | (uint32_t)z[2] << 8 | z[3]);
+    if (!emit(o, true) || o->adler != ((uint32_t)z[0] << 24 | (uint32_t)z[1] << 16 | (uint32_t)z[2] << 8 | z[3]))
+        return false;
+    if (consumed) *consumed = (size_t)(z - in.data) + 4;
+    return true;
 }
 
 // Parallel DEFLATE with symbolic history, as published by Kerbiriou
@@ -3625,12 +3628,22 @@ static bool parallel_decode(Bytes src, Buffer *out, size_t limit, Pool *pool)
     return ok;
 }
 
+size_t flate_member(Bytes in, Buffer *out, size_t limit)
+{
+    if (out->len || out->cap > limit) return 0;
+    Output o = {.buf = out, .limit = limit, .adler = 1};
+    size_t used = 0;
+    if (decode(in, &o, &used)) return used;
+    out->len = 0;
+    return 0;
+}
+
 bool flate(Bytes in, Buffer *out, size_t limit, Pool *pool)
 {
     if (out->len || out->cap > limit) return false;
     if (parallel_decode(in, out, limit, pool)) return true;
     Output o = {.buf = out, .limit = limit, .adler = 1};
-    return decode(in, &o);
+    return decode(in, &o, NULL);
 }
 
 bool flate_append(Bytes in, Buffer *out, size_t limit, Pool *pool)
@@ -3640,7 +3653,7 @@ bool flate_append(Bytes in, Buffer *out, size_t limit, Pool *pool)
     if (!before) return flate(in, out, limit, pool);
     if (parallel_decode(in, out, limit, pool)) return true;
     Output o = {.buf = out, .limit = limit, .from = before, .adler = 1};
-    if (decode(in, &o)) return true;
+    if (decode(in, &o, NULL)) return true;
     out->len = before;
     return false;
 }
@@ -3651,7 +3664,7 @@ size_t flate_peek(Bytes in, Byte *scratch, size_t cap)
     // The limit equals the supplied capacity, so reserve cannot grow it.
     Buffer view = {.data = scratch, .cap = cap};
     Output o = {.buf = &view, .limit = cap, .adler = 1};
-    (void)decode(in, &o);
+    (void)decode(in, &o, NULL);
     return view.len;
 }
 
@@ -3660,7 +3673,7 @@ bool flate_send(Bytes in, Sink sink, void *ctx, size_t limit)
     if (!sink) return false;
     Buffer b = {0};
     Output o = {.buf = &b, .limit = limit, .sink = sink, .ctx = ctx, .adler = 1};
-    bool ok = decode(in, &o);
+    bool ok = decode(in, &o, NULL);
     discard(&b);
     return ok;
 }
@@ -3670,7 +3683,7 @@ bool flate_give(Bytes in, Keeper keep, void *ctx, size_t limit)
     if (!keep) return false;
     Buffer b = {0};
     Output o = {.buf = &b, .limit = limit, .keep = keep, .ctx = ctx, .adler = 1};
-    bool ok = decode(in, &o);
+    bool ok = decode(in, &o, NULL);
     ok = keep(ctx, (Bytes){0}, &b) && ok;
     discard(&b);
     return ok;

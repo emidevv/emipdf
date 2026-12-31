@@ -2117,7 +2117,9 @@ static bool knock(Renderer *r, const Layer *l, const Placed *op, Arena *arena)
     bool ok = outline && cover && sheet_new(&k.mark, w, h, l->marks.black.data != NULL);
     if (ok) {
         *outline = *op->draw;
-        ok = bare(r, outline, true);
+        // With AIS the alpha and soft mask contribute to the shape
+        // that replaces earlier marks, as well as to the paint itself.
+        ok = bare(r, outline, !op->draw->shaped);
         if (!k.ground) lay_papers(&k.mark, 255);
         else ok = layer_copy(r->pool, &(Layer){.below = l->below, .marks = k.mark, .x0 = k.left, .y0 = k.top}) && ok;
     }
@@ -2148,7 +2150,7 @@ static bool knock_out(Renderer *r, Layer *l, List list, Arena *arena)
         const List some = {list.v + i, end - i, end - i, 0};
         const Placed *op = list.v + end;
         if (some.n) ok = cover_sheet(r, &l->marks, some, arena);
-        else if (op->draw->kind == FORM && !op->draw->child->group) {
+        else if (op->draw->kind == FORM && !op->draw->child->group && !op->draw->shaped) {
             List marks = {0};
             ok = unfold(op, &marks, arena) && knock_out(r, l, marks, arena);
             mem_free(marks.v);
@@ -2585,7 +2587,7 @@ static bool clip_layer(Renderer *r, Frame *im, const Placed *ops, int count, con
         const Ink white = {.color = {1, 1, 1}, .alpha = 1};
         Draw all = {.kind = FILL, .ctm = IDENTITY, .clip = outer, .path = view_path(&path), .ink = white};
         Placed at = {&all, IDENTITY, base, window};
-        if (heavy) {
+        if (heavy && !clip_long(&shape, &at, &r->spare, SPARE_WORK)) {
             Draw edge = {.kind = FILL, .clip = outer->parent, .path = outer->path, .even = outer->even, .ink = white};
             Placed mask = {&edge, concat(base, outer->ctm), base, window};
             ok = matrix_ok(mask.ctm) &&
@@ -2818,8 +2820,9 @@ static int by_position(const void *x, const void *y)
 static bool possible_rule(const Placed *op)
 {
     const Draw *d = op->draw;
-    return d->kind == STROKE && !d->pen.dash && d->path.n >= 2 && !d->letter &&
-           plain(d->ink) && axial(op->ctm) && axial(d->ctm);
+    return d->kind == STROKE && d->path.n >= 2 && !d->letter &&
+           plain(d->ink) && axial(op->ctm) && axial(d->ctm) &&
+           (!d->pen.dash || (!d->pen.cap && d->path.n == 2 && d->pen.dash->n == 2));
 }
 
 // Some table borders are outlined strips. If both sides fit within two
@@ -2883,7 +2886,18 @@ static int rulings(Placed *op, Ruling *out, NibChoice *choice)
         double at = up ? a.x : a.y;
         out[count++] = (Ruling){at, up ? y0 : x0, up ? y1 : x1, choice, up};
     }
-    *choice = (NibChoice){op, RULE_WIDTH / scale, true};
+    double target = RULE_WIDTH;
+    if (d->pen.dash) {
+        // Dots smaller than a pixel lose contrast in both directions.
+        // Preserve the phase, length and pitch. Make a dot at most as
+        // wide as it is long, fading out the adjustment on longer dashes.
+        const double along = out[0].vertical ? hypot(m.b, m.d) : hypot(m.a, m.c);
+        const double on = along * d->pen.dash->lengths[0], off = along * d->pen.dash->lengths[1];
+        if (!(on > 0 && on < 2 && off >= 1 && out[0].hi - out[0].lo >= 3 * (on + off))) return 0;
+        target = fmin(fmin(target, off - 1), fmin(on, 2 - on));
+        if (!(target > scale * d->pen.width)) return 0;
+    }
+    *choice = (NibChoice){op, target / scale, true};
     return count;
 }
 
@@ -3010,9 +3024,14 @@ static bool meet(const Outline *u, const Outline *v)
 
 static bool fine_outline(const Placed *op)
 {
-    if (!possible_rule(op) || op->draw->path.n > 256) return false;
+    if (!possible_rule(op) || op->draw->pen.dash || op->draw->path.n > 256) return false;
     double width = longest(op->ctm) * op->draw->pen.width;
-    return width >= UNSEEN && width < RULE_WIDTH;
+    if (!(width >= UNSEEN && width < RULE_WIDTH)) return false;
+    // Two curves can share a point without forming the corner of a rule.
+    const Path path = op->draw->path;
+    for (int i = 0; i < path.n; ++i)
+        if (path.v[i].verb == CONTROL) return false;
+    return true;
 }
 
 static void join_outlines(List list, Arena *arena)
@@ -3026,7 +3045,7 @@ static void join_outlines(List list, Arena *arena)
             room += n;
             ++paths;
         }
-    if (paths < 2) return;
+    if (!paths) return;
     Corner *corners = mem_new((size_t)room, sizeof *corners);
     Outline *pens = mem_new((size_t)paths, sizeof *pens);
     if (corners && pens) {
@@ -3061,7 +3080,13 @@ static void join_outlines(List list, Arena *arena)
                 Point at = {round(p.x * 64), round(p.y * 64)};
                 if (isfinite(at.x) && isfinite(at.y)) corners[n++] = (Corner){at, count};
             }
-            if (n > begin) pens[count++] = (Outline){op, b, width, false};
+            // The outline of a filled box has to stand out from the
+            // background of the box even when no other cell touches it.
+            const Placed *fill = i ? list.v + i - 1 : NULL;
+            const bool border = fill && fill->draw->kind == FILL && plain(fill->draw->ink) &&
+                                fill->draw->clip == op->draw->clip && !memcmp(&fill->ctm, &op->ctm, sizeof op->ctm) &&
+                                same_path(fill->draw->path, path) && path_box(path, &cell);
+            if (n > begin) pens[count++] = (Outline){op, b, width, border};
         }
         qsort(corners, (size_t)n, sizeof *corners, by_corner);
         for (int i = 0, end; i < n; i = end) {
@@ -3099,6 +3124,46 @@ static void join_outlines(List list, Arena *arena)
     mem_free(pens);
 }
 
+// A solid-colour fill of a clip's own path, or of a rectangle
+// containing every control point, is exactly the clip's interior.
+// Retain its winding rule. A clip shared by neighbouring marks must
+// stay with its layer, so the group sees the edge only once.
+static void own_outlines(List list, Arena *arena)
+{
+    int copies = 8192, left = 1 << 22;
+    for (int i = 0; i < list.n; ++i) {
+        Placed *op = list.v + i;
+        const Draw *d = op->draw;
+        const Clip *c = d->clip;
+        if (!c || c->parent || c->whole || c->shown || d->kind != FILL ||
+            (d->path.n != c->path.n && d->path.n > 6))
+            continue;
+        if (c->path.n > left) return;
+        left -= c->path.n;
+        if ((i && clip_up(list.v[i - 1].draw->clip, 1) == c) ||
+            (i + 1 < list.n && clip_up(list.v[i + 1].draw->clip, 1) == c))
+            continue;
+        Matrix m = concat(op->base, c->ctm);
+        if (memcmp(&m, &op->ctm, sizeof m)) continue;
+        if (!same_outline(d, c)) {
+            // The visibility sweep resolves overlapping opaque clips together.
+            // Keep those boxes intact, including boxes over clipped text.
+            Box box, bounds;
+            if (plain(d->ink) || d->ink.pattern || d->pattern_glyph || d->letter || d->cell || d->stamp ||
+                d->path.n > 6 || !c->path.n || c->path.n > 1024 || memcmp(&d->ctm, &c->ctm, sizeof m) ||
+                !path_box(d->path, &box) || path_box(c->path, &bounds) || !contains(box, path_hull(c->path)))
+                continue;
+        }
+        Draw *fill = take(arena, 1, sizeof *fill);
+        if (!fill) return;
+        *fill = *d;
+        fill->clip = NULL;
+        fill->path = c->path;
+        fill->even = c->even;
+        op->draw = fill;
+        if (!--copies) return;
+    }
+}
 
 static bool paint_rest(Ahead *a, Scene *s)
 {
@@ -3110,6 +3175,7 @@ static bool paint_rest(Ahead *a, Scene *s)
     const List l = a->begun ? next_marks(a) : a->list;
     rule_contrast(l, &s->marks);
     join_outlines(l, &s->marks);
+    if (!s->painted_clip) own_outlines(l, &s->marks);
     if (s->painted_clip)
         return !a->begun && !apart && clip_text(r->pool, a->im, l.v, l.n, &r->spare);
     if (a->begun && needs_all(a, l, s)) {

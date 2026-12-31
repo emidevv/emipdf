@@ -55,6 +55,51 @@ def check(binary):
         assert draw(separated) == draw(together)
         assert abs(coverage(draw(separated), 112) - .75) < .01
 
+        # Printer drivers can build a solid bar from adjacent butt strokes.
+        # AA along an internal seam would let the paper show through.
+        def strips(start, widths, vertical=False, step=None, reverse=False, apart=False, paint=None):
+            marks = []
+            for i, w in enumerate(widths):
+                x = start + .5 * w
+                a, b = (x, 4) if vertical else (4, x)
+                c, d = (x, 60) if vertical else (60, x)
+                # A change of coordinates prevents the strokes being joined.
+                shift = i % 2 if apart else 0
+                ink = paint(i) if paint else ""
+                marks.append(f"q 1 0 0 1 {shift} 0 cm {ink} {w:.8f} w "
+                             f"{a-shift:.8f} {b:.8f} m {c-shift:.8f} {d:.8f} l S Q")
+                start += w if step is None else step
+            return " ".join(marks[::-1] if reverse else marks)
+
+        for vertical, reverse in ((True, False), (False, True)):
+            for widths in ([.125] * 24, [.125, .375, .5, 1, 1]):
+                bar = strips(20.25, widths, vertical, reverse=reverse)
+                single = strips(20.25, [3], vertical)
+                for prefix in ("", "7 7 37 37 re W n .4 G ", "0 -1 1 0 0 64 cm "):
+                    assert draw(prefix + bar) == draw(prefix + single)
+        # Butt caps permit the return pass in either direction.
+        assert draw(".25 w 4 30.125 m 60 30.125 l S 60 30.375 m 4 30.375 l S") == draw(".5 w 4 30.25 m 60 30.25 l S")
+        assert draw(".25 w 30.125 4 m 30.125 60 l S 30.375 60 m 30.375 4 l S") == draw(".5 w 30.25 4 m 30.25 60 l S")
+        # A visible hairline can be wider than its nominal pen. Those
+        # display widths may overlap even though the paths leave real gaps.
+        for prefix, step, paint in (("", .15625, None), ("", .09375, None),
+                                    ("", .125, lambda i: f"{i % 2} G"), ("1 J ", .125, None),
+                                    ("/T gs ", .125, None), ("[2 2] 0 d ", .125, None)):
+            def pattern(apart):
+                code = strips(20, [.125] * 24, step=step, paint=paint, apart=apart)
+                return draw(prefix + code, resources="/ExtGState << /T << /CA .6 >> >>")
+            assert pattern(False) == pattern(True)
+
+        # A filled field needs a visible border even without a shared corner.
+        # Painting its fill and stroke separately has the same effect as B.
+        frame = "6 24 52 15 re "
+        target = draw(".75 w .9 g " + frame + "f " + frame + "S")
+        for op in ("B", "B*", "f " + frame + "S"):
+            assert draw(".1 w .9 g " + frame + op) == target
+        for outline in (frame + "S", "6 24 52 5 re B", "6 24 52 15 re f 7 24 52 15 re S",
+                        "6 24 52 15 re f 1 0 0 1 1 0 cm 6 24 52 15 re S"):
+            assert draw(".1 w .9 g " + outline) != draw(".75 w .9 g " + outline)
+
         # Separate columns may have nearly aligned baselines. Only lines
         # with overlapping spans should protect a nearby hatch.
         columns = "4 20 m 28 20 l S 36 20.5 m 60 20.5 l S"
@@ -156,7 +201,28 @@ def check(binary):
         assert actual == draw(calls.replace("/F Do", code))
         assert abs(coverage(actual, 1) - (28 * .75 + 56 * 1.2)) < .7
 
-        # Leave thicker lines, dashes, short dots and oblique strokes alone.
+        # A dotted rule can lose contrast along both axes. Only its
+        # thickness may grow. Keep the same length, pitch and phase.
+        for transform in ("", "0 1 -1 0 64 0 cm ", "-1 0 0 1 64 0 cm "):
+            for phase in (0, .375, 2.5):
+                d = f"[.875 2.5] {phase} d " + line + " S"
+                assert draw(transform + ".2 w " + d) == draw(transform + ".75 w " + d)
+        # A stretch along the line has no effect on its width.
+        wide = draw("2 0 0 .5 0 0 cm .4 w [.4375 1.25] 0 d 2 40.5 m 30 40.5 l S")
+        assert wide == draw(".75 w [.875 2.5] 0 d " + line + " S")
+        # The width is limited by the length of a dot.
+        dots = "[.375 3] 0 d " + line + " S"
+        assert draw(".2 w " + dots) == draw(".375 w " + dots)
+        for pattern in ("[4 4]", "[1 .25]", "[.8 3 4 3]"):
+            d = f"{pattern} 0 d " + line + " S"
+            assert draw(".2 w " + d) != draw(".75 w " + d)
+        at = "4 21.25 m 60 21.25 l S"
+        pair = "[1 3] 0 d " + line + " S " + at
+        assert abs(coverage(draw(".2 w " + pair)) - .1) < .01
+        assert draw(".2 w 1 J [1 3] 0 d " + line + " S") != draw(".75 w 1 J [1 3] 0 d " + line + " S")
+
+
+        # Leave thicker lines, long dashes, short marks and oblique strokes alone.
         assert abs(coverage(draw("1.2 w " + line + " S")) - 1.2) < .01
         assert coverage(draw(".15 w [4 4] 0 d " + line + " S")) < .14
         assert coverage(draw(".15 w 4 20 m 4.25 20 l S"), 1) < .07

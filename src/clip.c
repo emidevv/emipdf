@@ -13,7 +13,7 @@
 // A clip may wrap an arbitrary sequence of vector paints. Keep the
 // boundaries in device space until after intersection and compositing.
 // The caller supplies no File*, so marks needing resource lookup stay with their respective renderers.
-enum { BAND = 16, MOST_SIDES = 1 << 23 };  // rows, and sides in a scene
+enum { BAND = 16, MOST_OUTLINE = 1 << 22, MOST_SIDES = 1 << 23 };  // rows, sides in one outline and in a scene
 
 static bool covers(const Placed *op, Box window)
 {
@@ -66,7 +66,7 @@ static bool spend(Sweep *s, int64_t work)
 static bool push_side(Outline *p, Side edge)
 {
     if (p->n == p->cap) {
-        if (p->cap >= 1 << 22) return false;
+        if (p->cap >= MOST_OUTLINE) return false;
         int cap = p->cap ? p->cap * 2 : 16;
         Side *v = mem_resize(p->v, (size_t)cap, sizeof *v);
         if (!v) return false;
@@ -89,11 +89,15 @@ static void order_by_y(Side *v, int n)
 {
     enum { FEW = 32 };
     double lo = INFINITY, hi = -INFINITY;
+    int behind = 0;
     for (int i = 0; i < n; ++i) {
+        behind += v[i].y < hi;
         lo = fmin(lo, v[i].y);
         hi = fmax(hi, v[i].y);
     }
-    const double scale = n > FEW ? (n - 1) / (hi - lo) : 0;
+    if (!behind) return;
+    // Often just the closing edge belongs at the beginning.
+    const double scale = n > FEW && behind > 2 ? (n - 1) / (hi - lo) : 0;
     Side *copy = scale > 0 && isfinite(scale) ? mem_new((size_t)n, sizeof *copy) : NULL;
     int *place = copy ? mem_zero((size_t)n + 1, sizeof *place) : NULL;
     if (place) {
@@ -422,6 +426,27 @@ static bool monotone(Outline *p, const Vertex *v, int n, Box b)
     return true;
 }
 
+// A polygon can be read directly, without an intermediate copy of its
+// transformed vertices. A flattened outline is already in device space.
+static bool append_edges(Outline *out, Path flat, Box box, const Matrix *m)
+{
+    Point prev = {0}, start = {0};
+    for (int i = 0; i < flat.n; ++i) {
+        Vertex a = flat.v[i];
+        if (m) {
+            a.p = map(*m, a.p.x, a.p.y);
+            if (!(fabs(a.p.x) < 1e40 && fabs(a.p.y) < 1e40)) return false;
+        }
+        if (!i) start = a.p;
+        else if (a.verb == MOVE) {
+            if (!line_side(out, prev, start, box)) return false;
+            start = a.p;
+        } else if (!line_side(out, prev, a.p, box)) return false;
+        prev = a.p;
+    }
+    return line_side(out, prev, start, box);
+}
+
 static bool flat_edges(Outline *out, Builder *flat, Box box, bool fill)
 {
     out->n = 0;
@@ -430,16 +455,7 @@ static bool flat_edges(Outline *out, Builder *flat, Box box, bool fill)
         if (monotone(out, flat->v, flat->n, box)) return true;
         out->n = 0;
     }
-    Point prev = flat->v[0].p, start = prev;
-    for (int i = 1; i < flat->n; ++i) {
-        Vertex a = flat->v[i];
-        if (a.verb == MOVE) {
-            if (!line_side(out, prev, start, box)) return false;
-            start = a.p;
-        } else if (!line_side(out, prev, a.p, box)) return false;
-        prev = a.p;
-    }
-    if (!line_side(out, prev, start, box)) return false;
+    if (!append_edges(out, view_path(flat), box, NULL)) return false;
     order_by_y(out->v, out->n);
     return true;
 }
@@ -2537,6 +2553,265 @@ static bool paint_islands(Pool *pool, Frame *im, const Placed *ops, int count)
     return ok;
 }
 
+// A long, thinly divided outline can have very many edges across every
+// row, yet only two across most columns. Sweep along the less crowded
+// axis. For a single paint (including a layer's clip mask), intersect
+// the winding intervals as we go, without saving or re-sorting them.
+typedef struct {
+    Path path;
+    Matrix m;
+    const Pen *pen;
+    bool even, polygon;
+} Operand;
+enum { OPERANDS = MOST_LEVELS + 2, BUCKETS = 1 << 16 };
+
+// A repeated contour, a shared side of two cells or a path retraced
+// backwards need not contribute many identical crossings. Add their
+// signed multiplicities within one operand, before testing its fill
+// rule. A hash collision can only forgo a merge.
+static void combine_sides(Outline *p, int first, int *slots)
+{
+    int n = first;
+    for (int i = first; i < p->n; ++i) {
+        const Side e = p->v[i];
+        uint64_t x, y, z, k;
+        memcpy(&x, &e.x, sizeof x);
+        memcpy(&y, &e.y, sizeof y);
+        memcpy(&z, &e.end, sizeof z);
+        memcpy(&k, &e.slope, sizeof k);
+        uint64_t h = (x ^ (y >> 11)) * UINT64_C(0x9e3779b97f4a7c15);
+        h = (h ^ (h >> 32) ^ z ^ (k >> 7)) * UINT64_C(0x9e3779b97f4a7c15);
+        int *slot = slots + (h >> 48);
+        if (*slot > first && *slot <= n) {
+            Side *a = p->v + *slot - 1;
+            if (a->x == e.x && a->y == e.y && a->end == e.end && a->slope == e.slope) {
+                a->tag += e.tag;
+                continue;
+            }
+        }
+        p->v[n++] = e;
+        *slot = n;
+    }
+    p->n = n;
+}
+
+// The integral of the number of edges crossing a scan line is the sum
+// of their projected lengths. Only an estimate, on the control polygon.
+// Its bounds also contain the entire fill, even on a very large sheet.
+static Point projected(Operand *o, Box b, Box *window)
+{
+    o->polygon = !o->pen;
+    Point sum = {0}, prev = {0}, start = {0};
+    Box reach = {b.x1, b.y1, b.x0, b.y0};
+    for (int i = 0; i <= o->path.n; ++i) {
+        const bool end = i == o->path.n;
+        const Vertex *v = o->path.v + i;
+        if (!end && (v->verb == CONTROL || v->verb == CURVE)) o->polygon = false;
+        Point p = end ? start : map(o->m, v->p.x, v->p.y);
+        p.x = fmax(b.x0, fmin(b.x1, p.x));
+        p.y = fmax(b.y0, fmin(b.y1, p.y));
+        reach = (Box){fmin(reach.x0, p.x), fmin(reach.y0, p.y), fmax(reach.x1, p.x), fmax(reach.y1, p.y)};
+        const bool move = end || v->verb == MOVE;
+        Point q = move ? start : p;
+        sum.x += fabs(q.x - prev.x);
+        sum.y += fabs(q.y - prev.y);
+        if (move) start = p;
+        prev = p;
+    }
+    if (!o->pen)
+        *window = intersect(*window, (Box){floor(reach.x0), floor(reach.y0), ceil(reach.x1), ceil(reach.y1)});
+    return sum;
+}
+
+// A linear boundary can cross thousands of columns in a fraction of
+// a row. Its integrated area to the right is a ramp. The first
+// difference is constant between its two end pixels, so add that
+// constant to the whole interval with two changes of slope.
+typedef struct {
+    double delta, slope;
+} Ramp;
+
+static inline void add_ramp(Ramp *line, double a, double b, double h)
+{
+    const double lo = fmin(a, b), hi = fmax(a, b);
+    const int i = (int)lo, j = (int)hi;
+    if (i == j) {
+        const double right = h * (.5 * (lo + hi) - i);
+        line[i].delta += h - right;
+        line[i + 1].delta += right;
+        return;
+    }
+    const double t = i + 1. - lo, u = hi - j, step = h / (hi - lo);
+    const double first = .5 * step * t * t, last = .5 * step * u * u;
+    line[i].delta += first;
+    line[j + 1].delta += last;
+    if (j == i + 1) line[j].delta += h - first - last;
+    else {
+        line[i + 1].delta += step * (.5 + t) - first;
+        line[j].delta += step * (.5 + u) - last;
+        if (j > i + 2) {
+            line[i + 2].slope += step;
+            line[j].slope -= step;
+        }
+    }
+}
+
+// The frame must stay unchanged if the work estimate proves too low.
+// Stage the coverage alone, then composite each touched pixel once.
+static bool sweep_mask(Sweep *s, Box box, int w, const int *rule, int count, double *mask, Ramp *line)
+{
+    const int left = (int)box.x0, top = (int)box.y0;
+    for (int row = top; row < box.y1; ++row) {
+        memset(line, 0, ((size_t)w + 2) * sizeof *line);
+        for (double y = fmax(row, box.y0); y < row + 1 && y < box.y1;) {
+            double z = fmin(row + 1, box.y1);
+            if (!slab(s, y, &z)) return false;
+            int winding[OPERANDS] = {0}, inside = 0;
+            for (int i = 0; i < s->n; ++i) {
+                const Side *e = s->v[i].e;
+                const int code = abs(e->tag) - 1, k = code % OPERANDS, weight = 1 + code / OPERANDS;
+                bool before = winding[k] & rule[k], on = inside == count;
+                winding[k] += e->tag > 0 ? weight : -weight;
+                inside += ((winding[k] & rule[k]) != 0) - before;
+                if (on == (inside == count)) continue;
+                double a = at_y(e, y), b = at_y(e, z);
+                // A transition must be within the window. A nearly
+                // level line can amplify roundoff at a crossing.
+                if (!(a >= box.x0 - 1e-7 && a <= box.x1 + 1e-7 && b >= box.x0 - 1e-7 && b <= box.x1 + 1e-7))
+                    return false;
+                add_ramp(line, fmax(0, fmin(a - left, w)), fmax(0, fmin(b - left, w)), on ? y - z : z - y);
+            }
+            y = z;
+        }
+        double slope = 0, area = 0;
+        for (int x = 0; x < w; ++x) {
+            slope += line[x].slope;
+            area += slope + line[x].delta;
+            if (!(area >= -1e-6 && area <= 1 + 1e-6)) return false;
+            mask[(size_t)(row - top) * w + x] = fmax(0, fmin(1, area));
+        }
+    }
+    return true;
+}
+
+bool clip_long(Frame *im, const Placed *op, int64_t *spare, int64_t most)
+{
+    const Draw *d = op->draw;
+    if (!d->clip || (d->kind != FILL && d->kind != STROKE) || d->ink.mode != NORMAL || d->ink.mask || d->ink.pattern)
+        return false;
+    const Clip *chain[MOST_LEVELS];
+    int depth = 0;
+    for (const Clip *c = d->clip; c; c = c->parent) {
+        if (depth == MOST_LEVELS) return false;
+        chain[depth++] = c;
+    }
+    Box box = intersect(op->bounds, (Box){0, 0, im->w, im->h});
+    Operand shape[MOST_LEVELS + 1];
+    int n = 0;
+    int64_t vertices = 0;
+    for (int i = depth; i >= 0; --i) {
+        const Clip *c = i ? chain[i - 1] : NULL;
+        Path path = c ? c->path : d->path;
+        Matrix m = c ? concat(op->base, c->ctm) : op->ctm;
+        const Pen *pen = !c && d->kind == STROKE ? &d->pen : NULL;
+        if (!matrix_ok(m) || !path.n || path.v->verb != MOVE) return false;
+        Box b;
+        if (!pen && axial(m) && path_box(path, &b)) {
+            box = intersect(box, c && !n ? clip_area(m, b) : mapped_box(m, b));
+            continue;
+        }
+        shape[n++] = (Operand){path, m, pen, c ? c->even : !pen && d->even, false};
+        vertices += path.n;
+    }
+    const int64_t budget = *spare < most ? *spare : most;
+    if (vertices < 8192 || vertices > budget || vertices > MOST_SIDES || !nonempty(box)) return false;
+    double dx = 0, dy = 0;
+    bool polygons = true;
+    Box window = box;
+    for (int i = 0; i < n; ++i) {
+        Point p = projected(shape + i, box, &window);
+        polygons &= shape[i].polygon;
+        dx += p.x;
+        dy += p.y;
+    }
+    if (!nonempty(window)) return false;
+    dx /= window.x1 - window.x0;
+    dy /= window.y1 - window.y0;
+    // Scanning a dense active set after each vertex is costly even
+    // when the page could afford it. Prefer the other painters then,
+    // unless coalescing equal sides makes the sweep sparse again.
+    const double target = fmin(budget, 64. * vertices);
+    const bool crowded = fmin(dx, dy) * vertices > target;
+    const bool turn = dx < dy;
+    box = turn ? (Box){window.y0, window.x0, window.y1, window.x1} : window;
+    const int left = (int)box.x0, top = (int)box.y0, w = (int)ceil(box.x1) - left, h = (int)ceil(box.y1) - top;
+    if ((int64_t)w * h > MOST_PEELED) return false;
+    Side sides[] = {{box.y0, box.y1, box.x0, 0, 1}, {box.y0, box.y1, box.x1, 0, -1}};
+    Sweep s = {.work = budget - vertices, .input[0] = {sides, 0, 2}};
+    int rule[OPERANDS] = {-1};
+    Outline raw = {0};
+    // A polygon has at most one side per vertex, including implicit closures.
+    if (polygons && vertices <= MOST_OUTLINE) {
+        raw.v = mem_new((size_t)vertices, sizeof *raw.v);
+        if (!raw.v) return false;
+        raw.cap = (int)vertices;
+    }
+    Builder flat = {0};
+    int *slots = crowded ? mem_zero(BUCKETS, sizeof *slots) : NULL;
+    bool ok = !crowded || slots;
+    double length = 0;
+    for (int i = 0; i < n && ok; ++i) {
+        const Operand *o = shape + i;
+        rule[i + 1] = o->even ? 1 : -1;
+        const int first = raw.n;
+        Matrix m = o->polygon ? o->m : IDENTITY;
+        if (turn) m = (Matrix){m.b, m.a, m.d, m.c, m.f, m.e};
+        if (!o->polygon)
+            ok = o->pen ? stroke_outline(&flat, o->path, o->m, *o->pen, 1. / 128)
+                        : flatten(&flat, o->path, o->m, 1. / 512);
+        ok = ok && append_edges(&raw, o->polygon ? o->path : view_path(&flat), box, &m);
+        if (!ok) break;
+        if (!crowded && !i) continue;  // line_side's +/-2 already refers to the first operand.
+        if (crowded) combine_sides(&raw, first, slots);
+        // Low digit of |tag|-1: operand, higher digits: multiplicity
+        // less one. At most 2^22 sides contributed to one tag.
+        int kept = first;
+        for (int k = first; k < raw.n; ++k) {
+            Side e = raw.v[k];
+            int weight = e.tag / 2;
+            if (o->even) weight &= 1;
+            if (!weight) continue;
+            e.tag = (weight > 0 ? 1 : -1) * (i + 2 + OPERANDS * (abs(weight) - 1));
+            raw.v[kept++] = e;
+            length += e.end - e.y;
+        }
+        raw.n = kept;
+    }
+    clear_path(&flat);
+    mem_free(slots);
+    if (crowded && length * raw.n > target * (box.y1 - box.y0)) ok = false;
+    if (ok) order_by_y(raw.v, raw.n);
+    s.input[1] = (Stream){raw.v, 0, raw.n};
+    Ramp *line = ok ? mem_new((size_t)w + 2, sizeof *line) : NULL;
+    double *mask = line ? mem_new((size_t)w * h, sizeof *mask) : NULL;
+    ok = mask && sweep_mask(&s, box, w, rule, n + 1, mask, line);
+    if (ok) {
+        *spare -= budget - s.work;
+        Color c = d->ink.color;
+        for (int y = top; y < box.y1; ++y)
+            for (int x = left; x < box.x1; ++x) {
+                double a = mask[(size_t)(y - top) * w + x - left] * d->ink.alpha;
+                size_t at = turn ? (size_t)x * im->w + y : (size_t)y * im->w + x;
+                apply_pixel(im->data + 3 * at, (Pixel){a * c.r, a * c.g, a * c.b, a});
+            }
+    }
+    mem_free(s.v);
+    mem_free(raw.v);
+    mem_free(mask);
+    mem_free(line);
+    return ok;
+}
+
 // Inspect forms and local resources before building any intersections.
 // A late foreign mark should terminate the run before the expensive
 // work, including when nested inside a rotated form.
@@ -2757,6 +3032,7 @@ static int sequence(Pool *pool, Frame *im, const Placed *ops, int count, int64_t
         }
     }
     if (!boxes) {
+        if (count == 1 && clip_long(im, ops, spare, most)) return 1;
         if (paint_fields(pool, im, ops, count) || paint_islands(pool, im, ops, count)) return 1;
         // A field or a sparse compound mask can be solved more precisely
         // above. Otherwise shared_clip can apply the frame once, without

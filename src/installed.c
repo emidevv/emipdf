@@ -39,6 +39,8 @@ typedef struct Standard {
 } Standard;
 struct Installed {
     Standard *base;
+    Bytes gothic[GOTHIC_FACES];
+    bool tried[GOTHIC_FACES];
     bool scanned;
     Arena arena;
     Font *fonts;
@@ -109,9 +111,7 @@ static Bytes map_font(const char *path)
     return p == MAP_FAILED ? (Bytes){0} : (Bytes){p, (size_t)st.st_size};
 }
 
-#ifdef __APPLE__
-// Consult an installed collection only for an exact match of a standard
-// font's PostScript name. The rest of the engine reads the first face.
+// Verify the PostScript name in the collection before opening the face.
 static bool named_face(Bytes table, const char *wanted)
 {
     size_t n = half(table, 2);
@@ -137,6 +137,37 @@ static bool named_face(Bytes table, const char *wanted)
     return false;
 }
 
+// Use only the Japanese face of the system collection. It must be
+// the first one, which is the one the outline reader will open.
+Bytes installed_gothic(Installed **all, Gothic style)
+{
+#ifdef __APPLE__
+    static const char *const names[] = {"HiraginoSans-W3", "HiraginoSans-W5", "HiraginoSans-W6"};
+    static const char *const files[] = {"/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+                                        "/System/Library/Fonts/ヒラギノ角ゴシック W5.ttc",
+                                        "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc"};
+#else
+    static const char *const names[] = {"NotoSansCJKjp-Regular", "NotoSansCJKjp-Medium", "NotoSansCJKjp-Bold"};
+    static const char *const files[] = {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                                        "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
+                                        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"};
+#endif
+    if ((unsigned)style >= GOTHIC_FACES) return (Bytes){0};
+    if (!*all && !(*all = mem_zero(1, sizeof **all))) return (Bytes){0};
+    if (!(*all)->tried[style]) {
+        Bytes b = map_font(files[style]);
+        (*all)->tried[style] = true;
+        if (b.len) {
+            if (named_face(sfnt_subtable(b, 0, "name"), names[style])) (*all)->gothic[style] = b;
+            else munmap((void *)b.data, b.len);
+        }
+    }
+    if (style != GOTHIC_REGULAR && !(*all)->gothic[style].len) return installed_gothic(all, GOTHIC_REGULAR);
+    return (*all)->gothic[style];
+}
+
+
+#ifdef __APPLE__
 Bytes standard_program(Installed **all, const char *name)
 {
     const char *file = NULL;
@@ -193,9 +224,20 @@ Bytes installed_font(Installed **all, const char *name)
         (*all)->scanned = true;
         for (size_t i = 0; i < sizeof folders / sizeof *folders; ++i) read_folder(*all, folders[i], 0);
     }
-    Font *found = NULL;
-    for (Font *f = (*all)->fonts; f; f = f->next)
-        if (!memcmp(&f->name, &wanted, sizeof wanted) && (!found || strcmp(f->path, found->path) < 0)) found = f;
+    Font *found = NULL, *regular = NULL;
+    bool styled = false;
+    for (Font *f = (*all)->fonts; f; f = f->next) {
+        if (strcmp(f->name.family, wanted.family)) continue;
+        if (f->name.bold || f->name.italic) styled = true;
+        else if (!regular || strcmp(f->path, regular->path) < 0) regular = f;
+        if (f->name.bold == wanted.bold && f->name.italic == wanted.italic &&
+            (!found || strcmp(f->path, found->path) < 0))
+            found = f;
+    }
+    // A comma can name a style synthesized by the application.
+    // If a family has just one style, keep its shapes and metrics.
+    if (!found && !styled && (wanted.bold || wanted.italic) && strchr(name, ',')) found = regular;
+
     if (!found) return (Bytes){0};
     if (!found->mapped) found->program = map_font(found->path);
     found->mapped = true;
@@ -207,6 +249,8 @@ void installed_drop(Installed *all)
     if (!all) return;
     for (Font *f = all->fonts; f; f = f->next)
         if (f->program.len) munmap((void *)f->program.data, f->program.len);
+    for (int i = 0; i < GOTHIC_FACES; ++i)
+        if (all->gothic[i].len) munmap((void *)all->gothic[i].data, all->gothic[i].len);
     reset(&all->arena);
     mem_free(all);
 }

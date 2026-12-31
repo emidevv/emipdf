@@ -826,6 +826,15 @@ bool letters_box(const Placed *op, Box *box)
     return true;
 }
 
+Path letter_outline(const Written *w, Matrix *m, Box *box)
+{
+    *m = w->hand->m;
+    m->e = w->at.x;
+    m->f = w->at.y;
+    *box = mapped_box(*m, w->stamp->box);
+    return w->stamp->path;
+}
+
 bool letters_touch(const Placed *op, Box b)
 {
     const Hand *hand = NULL;

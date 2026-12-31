@@ -15,6 +15,9 @@ int clip_run(const Placed *ops, int count);
 // This run takes at most so much of it.
 enum { SPARE_WORK = 40000000, SOME_WORK = 2000000 };  // less than a second for one thread, and 40 ms
 int clip_sequence(Pool *pool, Frame *im, const Placed *ops, int count, int64_t *spare, int64_t most);
+// Direct joint sweep of one paint with long outlines. On failure neither
+// the frame nor the page's spare work has been used.
+bool clip_long(Frame *im, const Placed *op, int64_t *spare, int64_t most);
 // A whole page of opaque paths with painted text clips.
 bool clip_text(Pool *pool, Frame *im, const Placed *ops, int count, int64_t *spare);
 // How many of the marks from a place on are painted from the front, where what is seen of a mark is what those after it

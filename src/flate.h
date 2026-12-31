@@ -8,6 +8,9 @@
 // be disjoint. A failing sink or an invalid checksum rejects the stream.
 typedef bool (*Sink)(void *ctx, Bytes chunk);
 bool flate(Bytes in, Buffer *out, size_t limit, Pool *pool);
+// Decode one complete zlib stream and return its length including the
+// checksum, or zero on failure. More data may follow in the input.
+size_t flate_member(Bytes in, Buffer *out, size_t limit);
 bool flate_append(Bytes in, Buffer *out, size_t limit, Pool *pool);
 // Inspect up to cap bytes to choose a decoding strategy. This prefix
 // is unverified. Only a subsequent full decode can establish validity.

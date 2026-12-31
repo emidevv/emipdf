@@ -69,6 +69,21 @@ static bool inline_data(File *file, const Payload *filters, Lexer *s, size_t nee
 {
     const Byte *from = s->p;
     const Packing first = filters->filter[0].kind;
+    // A Flate stream gives its own end. EI is also a perfectly ordinary
+    // pair of bytes in the samples of a stored block.
+    if (stream_flate(filters)) {
+        const Bytes input = {from, (size_t)(s->end - from)};
+        const size_t n = flate_member(input, out, MAX_SAMPLES);
+        if (n && n < input.len && white(from[n])) {
+            Lexer after = *s;
+            after.p = from + n;
+            if (out->len >= need && word(token(&after), "EI")) {
+                *s = after;
+                return true;
+            }
+        }
+        out->len = 0;  // keep the bounded search for writers that only flush
+    }
     if (first == BY_ASCII85 || first == BY_HEX) {
         const size_t mark = first == BY_HEX ? 1 : 2;
         const Byte *last = memchr(from, first == BY_HEX ? '>' : '~', (size_t)(s->end - from));

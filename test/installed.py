@@ -68,6 +68,8 @@ def cases():
         yield name, simple(name), "(b)", (2, 0)
     for name in ("TestFace,Bold", "TestFacePS-BoldMT", "ABCDEF+TestFace-Bold", "TestFace,Bold#20"):
         yield name, simple(name), "(a)", (1, 1)
+    for name in ("LoneFace,Bold", "LoneFace,Italic", "LoneFace,BoldItalic"):
+        yield name, simple(name), "(b)", (2, 0)
     for name in ("OtherFace,Italic", "OtherFace-ObliqueMT"):
         yield name, simple(name), "(c)", (3, 2)
     for name in ("TestFace,Italic", "TestFaces", "NoFace", "Helvetica", "Symbol", "BrokenFace"):
@@ -100,6 +102,7 @@ def main(binary, folder):
     (folder / "more").mkdir(parents=True)
     for name, style in (("Test Face", 0), ("Test Face Bold", 1), ("more/Other_Face-Italic", 2), ("Helvetica", 0), ("Symbol", 0)):
         (folder / f"{name}.ttf").write_bytes(program(style))
+    (folder / "Lone Face.ttf").write_bytes(program(0))
     (folder / "Broken Face.ttf").write_bytes(program(0)[:300])
     done = 0
     with tempfile.TemporaryDirectory() as work:

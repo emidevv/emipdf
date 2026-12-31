@@ -1814,6 +1814,299 @@ static int patch_run(Shape *s, int count, Arena *arena, int *budget, bool *done)
     return n;
 }
 
+// A small stack of filled paths can be integrated as one arrangement. Between
+// vertex heights, edge crossings, and pixel sides, every boundary is linear
+// and the fill state is constant. The trapezoid rule is then the exact area.
+typedef struct {
+    double x, y, to, end;
+    int shape, winding;
+} PolyEdge;
+typedef struct {
+    double x;
+    int edge;
+} PolyHit;
+
+static double poly_x(const PolyEdge *e, double y)
+{
+    return e->x + (y - e->y) * ((e->to - e->x) / (e->end - e->y));
+}
+
+static int poly_cut_order(const void *p, const void *q)
+{
+    double a = *(const double *)p, b = *(const double *)q;
+    return (a > b) - (a < b);
+}
+
+static int poly_hit_order(const void *p, const void *q)
+{
+    double a = ((const PolyHit *)p)->x, b = ((const PolyHit *)q)->x;
+    return (a > b) - (a < b);
+}
+
+static int poly_edge_add(PolyEdge *v, int n, int shape, Point a, Point b)
+{
+    if (a.y == b.y) return n;
+    v[n] = (PolyEdge){a.x, a.y, b.x, b.y, shape, a.y < b.y ? 1 : -1};
+    return n + 1;
+}
+
+static int poly_shape_edges(const Shape *s, int shape, PolyEdge *v, int n)
+{
+    if (s->rect) {
+        const Box b = s->clip;
+        Point p[4] = {{b.x0, b.y0}, {b.x1, b.y0}, {b.x1, b.y1}, {b.x0, b.y1}};
+        for (int i = 0; i < 4; ++i) n = poly_edge_add(v, n, shape, p[i], p[(i + 1) & 3]);
+    } else if (s->lines) {
+        for (int i = 0; i < s->n; ++i) {
+            const Line e = s->lines[i];
+            Point a = {s->origin.x + e.x, s->origin.y + e.y}, b = {s->origin.x + e.to, s->origin.y + e.end};
+            n = poly_edge_add(v, n, shape, a, b);
+        }
+    } else if (s->edges) {
+        for (int i = 0; i < s->n; ++i) {
+            const Edge e = s->edges[i];
+            if (e.winding && e.start != e.end)
+                v[n++] = (PolyEdge){e.x, e.start, e.to, e.end, shape, e.winding};
+        }
+    }
+    return n;
+}
+
+static void poly_area(RectSample *out, const Shape *s, int n, const PolyEdge *edge, const int *winding,
+                      int first, int last, int left_edge, int right_edge, double xleft, double xright,
+                      double top, double bottom, double mid, int row_x0, int row_x1)
+{
+    if (!(mid > xleft && mid < xright)) return;
+    double red = 0, green = 0, blue = 0, trans = 1;
+    for (int i = 0; i < n; ++i) {
+        const Draw *d = s[i].op->draw;
+        if (!(d->even ? winding[i] % 2 != 0 : winding[i] != 0)) continue;
+        double a = d->ink.alpha;
+        red = a * d->ink.color.r + (1 - a) * red;
+        green = a * d->ink.color.g + (1 - a) * green;
+        blue = a * d->ink.color.b + (1 - a) * blue;
+        trans *= 1 - a;
+    }
+    double opacity = 1 - trans;
+    if (!(opacity > 0)) return;
+    if (first < row_x0) first = row_x0;
+    if (last >= row_x1) last = row_x1 - 1;
+    for (int x = first; x <= last; ++x) {
+        double cell_left = fmax(x, xleft), cell_right = fmin(x + 1., xright);
+        if (!(cell_left < cell_right)) continue;
+        double l0 = left_edge < 0 ? xleft : poly_x(edge + left_edge, top);
+        double l1 = left_edge < 0 ? xleft : poly_x(edge + left_edge, bottom);
+        double r0 = right_edge < 0 ? xright : poly_x(edge + right_edge, top);
+        double r1 = right_edge < 0 ? xright : poly_x(edge + right_edge, bottom);
+        double a = fmax(0, fmin(cell_right, r0) - fmax(cell_left, l0));
+        double b = fmax(0, fmin(cell_right, r1) - fmax(cell_left, l1));
+        double area = .5 * (a + b) * (bottom - top);
+        if (!(area > 0)) continue;
+        RectSample *p = out + x - row_x0;
+        p->r += area * red;
+        p->g += area * green;
+        p->b += area * blue;
+        p->coverage += area * opacity;
+    }
+}
+
+static bool poly_patch_row(RectSample *out, const Shape *s, int n, const PolyEdge *edge, int edges,
+                           double *cuts, size_t cut_room, PolyHit *hits, int *winding,
+                           int x0, int x1, int y, Box domain)
+{
+    const double top = fmax(y, domain.y0), bottom = fmin(y + 1., domain.y1);
+    const double xleft = fmax(x0, domain.x0), xright = fmin(x1, domain.x1);
+    if (!(top < bottom && xleft < xright)) return true;
+    size_t count = 0;
+    cuts[count++] = top;
+    cuts[count++] = bottom;
+    for (int i = 0; i < edges; ++i) {
+        const PolyEdge *e = edge + i;
+        double low = fmin(e->y, e->end), high = fmax(e->y, e->end);
+        if (count + 2 > cut_room) return false;
+        if (low > top && low < bottom) cuts[count++] = low;
+        if (high > top && high < bottom) cuts[count++] = high;
+        double lo = fmax(top, low), hi = fmin(bottom, high);
+        if (!(lo < hi)) continue;
+        double a = poly_x(e, lo), b = poly_x(e, hi);
+        if (a != b) {
+            double from = fmax(fmin(a, b), x0), to = fmin(fmax(a, b), x1);
+            int first = from < to ? (int)floor(from) + 1 : 1;
+            int last = from < to ? (int)ceil(to) - 1 : 0;
+            double step = (e->to - e->x) / (e->end - e->y);
+            for (int x = first; x <= last; ++x) {
+                double at = e->y + (x - e->x) / step;
+                if (at > top && at < bottom) {
+                    if (count == cut_room) return false;
+                    cuts[count++] = at;
+                }
+            }
+            double bounds[2] = {xleft, xright};
+            for (int j = 0; j < 2; ++j) {
+                double at = e->y + (bounds[j] - e->x) / step;
+                if (at > top && at < bottom) {
+                    if (count == cut_room) return false;
+                    cuts[count++] = at;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < edges; ++i) {
+        const PolyEdge *a = edge + i;
+        double alo = fmax(top, fmin(a->y, a->end)), ahi = fmin(bottom, fmax(a->y, a->end));
+        if (!(alo < ahi)) continue;
+        double sa = (a->to - a->x) / (a->end - a->y);
+        for (int j = 0; j < i; ++j) {
+            const PolyEdge *b = edge + j;
+            double lo = fmax(alo, fmin(b->y, b->end)), hi = fmin(ahi, fmax(b->y, b->end));
+            if (!(lo < hi)) continue;
+            double sb = (b->to - b->x) / (b->end - b->y), den = sa - sb;
+            if (den == 0) continue;
+            double at = (b->x - a->x + sa * a->y - sb * b->y) / den;
+            if (!(at > lo && at < hi)) continue;
+            double x = poly_x(a, at);
+            if (x >= xleft && x <= xright) {
+                if (count == cut_room) return false;
+                cuts[count++] = at;
+            }
+        }
+    }
+    qsort(cuts, count, sizeof *cuts, poly_cut_order);
+    for (size_t c = 1; c < count; ++c) {
+        double lo = cuts[c - 1], hi = cuts[c], mid = .5 * (lo + hi);
+        if (!(lo < hi)) continue;
+        int m = 0;
+        for (int i = 0; i < edges; ++i) {
+            const PolyEdge *e = edge + i;
+            if (mid < fmin(e->y, e->end) || mid >= fmax(e->y, e->end)) continue;
+            hits[m++] = (PolyHit){poly_x(e, mid), i};
+        }
+        qsort(hits, (size_t)m, sizeof *hits, poly_hit_order);
+        memset(winding, 0, (size_t)n * sizeof *winding);
+        int i = 0;
+        while (i < m && hits[i].x <= xleft) {
+            double x = hits[i].x;
+            int j = i;
+            while (j < m && hits[j].x == x) {
+                const PolyEdge *e = edge + hits[j].edge;
+                winding[e->shape] += e->winding;
+                ++j;
+            }
+            i = j;
+        }
+        double prev = xleft;
+        int prev_edge = -1;
+        while (i < m && hits[i].x < xright) {
+            double x = hits[i].x;
+            int representative = hits[i].edge;
+            int px0 = (int)floor(prev), px1 = (int)ceil(x) - 1;
+            poly_area(out, s, n, edge, winding, px0, px1, prev_edge, representative, xleft, xright,
+                      lo, hi, .5 * (prev + x), x0, x1);
+            while (i < m && hits[i].x == x) {
+                const PolyEdge *e = edge + hits[i].edge;
+                winding[e->shape] += e->winding;
+                ++i;
+            }
+            prev = x;
+            prev_edge = representative;
+        }
+        if (prev < xright) {
+            int px0 = (int)floor(prev), px1 = (int)ceil(xright) - 1;
+            poly_area(out, s, n, edge, winding, px0, px1, prev_edge, -1, xleft, xright, lo, hi,
+                      .5 * (prev + xright), x0, x1);
+        }
+    }
+    return true;
+}
+
+static int poly_patch_run(Shape *s, int count, Arena *arena, int *budget, bool *done)
+{
+    enum { SHAPES = 48, EDGES = 96, PIXELS = 256 };
+    *done = false;
+    if (*budget <= 0 || count < 2 || (s->rect && s[1].rect)) return 1;
+    int n = 0, edges = 0;
+    bool polygon = false;
+    Box box = s->clip;
+    for (; n < count && n < SHAPES; ++n) {
+        const Shape *q = s + n;
+        const Draw *d = q->op->draw;
+        if (*budget <= 0) return 1;
+        --*budget;
+        if (d->kind != FILL || d->ink.mode != NORMAL || d->ink.mask || d->ink.pattern || q->stroke || q->profile ||
+            !nonempty(q->clip) || (n && q[-1].op->draw->next != d) || memcmp(&s->domain, &q->domain, sizeof q->domain) ||
+            d->clip != s->op->draw->clip || (d->clip && memcmp(&q->op->base, &s->op->base, sizeof q->op->base)))
+            break;
+        const int need = q->rect ? 4 : q->n;
+        if (need <= 0 || need > EDGES - edges || (!q->rect && !q->lines && !q->edges)) break;
+        Box joined = hull(box, q->clip);
+        int width = (int)ceil(joined.x1) - (int)floor(joined.x0), height = (int)ceil(joined.y1) - (int)floor(joined.y0);
+        // A large page background belongs to the ordinary painter. Keep
+        // the work allowance for small paths that follow it.
+        if (width <= 0 || height <= 0 || (int64_t)width * height > PIXELS) break;
+        polygon |= !q->rect;
+        box = joined;
+        edges += need;
+    }
+    if (n < 2 || !polygon) return 1;
+    // A common clip can be integrated once with these paths. Keep its
+    // exact sides inside the pixel bounds used to dispatch the shapes.
+    Box domain = s->domain;
+    for (const Clip *c = s->op->draw->clip; c; c = c->parent) {
+        if (*budget <= 0) return 1;
+        --*budget;
+        const Matrix m = concat(s->op->base, c->ctm);
+        Box rect;
+        if (!axial(m) || !path_box(c->path, &rect)) return 1;
+        domain = intersect(domain, mapped_box(m, rect));
+    }
+    box = intersect(box, domain);
+    if (!nonempty(box)) return 1;
+    int x0 = (int)floor(box.x0), x1 = (int)ceil(box.x1), y0 = (int)floor(box.y0), y1 = (int)ceil(box.y1);
+    int width = x1 - x0, height = y1 - y0;
+    if (width <= 0 || height <= 0 || (int64_t)width * height > PIXELS) return 1;
+    int64_t cost = (int64_t)height * (edges * edges + edges * (width + 4)) * (edges + n);
+    if (cost > *budget) return 1;
+    size_t cut_room = 2 + (size_t)edges * (size_t)(width + 3) + (size_t)edges * (size_t)(edges - 1) / 2;
+    PolyEdge edge[EDGES];
+    PolyHit hits[EDGES];
+    int winding[SHAPES];
+    double *cuts = mem_new(cut_room, sizeof *cuts);
+    RectSample *profile = take(arena, (size_t)width * height, sizeof *profile);
+    if (!cuts || !profile) {
+        mem_free(cuts);
+        *budget = 0;
+        return 1;
+    }
+    memset(profile, 0, (size_t)width * height * sizeof *profile);
+    int made = 0;
+    for (int i = 0; i < n; ++i) made = poly_shape_edges(s + i, i, edge, made);
+    bool ok = made > 0 && made <= edges;
+    for (int i = 0; ok && i < made; ++i)
+        ok = isfinite(edge[i].x) && isfinite(edge[i].y) && isfinite(edge[i].to) && isfinite(edge[i].end) &&
+             isfinite((edge[i].to - edge[i].x) / (edge[i].end - edge[i].y));
+    for (int y = y0; ok && y < y1; ++y)
+        ok = poly_patch_row(profile + (size_t)(y - y0) * width, s, n, edge, made, cuts, cut_room, hits, winding,
+                            x0, x1, y, domain);
+    mem_free(cuts);
+    if (!ok) {
+        *budget = 0;
+        return 1;
+    }
+    *budget -= (int)cost;
+    s->profile = profile;
+    s->patch = true;
+    s->clip = box;
+    s->lines = NULL;
+    s->edges = NULL;
+    s->starts = NULL;
+    s->x0 = x0;
+    s->x1 = x1;
+    s->y0 = y0;
+    s->y1 = y1;
+    *done = true;
+    return n;
+}
+
 // Boxes that share their sides become one shape.
 static bool strips(Shape *s, int n, Box b, bool along_x, Arena *a, int *budget)
 {
@@ -1854,9 +2147,18 @@ static bool strips(Shape *s, int n, Box b, bool along_x, Arena *a, int *budget)
 static void profiles(Work *w)
 {
     Shape *v = w->shapes;
-    int kept = 0, budget = 1 << 21, skip_patch = 0;
+    int kept = 0, budget = 1 << 21, poly_budget = 1 << 21, skip_patch = 0;
     for (int i = 0; i < w->count;) {
         Shape *s = v + i;
+        bool polygon_done = false;
+        int polygon_count = s->op->draw->kind == FILL
+                                ? poly_patch_run(s, w->count - i, &w->scratch->arena, &poly_budget, &polygon_done)
+                                : 1;
+        if (polygon_done) {
+            v[kept++] = *s;
+            i += polygon_count;
+            continue;
+        }
         int j = i;
         bool along_x = true, along_y = true;
         Box b = s->clip;

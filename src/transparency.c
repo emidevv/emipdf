@@ -452,7 +452,7 @@ static bool prepare(Plan *plan, Sequence *seq, Placed op, const Clip *clips, con
     if (d->kind == FORM) {
         const Program *p = d->child;
         // Marks that a tree of forms repeats that often are a matter for blend.c, which draws them once.
-        if (!p || p->drawn > MOST_CALLS) return false;
+        if (!p || p->drawn > MOST_CALLS || (p->knockout && p->shaped)) return false;
         Matrix base = concat(op.ctm, p->matrix);
         if (!p->group) return expand(plan, seq, p, base, op.bounds, clips, &ink, ca, depth + 1);
         bool knockout = plan->knockout;

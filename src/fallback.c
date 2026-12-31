@@ -8,6 +8,7 @@
 #include "text.h"
 #include "mark.h"
 #include "image.h"
+#include "color.h"
 #include "samples.h"
 #include "bilevel.h"
 #include "comb.h"
@@ -1987,8 +1988,13 @@ static bool inline_space(File *file, Obj resources, Obj v, const Obj stead[3], B
 {
     if (v.kind == NAME && !name(v, "DeviceGray") && !name(v, "DeviceRGB") && !name(v, "DeviceCMYK")) {
         const Obj own = resource(file, resources, "ColorSpace", v);
-        if (own.kind == NAME || own.kind == ARRAY) v = own;
-        else if (!name(v, "G") && !name(v, "RGB") && !name(v, "CMYK")) return false;
+        if (own.kind == NAME || own.kind == ARRAY) {
+            const Obj mapped = color_remap(file, own, stead);
+            if (mapped.kind == INVALID) return false;
+            if (mapped.raw.data != own.raw.data)
+                return append(out, mapped.raw.data, mapped.raw.len, 1u << 20) && append(out, " ", 1, 1u << 20);
+            v = own;
+        } else if (!name(v, "G") && !name(v, "RGB") && !name(v, "CMYK")) return false;
     }
     if (v.kind != ARRAY) return long_name(v, stead, out);
     if (!append(out, "[", 1, 1u << 20)) return false;

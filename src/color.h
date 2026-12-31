@@ -12,4 +12,6 @@ int color_parts(const ColorModel *space);
 bool color_shared(const ColorModel *space);
 // Does a space of one or three parts draw the same colors as the device?
 bool color_plain(Scene *s, Obj definition, int parts);
+// Apply defaults from the current resources to a paint's colour space.
+Obj color_remap(File *file, Obj space, const Obj defaults[3]);
 void color_drop(Scene *s);

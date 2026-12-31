@@ -243,16 +243,16 @@ def contents(pdf, record):
 
 
 def mapped_codes(work, binary):
-    def draw(chars, enc, order, to_unicode=""):
+    def draw(chars, enc, order, to_unicode="", family="Helvetica"):
         face = (
-            "<< /Type /Font /Subtype /Type0 /BaseFont /Helvetica /Encoding /"
+            f"<< /Type /Font /Subtype /Type0 /BaseFont /{family} /Encoding /"
             + enc
             + " /DescendantFonts [5 0 R] "
             + to_unicode
             + " >>"
         )
         child = (
-            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Helvetica /DW 1000 "
+            f"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{family} /DW 1000 "
             "/CIDSystemInfo << /Registry (Adobe) /Ordering (" + order + ") /Supplement 0 >> >>"
         )
         data = document("BT /F 16 Tf 8 20 Td <" + chars + "> Tj ET", [face, child], "/Font << /F 4 0 R >>")
@@ -261,6 +261,25 @@ def mapped_codes(work, binary):
     plain = draw("00410042", "UniJIS-UCS2-H", "Japan1")
     assert plain and min(plain[2]) < 64
     assert plain == draw("004103780042", "UniJIS-UCS2-H", "Japan1")
+    # Two names of Japanese Gothic in different writing systems. The
+    # document supplies advances but no font program. On machines without
+    # a matching sans face the built-in font still draws the characters.
+    def japanese(base):
+        image = draw("304230443046", "UniJIS-UCS2-H", "Japan1", family=base)
+        assert image and min(image[2]) < 96, base
+        return image
+
+    normal = japanese("MS-Gothic")
+    assert normal == japanese("#82l#82r#83S#83V#83b#83N")
+    medium = japanese("HeiseiKakuGo-W5")
+    assert medium == japanese("KozGoPro-Medium")
+    bold = japanese("HiraginoSans-W6")
+    assert bold == japanese("MS-Gothic,Bold")
+    # If local weights are available, a bold face has more ink.
+    if bold != normal:
+        assert sum(bold[2]) < sum(normal[2])
+
+
     named = draw("0041", "Identity-H", "Identity", "/ToUnicode /Identity-H")
     normal = document("BT /F 16 Tf 8 20 Td (A) Tj ET", [FONT], "/Font << /F 4 0 R >>")
     assert named and named == render(work, binary, normal, 96)

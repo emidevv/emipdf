@@ -89,6 +89,29 @@ def pictures(state, count, turned):
     return document("\n".join(code), [stream(rows, kind)], names, size=(SIDE, SIDE))
 
 
+def covered(work, binary):
+    """A containing rectangle paints the clip, including its holes. A partial one still cuts it."""
+    rings = circle(48, 48, 39.3) + " " + circle(48, 48, 11.7)
+    body = ".7 .8 .9 rg 0 0 96 96 re f /M gs .2 .3 .4 rg "
+    resources = "/ExtGState << /M << /BM /Multiply /ca .65 >> >>"
+
+    def picture(code):
+        pdf = document(body + rings + " " + code, resources=resources, size=(96, 96))
+        out = render(work, binary, pdf, 96)
+        assert out
+        return out[2]
+
+    full = picture("f*")
+    assert full == picture("W* n 0 0 96 96 re f")
+    assert picture("f") == picture("W n 96 96 -96 -96 re f*")
+    partial = picture("W* n 0 0 48 96 re f")
+    moved = picture("W* n 1 0 0 1 48 0 cm 0 0 96 96 re f")
+    sample = lambda row, x: row[3 * (48 * 96 + x)]
+    assert sample(full, 23) == sample(partial, 23) < sample(moved, 23)
+    assert sample(full, 73) == sample(moved, 73) < sample(partial, 73)
+    assert sample(full, 48) == sample(full, 2)
+
+
 def draw(work, binary, pdf):
     before = getrusage(RUSAGE_CHILDREN).ru_utime
     result = render(work, binary, pdf, SIDE, 60)
@@ -108,8 +131,11 @@ if __name__ == "__main__":
         (pictures, "/BM /Darken", 100),
     ]
     with tempfile.TemporaryDirectory() as folder:
+        covered(folder, sys.argv[1])
         for write, state, *rest in kinds:
             (one, long), (other, short) = (draw(folder, sys.argv[1], write(state, *rest, way)) for way in (True, False))
+            if write is own_circles:
+                assert one == other, "a path painted inside its own outline should have just one edge"
             off = [abs(a - b) for a, b in zip(one, other)]
             mean, most = sum(off) / len(off), max(off)
             slack = 1 if write is lines else 0.1  # the thin ones are all edge, and counted by samples within clips

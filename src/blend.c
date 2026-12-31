@@ -1500,7 +1500,8 @@ static bool in_boxes(const Clip *c)
 // program on each route through a diamond-shaped graph.
 static bool order(Atlas *a, const Program *p, int depth)
 {
-    if (!p || !p->complete || !nonempty(p->box) || depth > 64 || (!p->group && p->sets_paint) ||
+    if (!p || !p->complete || !nonempty(p->box) || depth > 64 || (p->knockout && p->shaped) ||
+        (!p->group && p->sets_paint) ||
         ++a->nodes > (a->probe ? 256 : 16384))
         return false;
     if (texture(a, p)) {
@@ -4177,6 +4178,7 @@ typedef struct {
     uint8_t kind;
     uint8_t mask_kind;
     bool cut, edge, opaque;
+    bool sparse;            // enough empty blocks under this patch to test runs of a line
 } TileOp;
 
 typedef struct {
@@ -4207,11 +4209,17 @@ static inline uint32_t prefix_rect(const uint32_t *p, int S, int x0, int y0, int
          + p[(size_t)y0 * (size_t)S + (size_t)x0];
 }
 
+// A line of samples is tested in runs of so many. A multiple of the widest vector keeps
+// every sample in the same vector or scalar step as without the test.
+enum { LINE_RUN = 16, SPARSE_NUM = 5, SPARSE_DEN = 8 };
+
 // Returns 0 = mixed, 1 = guaranteed all transparent, 2 = guaranteed uniform color *val.
 // Sets *opaque = true iff every texel in the queried region has alpha == 255.
-static int grid_region_info(const Grid *g, Matrix unit, Box below, Box child_box, uint32_t *val, bool *opaque)
+static int grid_region_info(const Grid *g, Matrix unit, Box below, Box child_box, uint32_t *val, bool *opaque,
+                            bool *sparse)
 {
     *opaque = false;
+    *sparse = false;
     const GridSummary *sm = g->summary;
     if (!sm) return 0;
     const Box clipped = intersect(below, child_box);
@@ -4258,7 +4266,11 @@ static int grid_region_info(const Grid *g, Matrix unit, Box below, Box child_box
             if (by1 >= B) by1 = B - 1;
         } else { by0 = 0; by1 = B - 1; }
     }
-    if (prefix_rect(sm->non_zero, S, bx0, by0, bx1, by1) == 0) return 1;
+    const uint32_t inked = prefix_rect(sm->non_zero, S, bx0, by0, bx1, by1);
+    if (inked == 0) return 1;
+    // The share of blocks with nothing in them says whether a line is worth testing run by run.
+    *sparse = B > 1 && (uint64_t)inked * SPARSE_DEN <=
+                           (uint64_t)(bx1 - bx0 + 1) * (uint64_t)(by1 - by0 + 1) * SPARSE_NUM;
     *opaque = (prefix_rect(sm->non_opaque, S, bx0, by0, bx1, by1) == 0);
     if (prefix_rect(sm->non_unif, S, bx0, by0, bx1, by1) == 0 &&
         (bx0 == bx1 || prefix_rect(sm->h_diff, S, bx0 + 1, by0, bx1, by1) == 0) &&
@@ -4386,10 +4398,10 @@ static bool classify_tile(TilePlan *out, const Member *form, Matrix from_root, B
 
         uint8_t op_kind = OP_GROUP;
         uint32_t const_px = 0;
-        bool is_opaque = false;
+        bool is_opaque = false, is_sparse = false;
         const Grid *use_g = child->grid.side ? &child->grid : NULL;
         if (use_g) {
-            const int rk = grid_region_info(use_g, child->unit, below, child->form->box, &const_px, &is_opaque);
+            const int rk = grid_region_info(use_g, child->unit, below, child->form->box, &const_px, &is_opaque, &is_sparse);
             if (rk == 1) continue;
             op_kind = (rk == 2) ? OP_CONST : OP_GRID;
         }
@@ -4449,6 +4461,7 @@ static bool classify_tile(TilePlan *out, const Member *form, Matrix from_root, B
             .cut = cut,
             .edge = edge,
             .opaque = is_opaque && unclipped && alpha == 1.f,
+            .sparse = op_kind == OP_GRID && is_sparse,
         };
         if (op_kind == OP_GRID) {
             op->to_unit = concat(child->unit, child_from_root);
@@ -4795,13 +4808,22 @@ static inline bool fast_mode(Blend mode)
     return mode == NORMAL || mode == MULTIPLY || mode == SCREEN || mode == DIFFERENCE || mode == LUMINOSITY;
 }
 
-static inline void gather_grid_texels(const TileOp *op, Point root_p, Point root_d, int from, int n, uint32_t *restrict v)
+// Where the first of a line's samples falls in a grid, in turns
+static inline void grid_origin(const TileOp *op, Point root_p, Point root_d, int from, uint32_t *x0, uint32_t *y0)
 {
     const Grid *g = op->grid;
     const GridStep *step = &op->stride;
     const Point q = map(op->to_unit, root_p.x + from * root_d.x, root_p.y + from * root_d.y);
-    const uint32_t x0 = turns(q.x * step->kx + (g->nx == 1 ? 0x1p15 : 0)), dx = step->dx;
-    const uint32_t y0 = turns(q.y * step->ky + (g->ny == 1 ? 0x1p15 : 0)), dy = step->dy;
+    *x0 = turns(q.x * step->kx + (g->nx == 1 ? 0x1p15 : 0));
+    *y0 = turns(q.y * step->ky + (g->ny == 1 ? 0x1p15 : 0));
+}
+
+// The points of a grid under n samples from there on
+static inline void gather_at(const TileOp *op, uint32_t x0, uint32_t y0, int n, uint32_t *restrict v)
+{
+    const Grid *g = op->grid;
+    const GridStep *step = &op->stride;
+    const uint32_t dx = step->dx, dy = step->dy;
     const int bits = step->bits, down = 32 - bits;
     const uint32_t *restrict pts = g->points;
     int k = 0;
@@ -4857,6 +4879,25 @@ static inline void gather_grid_texels(const TileOp *op, Point root_p, Point root
         v[g_i] = pts[v[g_i]];
     }
     for (; g_i < n; ++g_i) v[g_i] = pts[v[g_i]];
+}
+
+static inline void gather_grid_texels(const TileOp *op, Point root_p, Point root_d, int from, int n, uint32_t *restrict v)
+{
+    uint32_t x0, y0;
+    grid_origin(op, root_p, root_d, from, &x0, &y0);
+    gather_at(op, x0, y0, n, v);
+}
+
+// Whether n samples from a place, a step apart, all fall in blocks with nothing in them.
+// The samples lie between the first and the last unless the turn wraps on the way.
+static inline bool run_empty(const GridSummary *sm, int shift, uint32_t xa, uint32_t ya, uint32_t dx, uint32_t dy, int n)
+{
+    const int64_t xb = (int64_t)xa + (int64_t)(int32_t)dx * (n - 1), yb = (int64_t)ya + (int64_t)(int32_t)dy * (n - 1);
+    if ((uint64_t)xb >> 32 || (uint64_t)yb >> 32) return false;
+    const uint32_t xl = (uint32_t)xb, yl = (uint32_t)yb;
+    const int bx0 = (int)((xa < xl ? xa : xl) >> shift), bx1 = (int)((xa < xl ? xl : xa) >> shift);
+    const int by0 = (int)((ya < yl ? ya : yl) >> shift), by1 = (int)((ya < yl ? yl : ya) >> shift);
+    return prefix_rect(sm->non_zero, sm->blocks + 1, bx0, by0, bx1, by1) == 0;
 }
 
 static __attribute__((noinline)) void apply_grid_leaf_masked(const TileOp *op, Point root_p, Point root_d,
@@ -4921,18 +4962,11 @@ static __attribute__((noinline)) void apply_grid_leaf_masked(const TileOp *op, P
     }
 }
 
-// Fast unmasked leaf path: avoids 2 KB veil_buf stack allocation and per-vector mask branch.
-static void apply_grid_leaf(const TileOp *op, Point root_p, Point root_d, int from, int to, bool bare, Row *restrict out)
+// The points v of a grid at samples from..to of a line, laid on the row or, if bare, put there
+static inline void lay_grid_points(const uint32_t *restrict v, int from, int to, bool bare, Blend mode, float base_scale,
+                                   Row *restrict out)
 {
-    if (op->mask_kind != MASK_NONE) {
-        apply_grid_leaf_masked(op, root_p, root_d, from, to, bare, out);
-        return;
-    }
-    uint32_t v[ALONG];
-    gather_grid_texels(op, root_p, root_d, from, to - from, v);
     float *restrict dr = out->r, *restrict dg = out->g, *restrict db = out->b, *restrict da = out->a;
-    const Blend mode = op->mode;
-    const float base_scale = op->alpha * (1.f / 255.f);
     int i = from;
 #if defined(__AVX2__) && !defined(EMIPDF_SCALAR)
     if (bare || fast_mode(mode)) {
@@ -4990,6 +5024,54 @@ static void apply_grid_leaf(const TileOp *op, Point root_p, Point root_d, int fr
         if (bare) { dr[i] = sr; dg[i] = sg; db[i] = sb; da[i] = sa; }
         else blend_scalar_one(sr, sg, sb, sa, dr, dg, db, da, i, mode);
     }
+}
+
+// A zero point leaves what is under it as it was in every blend mode, and bare it is zero.
+// So runs of samples over blocks with nothing in them need neither the points nor the blend.
+static __attribute__((noinline)) void apply_grid_leaf_sparse(const TileOp *op, Point root_p, Point root_d,
+                                                             int from, int to, bool bare, Row *restrict out)
+{
+    const GridStep *step = &op->stride;
+    const GridSummary *sm = op->grid->summary;
+    const uint32_t dx = step->dx, dy = step->dy;
+    const int shift = 36 - step->bits;
+    const float base_scale = op->alpha * (1.f / 255.f);
+    uint32_t x0, y0, v[ALONG];
+    grid_origin(op, root_p, root_d, from, &x0, &y0);
+    int begin = from;  // of the samples not yet laid
+    for (int i = from; i < to; i += LINE_RUN) {
+        const int n = to - i < LINE_RUN ? to - i : LINE_RUN;
+        const uint32_t k = (uint32_t)(i - from);
+        if (!run_empty(sm, shift, x0 + k * dx, y0 + k * dy, dx, dy, n)) continue;
+        if (begin < i) {
+            const uint32_t b = (uint32_t)(begin - from);
+            gather_at(op, x0 + b * dx, y0 + b * dy, i - begin, v);
+            lay_grid_points(v, begin, i, bare, op->mode, base_scale, out);
+        }
+        if (bare) clear_row_range(out, i, i + n);
+        begin = i + n;
+    }
+    if (begin < to) {
+        const uint32_t b = (uint32_t)(begin - from);
+        gather_at(op, x0 + b * dx, y0 + b * dy, to - begin, v);
+        lay_grid_points(v, begin, to, bare, op->mode, base_scale, out);
+    }
+}
+
+// Fast unmasked leaf path: avoids 2 KB veil_buf stack allocation and per-vector mask branch.
+static void apply_grid_leaf(const TileOp *op, Point root_p, Point root_d, int from, int to, bool bare, Row *restrict out)
+{
+    if (op->mask_kind != MASK_NONE) {
+        apply_grid_leaf_masked(op, root_p, root_d, from, to, bare, out);
+        return;
+    }
+    if (op->sparse) {
+        apply_grid_leaf_sparse(op, root_p, root_d, from, to, bare, out);
+        return;
+    }
+    uint32_t v[ALONG];
+    gather_grid_texels(op, root_p, root_d, from, to - from, v);
+    lay_grid_points(v, from, to, bare, op->mode, op->alpha * (1.f / 255.f), out);
 }
 
 static void apply_const_leaf(const TileOp *op, Point root_p, int from, int to, bool bare, Row *restrict out)
@@ -5488,11 +5570,12 @@ static double live_peak_points(Member *const *v, int count, double density)
     return peak;
 }
 
-// Greedily raise resolution of deep cached grids and leaf marks while keeping
-// peak live grid memory strictly bounded (<= 16M texels ~ 64 MB, lower RSS than dense atlas).
+// Spend up to 16M live points on finer grids. If the original plan
+// already needs more, reuse that space at other times in the build
+// without raising its high-water mark.
 static void refine_deep_grids(Member *const *v, int count, double density)
 {
-    const double cap = (double)(16u << 20);
+    const double cap = fmax((double)(16u << 20), live_peak_points(v, count, density));
     for (int pass = 0; pass < 2; ++pass) {
         for (int k = count - 1; k > 0; --k) {
             Member *form = v[k];
@@ -5761,7 +5844,7 @@ static bool paint_group(File *file, Frame *im, Byte *second, const Placed *op)
 
 bool blend_form(File *file, Frame *im, const Placed *op)
 {
-    if (op->draw->child->knockout && knockout(im, op)) return true;
+    if (op->draw->child->knockout && !op->draw->child->shaped && knockout(im, op)) return true;
     if (!op->draw->child->group) return direct(file, im, op);
     return paint_group(file, im, NULL, op);
 }

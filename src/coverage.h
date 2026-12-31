@@ -103,6 +103,8 @@ typedef struct {
 const Stamp *stamp_new(Arena *arena, Stamp **all, Path path);
 void stamps_drop(Stamp *all);
 bool letters_box(const Placed *op, Box *box);
+// The outline of one of them, where it lies, and the box around it there.
+Path letter_outline(const Written *w, Matrix *m, Box *box);
 bool letters_bin(Arena *arena, const Placed *op, Box clip, int stripe, Box *box, LetterBins *bins);
 // Whether one of them comes within a pixel of this box.
 bool letters_touch(const Placed *op, Box box);

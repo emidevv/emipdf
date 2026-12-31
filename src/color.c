@@ -613,8 +613,7 @@ static ColorModel *common_model(Scene *s, Obj d)
     s->colors = m;
     File *file = s->file;
     if (name(d, "DeviceCMYK")) {
-        // Indexed bases and alternate spaces come here. What stands in for the
-        // space of the device under its own name is not meant for these.
+        // DeviceCMYK remains here when the current resources leave it as is.
         double range[2 * MAX_PARTS];
         if (file) space_tint(&m->tint, &s->arena, file, d, 1, range);
         m->type = CMYK;
@@ -863,6 +862,40 @@ bool color_plain(Scene *s, Obj d, int parts)
         m->checked = 2;
     }
     return m->checked == 2;
+}
+
+static Obj remap_space(File *file, Obj value, const Obj defaults[3], int left)
+{
+    if (!left) return value;
+    const Obj space = resolve(file, value);
+    if (space.kind == NAME) {
+        const int family = name(space, "DeviceGray") ? 0
+                         : name(space, "DeviceRGB")  ? 1
+                         : name(space, "DeviceCMYK") ? 2 : -1;
+        // Use the replacement as defined, just as for a direct device selection.
+        // This also stops a default that refers to a device space from cycling.
+        return family >= 0 && defaults[family].kind ? defaults[family] : value;
+    }
+    if (space.kind != ARRAY) return value;
+    const Obj type = resolve(file, item(space, 0));
+    int index = 0;
+    if (name(type, "Separation") || name(type, "DeviceN")) index = 2;
+    else if (name(type, "Indexed") || name(type, "Pattern")) index = 1;
+    else if (item(space, 1).kind) return value;
+    const Obj base = item(space, index);
+    const Obj mapped = remap_space(file, base, defaults, left - 1);
+    // Keep untouched definitions and indirect references intact. A changed definition
+    // has its own cache identity, even when another form uses the same PDF object.
+    if (mapped.raw.data == base.raw.data) return value;
+    return mapped.kind == INVALID ? mapped : file_changed(file, space, base.raw, mapped.raw);
+}
+
+// ISO 32000-1, 8.6.5.6: the remapping also applies to bases and alternates.
+Obj color_remap(File *file, Obj space, const Obj defaults[3])
+{
+    if (!defaults[0].kind && !defaults[1].kind && !defaults[2].kind) return space;
+    // Also bound the walk through ordinary indirect objects and singleton arrays.
+    return remap_space(file, space, defaults, 6);
 }
 
 void color_drop(Scene *s)

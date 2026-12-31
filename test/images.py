@@ -148,6 +148,16 @@ if __name__ == "__main__":
             got = render(work, sys.argv[1], data, 8)
             assert got and got[2] == want, (what, got)
         print("240 pages with inline pictures up to EI passed")
+        # The first row of this grey swatch contains apparent operators.
+        # Two pictures in sequence also check the position after EI.
+        raw = bytes(range(128)) + b" EI " * 96
+        for level in (0, 1, 9):
+            for gap in (b" ", b"\r\n"):
+                image = b"BI /W 128 /H 4 /CS /G /BPC 8 /F /Fl ID " + zlib.compress(raw, level) + gap + b"EI Q "
+                page = b"q 128 0 0 4 0 4 cm " + image + b"q 128 0 0 4 0 0 cm " + image
+                got = render(work, sys.argv[1], document(page, size=(128, 8)), 128)
+                assert got and got[2] == bytes(v for v in raw * 2 for _ in range(3)), (level, gap)
+        print("Consecutive inline Flate pictures passed")
         if "--huge" in sys.argv:
             for hint in ("true", "false", None):
                 data, answer = fixture(270, True, False, True, interpolate=hint)

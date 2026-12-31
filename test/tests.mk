@@ -76,14 +76,14 @@ $(eval $(call program,jbig2,jbig2 pool memory,$$(STREAMS)))
 # JPEG 2000 files beside the library's decoder: make check-jpx JPX="folder/*.jp2"
 $(eval $(call program,jpx,$(filter-out main fallback,$(SRC:src/%.c=%)) device,$$(JPX)))
 
-# Whole pages, by our own code alone.
 check-render: build/native
 	@set -e; for case in again alpha astral_cmaps notdef_cmaps annotations appearances around blend_variants brushes chains clip_fill clips color_glyph \
-	    combined company cones content_edges crowd crowds cutouts damaged dash_lists dashes deep dense direct_fonts enlarged \
-	    entries fine_cells functions glyphs groups heaps held images interrupt jpeg_colors jpeg_scans knockout_text large layers \
-	    levels lines marks mesh mixed_tiles opacity_samples overwritten packings page_values preferences process_ink program_variants \
+	    combined company cones content_edges crowd crowds cutouts damaged dash_lists dashes deep default_spaces dense direct_fonts enlarged \
+	    entries fine_cells functions glyphs groups heaps held images interrupt jpeg_colors jpeg_scans knockout_objects knockout_text large layers \
+	    levels lines long_clips marks mesh mixed_tiles opacity_samples overwritten packings page_values polygon_coverage preferences process_ink program_variants \
 	    repainted repeat revisions rewritings rims shadings specks stacks straight_rules surplus tables text_modes tolerance \
 	    trees vast veils wavelets wrapped; do $(PYTHON) -B test/$$case.py build/native; done
+	$(PYTHON) -B test/clip_fill.py build/native --frames
 	$(PYTHON) -B test/many.py build/native 20000
 # Pages that go to MuPDF.
 check-nested: emipdf build/trial

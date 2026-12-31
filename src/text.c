@@ -1480,9 +1480,27 @@ static bool code_map(Face *f, Obj enc)
     return read_map(f, &f->cmap, enc) && map_splits(&f->cmap, &f->vertical);
 }
 
+// Adobe-Japan1 covers both Mincho and Gothic faces. The generic fallback
+// is a serif face. Prefer a local sans for a Gothic family if the document
+// supplies no outlines. MS Gothic can have a Shift-JIS font name.
+static Bytes japanese_sans(Face *f, Obj base)
+{
+    char text[128];
+    const char *family = base.kind == NAME ? plain_name(base.raw, text) : NULL;
+    if (!family || !(strstr(family, "Gothic") || strstr(family, "KakuGo") || strstr(family, "KozGo") ||
+                     strstr(family, "Sans") || strstr(family, "ゴシック") || strstr(family, "\x83S\x83V\x83\x62\x83N")))
+        return (Bytes){0};
+    Gothic style = GOTHIC_REGULAR;
+    if (strstr(family, "Bold") || strstr(family, "Heavy") || strstr(family, "-W6") || strstr(family, "-W7") ||
+        strstr(family, "-W8") || strstr(family, "-W9")) style = GOTHIC_BOLD;
+    else if (strstr(family, "Medium") || strstr(family, "-W5")) style = GOTHIC_MEDIUM;
+    return installed_gothic(&f->owner->installed, style);
+}
+
+
 // The character collections of East Asian fonts. The library has one font for
 // all of them, and maps from their characters to Unicode.
-static bool collection(Face *f, Obj order)
+static bool collection(Face *f, Obj order, Obj base)
 {
     static const struct {
         const char *order, *map;
@@ -1500,6 +1518,10 @@ static bool collection(Face *f, Obj order)
     if (i == n || !map_known(&f->unicode, known[i].map)) return false;
     f->stretch = true;
     int len = 0, which = 0;
+    if (known[i].kind == FZ_ADOBE_JAPAN) {
+        Bytes sans = japanese_sans(f, base);
+        if (sans.len && stands_in(f, sans.data, (int)sans.len)) return true;
+    }
     const Byte *data = fz_lookup_cjk_font(NULL, known[i].kind, &len, &which);
     const Bytes b = {data, (size_t)len};
     // The fonts of this collection differ only in the glyph that they have for a character.
@@ -1572,7 +1594,9 @@ static bool composite(Face *f, File *file, Obj d)
     f->cid = true;
     Obj desc = get(file, c, "FontDescriptor");
     int state = program(f, file, desc);
-    if (state == ABSENT && collection(f, get(file, get(file, c, "CIDSystemInfo"), "Ordering"))) state = OPENED;
+    if (state == ABSENT &&
+        collection(f, get(file, get(file, c, "CIDSystemInfo"), "Ordering"), get(file, c, "BaseFont")))
+        state = OPENED;
     else if (state != OPENED && f->two_bytes && installed(f, c)) {
         // Codes are the numbers of glyphs in the font that the writer had. A map to
         // Unicode is surer, as there are several versions of most fonts.
@@ -1611,7 +1635,7 @@ static bool simple(Face *f, File *file, Obj d)
     if (state == ABSENT && local_name(get(file, d, "BaseFont")) && name(enc, "WinAnsiEncoding")) {
         f->cid = f->local = true;
         return map_known(&f->cmap, "GBK-EUC-H") &&
-               collection(f, (Obj){.kind = STRING, .raw = {(const Byte *)"(GB1)", 5}}) && widths(file, d, f);
+               collection(f, (Obj){.kind = STRING, .raw = {(const Byte *)"(GB1)", 5}}, (Obj){0}) && widths(file, d, f);
     }
     if (state == ABSENT) {
         f->base = fz_glyph_name_from_adobe_standard;
