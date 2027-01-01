@@ -106,6 +106,23 @@ def check(binary):
         verticals = "20 4 m 20 28 l S 20.5 36 m 20.5 60 l S"
         for pair in (columns, verticals):
             assert draw(".15 w " + pair) == draw(".75 w " + pair)
+        # A chart may stroke a grid as a single path. Both axes must pass
+        # the spacing test, even when only the last line has a neighbour.
+        chart = "4 10 m 60 10 l 4 35 m 60 35 l 10 5 m 10 42 l 12.125 5 m 12.125 42 l S"
+        for cap in ("0 J ", "1 J ", "2 J "):
+            for turn in ("", "0 1 -1 0 64 0 cm "):
+                prefix = cap + turn
+                assert draw(prefix + ".12 w " + chart) == draw(prefix + ".75 w " + chart)
+        for grid in (chart.replace("12.125", "10.5"), chart + " 12.5 20 m 12.5 27 l S"):
+            assert draw(".12 w " + grid) != draw(".75 w " + grid)
+        # A single crossing, a frame and disconnected axes are not grids.
+        single = "4 10 m 55 10 l 13 5 m 13 55 l S"
+        frame = "6 6 m 58 6 l 6 58 m 58 58 l 6 6 m 6 58 l 58 6 m 58 58 l S"
+        for marks in (single, frame, chart.replace("42 l", "22 l")):
+            assert draw(".12 w " + marks) != draw(".75 w " + marks)
+        narrow = "2 0 0 1 0 0 cm "
+        assert draw(narrow + ".12 w " + chart) != draw(narrow + ".75 w " + chart)
+        assert draw(narrow + "2 J .12 w " + chart) == draw(narrow + "2 J .375 w " + chart)
         hatch = "4 20 m 32 20 l S 16 20.5 m 48 20.5 l S"
         assert draw(".2 w " + hatch) != draw(".75 w " + hatch)
         separate = "40 21 m 60 21 l S"
@@ -201,6 +218,21 @@ def check(binary):
         assert actual == draw(calls.replace("/F Do", code))
         assert abs(coverage(actual, 1) - (28 * .75 + 56 * 1.2)) < .7
 
+        # A grey pen cannot provide full contrast on either light or dark
+        # paper. Its adjusted width is bounded even at middle grey. Leave
+        # tightly packed shading, saturated colours and wider pens alone.
+        def rulings(pitch):
+            return " ".join(f"4 {8 + i * pitch} m 60 {8 + i * pitch} l S" for i in range(24))
+
+        grey = rulings(1.25)
+        for tone in (".25 G ", ".75 G ", ".5 .25 .75 RG "):
+            assert draw(tone + ".1 w " + grey) == draw(tone + ".2666666667 w " + grey)
+        assert draw(".5 G .1 w " + grey) == draw(".5 G .4 w " + grey)
+        assert draw(".5 G .1 w " + grey) != draw(".5 G .5 w " + grey)
+        assert draw("1 0 .5 RG .1 w " + grey) == draw("1 0 .5 RG .2 w " + grey)
+        dense = rulings(.5)
+        assert draw(".5 G .1 w " + dense) != draw(".5 G .4 w " + dense)
+
         # A dotted rule can lose contrast along both axes. Only its
         # thickness may grow. Keep the same length, pitch and phase.
         for transform in ("", "0 1 -1 0 64 0 cm ", "-1 0 0 1 64 0 cm "):
@@ -221,6 +253,25 @@ def check(binary):
         assert abs(coverage(draw(".2 w " + pair)) - .1) < .01
         assert draw(".2 w 1 J [1 3] 0 d " + line + " S") != draw(".75 w 1 J [1 3] 0 d " + line + " S")
 
+
+        # Adding decimal places can push a chart over the size threshold
+        # for small marks. Its strokes must keep the same width and joins.
+        def chart(fmt):
+            code = [".18 w"]
+            for x in range(10, 580, 34):
+                for y in range(14, 780, 35):
+                    for dx, dy in ((32, 0), (0, 32)):
+                        for j in range(2, 31, 3):
+                            a, b = (x, y + j) if dx else (x + j, y)
+                            code.append(fmt.format(a, b, a + dx, b + dy))
+                            code.append(fmt.format(a + dx, b + dy, a, b))
+                        code.append("S")
+            page = document("\n".join(code), size=(600, 800))
+            result = render(work, binary, page, 800)
+            assert result and result[:2] == (600, 800)
+            return result[2]
+
+        assert chart("{} {} m {} {} l") == chart("{:.12f} {:.12f} m {:.12f} {:.12f} l")
 
         # Leave thicker lines, long dashes, short marks and oblique strokes alone.
         assert abs(coverage(draw("1.2 w " + line + " S")) - 1.2) < .01

@@ -347,7 +347,27 @@ def framed_paints():
         yield label, [document(c, resources=resources, size=(360, 96)) for c in page + [backdrop]]
 
 
+def check_beside(work, binary):
+    """An invisible polygon must not pick up the edges of the following frame."""
+    def picture(extra):
+        parts = []
+        for i in range(12):
+            x, y = 20 + 13 * i, 30 + 11 * i
+            parts.append(f"q {x} {y} 5 5 re W n .8 0 0 rg {x} {y} m {x + 4} {y + 1} l {x + 2} {y + 5} l f ")
+            if extra:
+                parts.append(f"0 .7 0 rg {x + 20} {y} m {x + 24} {y + 1} l {x + 22} {y + 5} l f ")
+            parts.append("Q ")
+        parts.append("0 0 1 rg 2 2 m 198 2 l 198 198 l 2 198 l h 4 4 m 196 4 l 196 196 l 4 196 l h f*")
+        image = render(work, binary, document("".join(parts), size=(200, 200)), 400)
+        assert image and min(image[2]) == 0
+        return image[2]
+
+    error = max(abs(a - b) for a, b in zip(picture(True), picture(False)))
+    assert error <= 2, ("polygon beside the clip", error)
+
+
 def check_frames(work, binary):
+    check_beside(work, binary)
     for name, pages in framed_paints():
         pictures = [render(work, binary, p, 360) for p in pages]
         assert all(pictures), name

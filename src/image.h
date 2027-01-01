@@ -10,9 +10,10 @@ typedef uint16_t Fine __attribute__((vector_size(8)));
 // Area resampling for axis-aligned, minified RGB8 XObjects. Consume the
 // source in scan order, keeping two decoded rows and a pair of accumulators.
 bool image_layer(File *file, Frame *im, const Placed *op);
-// Paint a run of consecutive disjoint small images in parallel.
+// Paint a run of consecutive disjoint small images in parallel. Stop before
+// any later image that might cover a mark still waiting to be painted.
 // Returns how many ops were painted, 0 to fall back to image_layer, or -1 on error.
-int image_run(File *file, Frame *im, const Placed *ops, int count);
+int image_run(File *file, Frame *im, const Placed *ops, int count, const Box *waiting, int nwaiting);
 // Fill a box with a pattern whose cell is a picture and nothing else. Nothing is
 // painted if it returns false.
 bool image_repeat(File *file, Frame *im, const Program *pattern, Matrix world, Box clip, double alpha);

@@ -844,6 +844,7 @@ typedef struct {
     bool later;  // and may be so
     Arena arena;
     Tint tint;
+    bool rgba;  // an inline picture with the key already applied
     bool stencil, keyed, ready;  // ready: the samples are RGB already
     bool smooth;                 // no jumps between the colours of near samples
     bool empty;                  // no codec can make a picture of it
@@ -1345,7 +1346,11 @@ static void sample_colors(const Plane *p, const Byte *row, int a, int b, Byte *q
 }
 
 static void sample_row(const Plane *p, int y, int a, int b, Byte *q)
-{ sample_colors(p, p->data + (size_t)y * p->stride, a, b, q); }
+{
+    const Byte *row = p->data + (size_t)y * p->stride;
+    if (p->rgba) memcpy(q, row + 4 * (size_t)a, 4 * (size_t)(b - a));
+    else sample_colors(p, row, a, b, q);
+}
 
 // Which samples a pixel of one axis takes, and how much of each.
 typedef struct {
@@ -1884,8 +1889,7 @@ bool picture_layer(File *file, Frame *im, Frame *other, const Placed *op)
                           .stride = a->stride,
                           .data = a->raw.data,
                           .stencil = a->stencil,
-                          .keyed = a->keyed};
-        memcpy(picture.key, a->key, sizeof a->key);
+                          .rgba = a->keyed};
         double natural[8] = {0, 1, 0, 1, 0, 1, 0, 1};
         ok = a->stencil || device_space(&picture, file, a->n);
         memcpy(picture.decode, a->decode, sizeof a->decode);
@@ -2067,11 +2071,13 @@ Samples *inline_picture(File *file, Arena *arena, Lexer *s, Obj resources, const
         }
     }
     if (ok) {
-        size_t stride = p.stencil ? p.stride : 3 * (size_t)p.w, size = stride * p.h;
+        const bool keyed = p.keyed && !p.stencil;
+        size_t stride = p.stencil ? p.stride : (keyed ? 4 : 3) * (size_t)p.w, size = stride * p.h;
         out = take(arena, 1, sizeof *out);
         Byte *data = size <= (128u << 20) ? take(arena, size, 1) : NULL;
-        Byte *line = mem_new((size_t)p.w, 4);
-        ok = out && data && line;
+        const bool convert = !p.stencil && !keyed;
+        Byte *line = convert ? mem_new((size_t)p.w, 4) : NULL;
+        ok = out && data && (!convert || line);
         if (ok) {
             *out = (Samples){.raw = {data, size},
                              .stride = stride,
@@ -2080,12 +2086,15 @@ Samples *inline_picture(File *file, Arena *arena, Lexer *s, Obj resources, const
                              .n = p.stencil ? 1 : 3,
                              .bits = p.stencil ? 1 : 8,
                              .stencil = p.stencil,
+                             .keyed = keyed,
                              .interpolate = word(entry(&source, "Interpolate", "I"), "true"),
                              .decode = {0, 1, 0, 1, 0, 1}};
             if (p.stencil) {
                 out->decode[0] = p.decode[0];
                 out->decode[1] = p.decode[1];
                 memcpy(data, p.data, size);
+            } else if (keyed) {
+                for (int y = 0; y < p.h; ++y) sample_row(&p, y, 0, p.w, data + (size_t)y * stride);
             } else
                 for (int y = 0; y < p.h; ++y) {
                     sample_row(&p, y, 0, p.w, line);

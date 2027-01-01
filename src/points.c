@@ -535,6 +535,33 @@ static inline bool noted(uint32_t *seen, int slots, uint64_t key)
     return there;
 }
 
+// A run of separate opaque disks can cover a cell completely. Painting their
+// average opacities in turn would still let the colour underneath show through.
+bool points_touch(const PointRun *run, double width, bool layer)
+{
+    enum { LOOK = 128, SLOTS = 4 * LOOK };
+    if (!(width > 0) || !run->stroke || run->styles) return false;
+    uint32_t seen[SLOTS] = {0};
+    Mark last = {0};
+    int n = 0, close = 0;
+    for (const PointRun *r = run; r; r = r->next)
+        for (int j = 0; j < r->count; ++j) {
+            const Row w = row_of(r, j);
+            // A line mixed in with the dots still needs its own joins.
+            if (w.m.x0 != w.m.x1 || w.m.y0 != w.m.y1) return false;
+            for (int k = 0; k < w.n && n < LOOK; ++k) {
+                const Mark m = in_row(&w, k);
+                if (noted(seen, SLOTS, place_key(m))) return false;
+                if (n && hypot(m.x0 - last.x0, m.y0 - last.y0) < width) ++close;
+                last = m;
+                ++n;
+            }
+        }
+    // A buffer boundary can leave just a few disks from an open layer.
+    // Finish them with their neighbours to avoid compositing twice.
+    return layer || (n >= 16 && 2 * close >= n);
+}
+
 bool points_joined(const PointRun *run, double scale)
 {
     enum { LOOK = PACK, SLOTS = 8 * LOOK };

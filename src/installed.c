@@ -39,7 +39,8 @@ typedef struct Standard {
 } Standard;
 struct Installed {
     Standard *base;
-    Bytes gothic[GOTHIC_FACES];
+    Bytes gothic[GOTHIC_FACES], song;
+    bool tried_song;
     bool tried[GOTHIC_FACES];
     bool scanned;
     Arena arena;
@@ -135,6 +136,28 @@ static bool named_face(Bytes table, const char *wanted)
         if (j == len) return true;
     }
     return false;
+}
+
+// A document can ask for SimSun by its Chinese name. Prefer a local
+// copy. On macOS the first face in the Songti collection is a heavier
+// Song design. Check its name before using it as a substitute.
+Bytes installed_song(Installed **all)
+{
+    Bytes exact = installed_font(all, "SimSun");
+    if (exact.len || !*all) return exact;
+    if (!(*all)->tried_song) {
+        (*all)->tried_song = true;
+#ifdef __APPLE__
+        Bytes b = map_font("/System/Library/Fonts/Supplemental/Songti.ttc");
+        if (b.len) {
+            Bytes names = sfnt_subtable(b, 0, "name");
+            if (named_face(names, "STSongti-SC-Regular") || named_face(names, "STSongti-SC-Black"))
+                (*all)->song = b;
+            else munmap((void *)b.data, b.len);
+        }
+#endif
+    }
+    return (*all)->song;
 }
 
 // Use only the Japanese face of the system collection. It must be
@@ -251,6 +274,7 @@ void installed_drop(Installed *all)
         if (f->program.len) munmap((void *)f->program.data, f->program.len);
     for (int i = 0; i < GOTHIC_FACES; ++i)
         if (all->gothic[i].len) munmap((void *)all->gothic[i].data, all->gothic[i].len);
+    if (all->song.len) munmap((void *)all->song.data, all->song.len);
     reset(&all->arena);
     mem_free(all);
 }

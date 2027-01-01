@@ -1518,6 +1518,11 @@ static bool collection(Face *f, Obj order, Obj base)
     if (i == n || !map_known(&f->unicode, known[i].map)) return false;
     f->stretch = true;
     int len = 0, which = 0;
+    if (known[i].kind == FZ_ADOBE_GB && !f->vertical &&
+        (name(base, "SimSun") || name(base, "宋体") || name(base, "\xCB\xCE\xCC\xE5"))) {
+        Bytes song = installed_song(&f->owner->installed);
+        if (song.len && stands_in(f, song.data, (int)song.len)) return true;
+    }
     if (known[i].kind == FZ_ADOBE_JAPAN) {
         Bytes sans = japanese_sans(f, base);
         if (sans.len && stands_in(f, sans.data, (int)sans.len)) return true;
@@ -1786,9 +1791,15 @@ static int called(Face *f, int character)
     return (int)(other && other->how != VARIANT ? other->gid : own ? own->gid : 0);
 }
 
+// Program readers expose .notdef as glyph zero. An explicit request for
+// it must survive lookups that otherwise treat zero as an absent name.
+enum { NO_INK = -3 };
+static bool is_notdef(const char *text) { return text && !strcmp(text, ".notdef"); }
+
 static int by_name(Face *f, const char *text)
 {
     enum { SYMBOLS = 0xf000 };  // where symbol fonts have their characters
+    if (is_notdef(text)) return 0;
     if (!f->shapes) return library_font(f) ? fz_encode_character_by_glyph_name(f->owner->ctx, f->font, text) : 0;
     int gid = shapes_named(f->shapes, text);
     if (gid > 0) return gid;
@@ -1798,6 +1809,15 @@ static int by_name(Face *f, const char *text)
     if (gid <= 0 && c > 0 && c < 256) gid = chart(&f->charts.unicode, (uint32_t)(SYMBOLS + c));
     if (gid <= 0 && c > 0 && c < 256) gid = called(f, SYMBOLS + c);
     return gid > 0 ? gid : 0;
+}
+
+// An embedded font supplies its own missing glyph. In a substitute, use
+// the advance of a space in the absence of a width in the document.
+static int notdef_glyph(Face *f, int code)
+{
+    if (f->kind != SUBSTITUTE && !f->installed) return 0;
+    int space = isnan(width(f, code)) ? by_name(f, "space") : 0;
+    return space > 0 ? space : NO_INK;
 }
 
 static int by_character(Face *f, int c)
@@ -1882,11 +1902,14 @@ static int truetype_glyph(Face *f, int code, const char *text)
 {
     const Charts *m = &f->charts;
     const bool differs = f->names && f->names[code].len;
-    const int gid = text ? named_glyph(f, text) : -1, direct = chart(&m->unicode, (unsigned)code);
+    const bool none = is_notdef(text);
+    const int gid = text && !none ? named_glyph(f, text) : -1, direct = chart(&m->unicode, (unsigned)code);
     int own = by_symbol(f, (unsigned)code);
     if (own < 0) own = chart(&m->roman, (unsigned)code);
     const bool text_font = f->nonsymbolic || (f->named && !differs) || !f->symbolic;
     if (text_font && text) {
+        // A symbol-only map still uses the code.
+        if (none && (m->unicode.text.len || m->roman.text.len)) return notdef_glyph(f, code);
         if (gid > 0) return gid;
         // The font has no such character. Only a name that nobody knows may mean the code.
         if (m->unicode.text.len && character_of(text)) return -1;
@@ -1899,7 +1922,7 @@ static int truetype_glyph(Face *f, int code, const char *text)
 }
 
 // Both return -1 for a character that the font does not have, and -2 if we do
-// not know which character it is.
+// not know which character it is. A simple font can also return NO_INK.
 static int simple_glyph(Face *f, int code, bool *blank)
 {
     char buffer[128];
@@ -1912,8 +1935,9 @@ static int simple_glyph(Face *f, int code, bool *blank)
         *blank = text ? unmarked(text) : code == 32 || code == 160;
         return truetype_glyph(f, code, text);
     }
-    int gid = text ? by_name(f, text) : 0;
     *blank = unmarked(text);
+    if (is_notdef(text)) return notdef_glyph(f, code);
+    int gid = text ? by_name(f, text) : 0;
     // The encoding of the program holds for a code without a name, and for
     // a name that the program does not have.
     const Built_in *own = f->built_in;
@@ -2009,6 +2033,10 @@ static bool outline(Face *f, int code, int found, bool blank, int thread, Glyph 
     Builder path = {0};
     int gid = found < 0 ? 0 : found;
     double own = 0, way = width(f, code);
+    if (found == NO_INK) {
+        *glyph = (Glyph){.advance = isnan(way) ? 0 : way};
+        return true;
+    }
     bool ok = f->shapes && shapes_outline(f->shapes, gid, &path, &own);
     if (!ok && !thread) {
         path.n = 0;

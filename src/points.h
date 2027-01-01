@@ -23,6 +23,8 @@ PointRun *points_dots(Arena *arena, Lexer *s, double *width, Color *color, int *
 // a million marks are better painted as paths with what is around them, but only a few
 // thousand dots. How many are there, 0 if more than most? A dot counts for 256.
 int points_count(const PointRun *run, int most);
+// A screen of overlapping round dots, or more dots in the same layer.
+bool points_touch(const PointRun *run, double width, bool layer);
 // Boxes that lie edge to edge, as those of a raster, have to stay together: between
 // paths a seam would show. Many of the first ones share a corner with another one. scale:
 // how many pixels a unit is long.

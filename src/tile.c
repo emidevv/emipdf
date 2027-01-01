@@ -243,7 +243,7 @@ static bool outline_path(Arena *arena, Region *r, Path path, Matrix m, bool even
         return true;
     }
     Builder flat = {0};
-    bool ok = flatten(&flat, path, m, tol);
+    bool ok = flatten_fill(&flat, path, m, tol);
     if (!ok || flat.n > limit) {
         clear_path(&flat);
         return false;
@@ -286,7 +286,8 @@ static bool outline(Arena *arena, Region *r, const Draw *d, Matrix m, double tol
     Builder flat = {0};
     bool ok;
     if (d->kind == FILL) {
-        ok = flatten(&flat, d->path, m, tol);
+        // Preserve area just as for a page fill. An error in a cell repeats across the pattern.
+        ok = flatten_fill(&flat, d->path, m, tol);
     } else {
         Pen pen = d->pen;
         if (pen.width == 0) {

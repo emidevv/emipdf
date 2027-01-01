@@ -7,6 +7,7 @@ from damaged import objects, write
 from pdfwriter import document, render, stream
 import base64
 import struct
+import itertools
 import sys
 import tempfile
 import zlib
@@ -217,6 +218,43 @@ def rows(code, columns=16):
     return stream(out, f"/DecodeParms << /Predictor 12 /Columns {columns} >>")
 
 
+def identity_lab():
+    """CIELAB input to the same color on a two-node grid per component."""
+    eye = [65536 * (i % 4 == 0) for i in range(9)]
+    table = b"mft1" + bytes(4) + bytes([3, 3, 2, 0]) + struct.pack(">9i", *eye)
+    table += bytes(range(256)) * 3
+    table += b"".join(bytes(v) for v in itertools.product((0, 255), repeat=3))
+    table += bytes(range(256)) * 3
+    point = struct.pack(">3i", 63190, 65536, 54061)
+    white = b"XYZ " + bytes(4) + point
+    body = struct.pack(">I4sII4sII", 2, b"A2B0", 156, len(table), b"wtpt", 156 + len(table), len(white))
+    body += table + white
+    head = struct.pack(">I4xI4s4s4s12x4s", len(body) + 128, 0x02400000, b"spac", b"Lab ", b"Lab ", b"acsp")
+    return head.ljust(68, b"\x00") + point + bytes(48) + body
+
+
+def lab_image(wrapped, name, color):
+    spec = "[/Lab << /WhitePoint [.9642 1 .8249] /Range [-128 127 -128 127] >>]"
+    profile = stream(identity_lab(), "/N 3 /Alternate " + spec)
+    base = "[/ICCBased 4 0 R]" if wrapped else spec
+    fn = ("<< /FunctionType 2 /N 1 /Domain [0 1] /Range [0 100 -128 127 -128 127] "
+          "/C0 [100 0 0] /C1 [" + " ".join(str(n) for n in color) + "] >>")
+    space = f"[{name} {base} {fn}]"
+    image = stream(bytes([0, 85, 170, 255]), "/Type /XObject /Subtype /Image /Width 4 /Height 1 "
+                   f"/BitsPerComponent 8 /ColorSpace {space}")
+    return document("q 96 0 0 80 0 0 cm /Im Do Q", [profile, image], "/XObject << /Im 5 0 R >>")
+
+
+def check_lab(draw):
+    for label in ("/DeviceN [/Ink]", "/Separation /Ink"):
+        for color in ((60, 0, 0), (58, -20, -15), (70, 16, -16)):
+            a = draw(lab_image(False, label, color))
+            b = draw(lab_image(True, label, color))
+            assert a and b and a[:2] == b[:2]
+            dif = max(abs(x - y) for x, y in zip(a[2], b[2]))
+            assert dif <= 2, (label, color, dif)
+
+
 def inks_profile():
     """A profile for four inks: a table of two steps for each, to Lab."""
     levels = [max(0, 255 - 60 * bin(i >> 1).count("1") - 200 * (i & 1)) for i in range(16)]
@@ -258,6 +296,12 @@ def mapped_codes(work, binary):
         data = document("BT /F 16 Tf 8 20 Td <" + chars + "> Tj ET", [face, child], "/Font << /F 4 0 R >>")
         return render(work, binary, data, 96)
 
+    # Three spellings of SimSun. Adobe-GB1 supplies the character map.
+    chinese = draw("4E2D65875B57", "UniGB-UCS2-H", "GB1", family="SimSun")
+    assert chinese and min(chinese[2]) < 96
+    for family in ("#CB#CE#CC#E5", "#E5#AE#8B#E4#BD#93"):
+        assert chinese == draw("4E2D65875B57", "UniGB-UCS2-H", "GB1", family=family)
+
     plain = draw("00410042", "UniJIS-UCS2-H", "Japan1")
     assert plain and min(plain[2]) < 64
     assert plain == draw("004103780042", "UniJIS-UCS2-H", "Japan1")
@@ -290,6 +334,7 @@ if __name__ == "__main__":
     folder = tempfile.TemporaryDirectory(prefix="tolerance-")
     mapped_codes(folder.name, sys.argv[1])
     draw = lambda pdf: render(folder.name, sys.argv[1], bytes(pdf), 96)
+    check_lab(draw)
     plain = document(BLOCK + AFTER)
     text = lambda code: document(code, [FONT], "/Font << /F 4 0 R >>")
     form = lambda code, fields=FORM, extra="", more=(): document(

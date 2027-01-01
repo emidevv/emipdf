@@ -87,6 +87,29 @@ def fine_lines(work, binary):
             assert abs(dark - width / gap) < 0.02, (width, gap, rise, dark)
 
 
+def round_pens(work, binary):
+    # Long connected lines and short dots share a pen. Only the long strokes
+    # should gain contrast. The same must hold for a single or a split path.
+    for width in (.04, .19, .21, .36, .48):
+        for axis in (True, False):
+            seq = [f"16 {y} m 142 {y + 2} l 180 {y + 2} l" if axis
+                   else f"{y} 16 m {y + 2} 142 l {y + 2} 180 l" for y in range(20, 181, 8)]
+            dots = "22 15 m 22.125 15.25 l S 39 11 m 39 11 l S"
+            for gap in (" ", " S "):
+                strokes = gap.join(seq) + " S"
+                def paint(w):
+                    return draw(work, binary, [f"1 J 1 j {w} w {strokes} {width} w {dots}"])
+                assert paint(width) == paint(.5), (width, axis, gap)
+
+    # The subpaths of a single, close hatch must keep their measured area.
+    lines = " ".join(f"2 {i / 10:.1f} m 198 {i / 10:.1f} l" for i in range(2000))
+    for caps in ("0 J 0 j", "1 J 1 j"):
+        arr = draw(work, binary, [f"{caps} .02 w {lines} S"])
+        interior = arr[3 * SIDE * 20 : -3 * SIDE * 20]
+        coverage = 1 - sum(interior) / (255 * len(interior))
+        assert abs(coverage - .196) < .02, (caps, coverage)
+
+
 def many_corners(work, binary):
     # The outline of a line of boxes has millions of edges, that of each row of them only some thousands.
     side, n = 1000, 316
@@ -111,6 +134,7 @@ def check(binary):
         closed(work, binary)
         long_lines(work, binary)
         fine_lines(work, binary)
+        round_pens(work, binary)
         many_corners(work, binary)
     print("Long lines look like short ones, and closed subpaths end")
 

@@ -489,13 +489,22 @@ static void interpolate_tint(const TintTable *t, const double *v, int n, double 
 
 static ColorModel *common_model(Scene *s, Obj d);
 
+// A device palette or tint ramp assumes the component ranges of a simple
+// model. If the base needed the general converter, use it for the whole
+// space, just as when the base had not already been used on its own.
+static ColorModel *simple_base(Scene *s, Obj d)
+{
+    ColorModel *m = common_model(s, d);
+    return m && m->type != GENERAL ? m : NULL;
+}
+
 static bool palette(ColorModel *m, Scene *s, Obj d)
 {
     Obj base = resolve(s->file, item(d, 1));
     int n = name(base, "DeviceRGB") ? 3 : name(base, "DeviceGray") ? 1 : 0;
     ColorModel *space = NULL;
     if (name(base, "DeviceCMYK") || (base.kind == ARRAY && !name(resolve(s->file, item(base, 0)), "Indexed"))) {
-        space = common_model(s, base);
+        space = simple_base(s, base);
         if (!space) return false;
         n = space->n;
     }
@@ -671,7 +680,7 @@ static ColorModel *common_model(Scene *s, Obj d)
                     !name(space, "ICCBased"))
                     return NULL;
             }
-            m->alternate = common_model(s, base);
+            m->alternate = simple_base(s, base);
             if (!m->alternate) return NULL;
             n = m->alternate->n;
         }

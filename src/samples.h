@@ -9,9 +9,9 @@ typedef struct Samples {
     Bytes raw;
     size_t stride;
     int w, h, n, bits;
-    bool stencil, keyed, interpolate;
+    bool stencil, interpolate;
+    bool keyed;  // premultiplied RGBA, keyed on the original samples before colour conversion
     double decode[6];
-    int key[6];
 } Samples;
 
 // What the parameters of CCITTFaxDecode say (ISO 32000-1, table 11), as the library takes it.

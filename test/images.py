@@ -109,8 +109,32 @@ def between(seed, last, gap, space):
     return document(page, [], "/ColorSpace << /Own /DeviceRGB >>", (8, 8)), b"\0\xff\0" * 32 + b"".join(rows)
 
 
+def check_order(work, binary):
+    """An opaque picture covers an earlier mark even when painted with its neighbours."""
+    pictures = []
+    code = []
+    for i in range(8):
+        fields = "/Type /XObject /Subtype /Image /Width 31 /Height 31 /BitsPerComponent 8 /ColorSpace /DeviceRGB"
+        pictures.append(stream(bytes([32 + 7 * i, 91, 172]) * 31**2, fields))
+        code.append(f"q 24 0 0 24 {28 * (i % 4)} {28 * (i // 4)} cm /I{i} Do Q")
+    names = "/XObject << " + " ".join(f"/I{i} {i + 4} 0 R" for i in range(8)) + " >>"
+
+    def paint(ops):
+        pdf = document(" ".join(ops), pictures, names, size=(112, 112))
+        return render(work, binary, pdf, 1300)
+
+    expected = paint(code)
+    assert expected
+    for x, y in [(32, 4), (88, 32)]:
+        mark = f"q 1 0 1 rg {x} {y} 7 8 re f Q"
+        assert paint([mark, *code]) == expected
+        above = paint([*code, mark])
+        assert above and above != expected
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
+        check_order(work, sys.argv[1])
         for i in range(16):
             for hint in ("true", "false", None):
                 data, answer = fixture(90 * (i % 4), bool(i & 4), bool(i & 8), interpolate=hint)
@@ -142,6 +166,14 @@ if __name__ == "__main__":
             want = [255 * min(1, max(0, (x + 0.5) / 4 - 0.5)) for x in range(8)]
             assert all(abs(v - want[i // 3 % 8]) <= 1 for i, v in enumerate(got)), (space, got[:24:3].hex(" "), want)
         print("Smoothed inline pictures passed")
+        # The first two samples decode to the same green. Only the one with
+        # raw index 1 is transparent, so it must show the red underneath.
+        code = ("1 0 0 rg 0 0 8 8 re f 8 0 0 8 0 0 cm BI /W 4 /H 1 /BPC 2 "
+                "/CS [/Indexed /DeviceRGB 3 <0000FFFFFF0000FF0000FF00>] "
+                "/D [3 0] /Mask [1 1] /F /AHx ID 1B> EI")
+        row = b"".join(bytes.fromhex(rgb) * 2 for rgb in ("00ff00", "ff0000", "ffff00", "0000ff"))
+        got = render(work, sys.argv[1], document(code, size=(8, 8)), 8)
+        assert got and got[2] == row * 8
         for seed in range(240):
             what = seed, b"\r\n"[seed % 2], (b"\n", b"\r\n", b" ")[seed % 3], ("Own", "RGB")[seed // 6 % 2]
             data, want = between(*what)

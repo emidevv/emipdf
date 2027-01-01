@@ -253,7 +253,7 @@ static bool alike(const Program *p, const State *a, const State *b)
     State c = *b;
     if (!p->lending) c.lent = a->lent;
     // Its lines are drawn as wide as they are in both places.
-    if (!p->thinnest || p->thinnest * fmin(a->unit, b->unit) >= THINNEST) c.unit = a->unit;
+    if (!p->thinnest || p->thinnest * fmin(a->unit, b->unit) >= ROUND_TRACE) c.unit = a->unit;
     return !memcmp(a, &c, sizeof c);
 }
 
@@ -1377,7 +1377,8 @@ static bool show_line(Parser *p, Program *target, Draw *op)
 {
     enum { STEPS = 16 };
     const double scale = longest(op->ctm) * p->g.unit, width = op->pen.width;
-    if (!too_fine(width, scale) || !fine_lines(lines_of(op->path), width, scale)) return true;
+    const double limit = trace_limit(op->pen.cap, op->pen.join, op->pen.dash != NULL);
+    if (!finer_than(width, scale, limit) || !lines_have_space(lines_of(op->path), scale)) return true;
     for (Path all = op->path;;) {
         Vertex *some = NULL;
         int like = 0, step = 0;
@@ -1386,7 +1387,8 @@ static bool show_line(Parser *p, Program *target, Draw *op)
             for (int i = 0, next; i < all.n; i = next) {
                 for (next = i + 1; next < all.n && all.v[next].verb != MOVE; ++next) {}
                 const double length = scale * path_extent((Path){all.v + i, next - i});
-                const int here = (int)(fmin(1, length / THINNEST) * STEPS);
+                // Keep the same width increments for short marks with either pen.
+                const int here = (int)(trace_floor(length, limit) / THINNEST * STEPS);
                 if (!i) step = here;
                 if (sort) memcpy(some + (here == step ? n : rest), all.v + i, (size_t)(next - i) * sizeof *some);
                 *(here == step ? &n : &rest) += next - i;
@@ -1395,7 +1397,7 @@ static bool show_line(Parser *p, Program *target, Draw *op)
             if (sort || like == all.n) break;
             if (!(some = take(marks(p), all.n, sizeof *some))) return false;
         }
-        op->pen.width = visible_width(width, scale, step * THINNEST / STEPS);
+        op->pen.width = fmax(width, (step * THINNEST / STEPS) / scale);
         if (!some) return true;
         op->path = (Path){some, like};
         Draw *more = emit_into(p, target, STROKE);
@@ -1415,7 +1417,9 @@ static bool emit_points(Parser *p, PointRun *run, bool stroke)
     const bool layer = last && last->kind == POINTS;
     if (last != p->loose && !layer) p->loosened = 0;
     const Matrix m = concat(p->program->matrix, p->g.ctm);
-    const int n = points_joined(run, longest(m)) ? 0 : points_count(run, FEW - p->loosened);
+    const bool dots = stroke && p->g.pen.cap == 1 && page_text(p) && boxed(p, p->g.clip) &&
+                      points_touch(run, p->g.pen.width, layer);
+    const int n = dots || points_joined(run, longest(m)) ? 0 : points_count(run, FEW - p->loosened);
     const bool fits = points_fit(run, m, p->g.pen);
     const int most = p->loosened + n;
     const double unit = stroke && n && !fits ? fabs(m.a) + fabs(m.b) : 0;
@@ -1515,7 +1519,8 @@ static bool absent(Parser *p, const char *kind, Obj key)
 // A stencil of a few samples in the cell of a pattern, as the hatches of maps
 // are, covers an area like any other: rectangles in the unit square. A pattern
 // of such areas needs no copy of the picture for each cell.
-static bool stencil_area(Scene *s, Obj picture, Path *area)
+// Keep the stencil grid out of the stack frame for each nested form.
+static __attribute__((noinline)) bool stencil_area(Scene *s, Obj picture, Path *area)
 {
     enum { SIDE = 64 };
     size_t w, h;
@@ -4675,9 +4680,9 @@ static bool join_roll(Parser *p, int i)
     h->trail.how = r->to == end && long_line(p, r, h->text) ? STROKED : 0;
     h->trail.seed = (r->tail_at + 1) * 7919u;
     if (!h->trail.how) roll_cut(r);
-    else if (too_fine(width, scale)) {
+    else if (finer_than(width, scale, trace_limit(p->g.pen.cap, p->g.pen.join, p->g.pen.dash != NULL))) {
         const Byte *text = h->text.data;
-        h->trail.apart = fine_lines(lines_ahead((Lexer){text + r->tail_at, text + h->text.len}), width, scale);
+        h->trail.apart = lines_have_space(lines_ahead((Lexer){text + r->tail_at, text + h->text.len}), scale);
     }
     return true;
 }
@@ -4865,7 +4870,15 @@ static bool herd_likes(Parser *p, Bytes text, bool refused)
         if (r->to < sample || !long_line(p, r, text)) roll_cut(r);
         else marks += (r->n - r->tail) / 16;
     }
+    bool drawing = false, in_path = false, painted = false;
     for (const Word *w = r->w, *end = roll_end(r); w < end; w = roll_next(w)) {
+        if (w->kind == PAINT) {
+            painted = true;
+            in_path = false;
+        } else if (w->kind == RING || w->kind == RECT) {
+            if (in_path || (w->kind == RING && w->n > 2)) drawing = true;
+            in_path = true;
+        } else if (painted && (w->kind == SET || w->kind == TURN)) drawing = true;
         if (w->kind != NAMED || w->flag != 'D') continue;
         const Symbol *form = h->patch[0][w->n]->form;
         named += (size_t)form->marks;
@@ -4876,6 +4889,10 @@ static bool herd_likes(Parser *p, Bytes text, bool refused)
     // Nobody knows how much comes after this piece: perhaps as much as there was.
     const double ahead = (double)text.len + (p->partial ? (double)s->decoded : 0);
     if (ahead * (1 + NAMED_MARK * (double)named / (double)r->to) < 1.5 * s->width * s->height) return false;
+    // Extra digits in the coordinates do not make a drawing dense. Keep
+    // related strokes together when there is less than one mark per 4x4
+    // square. Runs of independent dots and lines can still use the swarm.
+    if (drawing && !named && 16. * (double)marks * ahead < (double)r->to * s->width * s->height) return false;
     // Lines around curves would be dozens of pieces each. A name counts, too.
     const double most = 3 * pictures > marks ? PIECES * (double)pictures : INFINITY;
     // The text of forms is much longer than their names.
@@ -4894,9 +4911,10 @@ static bool herd_may(const Parser *p)
            !(p->resume && p->resume->open);
 }
 
+// Keep the scratch space for inspecting a long run out of each recursive call to commands().
 // Paint the small marks that come next: 1 if there were some, 0 if not, -1 after a failure.
 // `next` is where to try again. A batch has already been refused up to another place.
-static int herd_marks(Parser *p, Lexer *s, const Byte **next, const Byte *refused)
+static __attribute__((noinline)) int herd_marks(Parser *p, Lexer *s, const Byte **next, const Byte *refused)
 {
     enum { PAUSE = 1 << 16, LONGEST_PAUSE = 1 << 19, LITTLE = 1 << 11, EARLY = 1 << 20 };
     Scene *c = p->scene;

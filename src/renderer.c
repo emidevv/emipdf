@@ -1122,10 +1122,11 @@ static int one_by_one(List list, int i)
 
 // Draws the picture at i, together with some behind it if they are alike. Those before end can be
 // made ahead of their turn. Returns their number, or 0 on failure.
-static int pictures(Renderer *r, Frame *im, List list, int i, int end, Album **album)
+static int pictures(Renderer *r, Frame *im, List list, int i, int end, Waiting *wait)
 {
-    if (album_picture(album, r->file, im, list.v, i, end)) return 1;
-    const int n = list.n - i >= 4 ? image_run(r->file, im, list.v + i, list.n - i) : 0;
+    if (album_picture(&wait->album, r->file, im, list.v, i, end)) return 1;
+    const int left = list.n - i;
+    const int n = left >= 4 ? image_run(r->file, im, list.v + i, left, wait->box, wait->n) : 0;
     if (n) return n > 0 ? n : 0;
     return image_layer(r->file, im, list.v + i) || page_layer(r, im, list.v[i]);
 }
@@ -1459,7 +1460,7 @@ static bool render_in_order(Renderer *r, Frame *im, List list, Arena *arena, boo
         if (image) {
             const double before = pool_clock(r->pool);
             if (i >= alone) alone = i < large ? large : one_by_one(list, i);
-            const int n = pictures(r, im, list, i, alone, &wait->album);
+            const int n = pictures(r, im, list, i, alone, wait);
             if (!n) return false;
             // Whoever reads a huge picture needs that long. It says nothing about our painters.
             const double time = pool_clock(r->pool) - before;
@@ -2802,7 +2803,7 @@ static bool settle_part(void *arg, Scene *s)
 typedef struct {
     Placed *op;
     double width;
-    bool alone;
+    bool widen;
 } NibChoice;
 typedef struct {
     double at, lo, hi;
@@ -2846,8 +2847,30 @@ static int strip_ruling(Placed *op, Box box, Ruling *out, NibChoice *choice)
     return 1;
 }
 
-// A pen serves every subpath. Only widen parallel, open, straight rules
-// or a single narrow outline. Count a retraced segment over its full span.
+// In a grid, at least two lines on each axis cross the interior of
+// every line on the other axis. Segments tracing a frame meet only at
+// their ends. Compare the extrema instead of visiting every pair.
+static bool ruled_grid(const Ruling *lines, int n)
+{
+    for (int axis = 0; axis < 2; ++axis) {
+        double first = INFINITY, last = -INFINITY, lo = -INFINITY, hi = INFINITY;
+        for (int i = 0; i < n; ++i) {
+            const Ruling *r = lines + i;
+            if (r->vertical == axis) {
+                first = fmin(first, r->at);
+                last = fmax(last, r->at);
+            } else {
+                lo = fmax(lo, r->lo);
+                hi = fmin(hi, r->hi);
+            }
+        }
+        if (!(lo < first && first < last && last < hi)) return false;
+    }
+    return true;
+}
+
+// A pen serves every subpath. Open rules on both axes can share it if
+// they need the same scale. Count a retraced segment over its full span.
 static int rulings(Placed *op, Ruling *out, NibChoice *choice)
 {
     const Draw *d = op->draw;
@@ -2857,6 +2880,7 @@ static int rulings(Placed *op, Ruling *out, NibChoice *choice)
     double scale = 0;
     const Vertex *v = d->path.v;
     int count = 0;
+    bool mixed = false;
     for (int i = 0, end; i < d->path.n; i = end) {
         if (v[i].verb != MOVE || i + 1 == d->path.n) return 0;
         Point a = map(m, v[i].p.x, v[i].p.y), b = a;
@@ -2875,7 +2899,7 @@ static int rulings(Placed *op, Ruling *out, NibChoice *choice)
             up &= a.x == b.x;
         }
         if ((!across && !up) || !(fmax(fabs(b.x - a.x), fabs(b.y - a.y)) >= 1)) return 0;
-        if (count && out[0].vertical != up) return 0;
+        if (count && out[0].vertical != up) mixed = true;
         if (!count) {
             // Measure normal to the line, even when one axis has been stretched.
             // A projecting or round cap also grows along the line. Limit both axes then.
@@ -2886,6 +2910,7 @@ static int rulings(Placed *op, Ruling *out, NibChoice *choice)
         double at = up ? a.x : a.y;
         out[count++] = (Ruling){at, up ? y0 : x0, up ? y1 : x1, choice, up};
     }
+    if (mixed && ((!d->pen.cap && hypot(m.a, m.c) != hypot(m.b, m.d)) || !ruled_grid(out, count))) return 0;
     double target = RULE_WIDTH;
     if (d->pen.dash) {
         // Dots smaller than a pixel lose contrast in both directions.
@@ -2901,21 +2926,42 @@ static int rulings(Placed *op, Ruling *out, NibChoice *choice)
     return count;
 }
 
+// A midtone stroke has less contrast against *any* background. For
+// simple solid rules, apply the fine-line minimum to its largest possible
+// channel change. This adds at most THINNEST to the minimum width.
+static bool tint_rule(NibChoice *choice)
+{
+    const Draw *d = choice->op->draw;
+    if (d->path.n != 2 || d->pen.dash) return false;
+    const Color c = d->ink.color;
+    const double hi = fmax(c.r, fmax(c.g, c.b)), lo = fmin(c.r, fmin(c.g, c.b));
+    const double contrast = fmax(hi, 1 - lo);
+    if (!(contrast < 1)) return false;
+    const double width = choice->width * (THINNEST / RULE_WIDTH) / contrast;
+    if (!(width > d->pen.width)) return false;
+    choice->width = width;
+    return true;
+}
+
 // Close parallel lines in different columns need not form a hatch.
 // Search both ways, skipping the coincident group [begin, end). If the
 // neighbourhood is crowded, leave the line at its original width.
-static bool isolated_rule(const Ruling *lines, int n, int begin, int end, const Ruling *r)
+static bool adjust_rule(const Ruling *lines, int n, int begin, int end, const Ruling *r)
 {
+    bool nearby = false;
     int budget = 64;
     for (int dir = -1; dir <= 1; dir += 2) {
         for (int k = dir < 0 ? begin - 1 : end; k >= 0 && k < n; k += dir) {
             const Ruling *other = lines + k;
-            if (r->vertical != other->vertical || fabs(other->at - r->at) >= 3 * RULE_WIDTH) break;
+            // Two pixels leave room for a one-pixel pen and its antialiasing.
+            if (r->vertical != other->vertical || fabs(other->at - r->at) > 2) break;
             if (--budget < 0) return false;
-            if (other->lo <= r->hi + RULE_WIDTH && r->lo <= other->hi + RULE_WIDTH) return false;
+            if (other->lo > r->hi + RULE_WIDTH || r->lo > other->hi + RULE_WIDTH) continue;
+            if (fabs(other->at - r->at) < APART) return false;
+            nearby = true;
         }
     }
-    return true;
+    return !nearby || tint_rule(r->choice);
 }
 
 // A stroke adjustment requested by the document also applies to a lone
@@ -2966,15 +3012,15 @@ static void rule_contrast(List list, Arena *arena)
         for (int i = 0, end; i < n; i = end) {
             for (end = i + 1; end < n && by_position(lines + i, lines + end) == 0; ++end) {}
             for (int j = i; j < end; ++j)
-                if (lines[j].choice->alone && !isolated_rule(lines, n, i, end, lines + j))
-                    lines[j].choice->alone = false;
+                if (lines[j].choice->widen && !adjust_rule(lines, n, i, end, lines + j))
+                    lines[j].choice->widen = false;
         }
         // A draw can belong to a cached form. Only the placed copy changes.
         int needed = 0;
-        for (int i = 0; i < m; ++i) needed += pens[i].alone;
+        for (int i = 0; i < m; ++i) needed += pens[i].widen;
         Draw *copy = needed && needed <= COPIES ? take(arena, (size_t)needed, sizeof *copy) : NULL;
         if (copy) for (int i = 0; i < m; ++i)
-            if (pens[i].alone) {
+            if (pens[i].widen) {
                 *copy = *pens[i].op->draw;
                 copy->pen.width = pens[i].width;
                 pens[i].op->draw = copy++;

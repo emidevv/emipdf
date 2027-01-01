@@ -1064,16 +1064,32 @@ static inline void hide(Lane *cell, int from, int to, Strip s)
     }
 }
 
+// Sample the uncovered length of each cell. The solid strips are disjoint
+// and ordered. Jump over each one we meet. Only the cell where it ends
+// can have any open length after it.
+static inline void sample_gaps(Lane *spot, const Lane *cell, int lo, int hi, const Strip *s, int n, float shift)
+{
+    for (int x = lo; x < hi; ++x) spot[x] = offsets + (float)(x * CELLS) + cell[x] * shift;
+    for (int i = 0; i < n; ++i) {
+        if (!(s[i].hi > (float)lo && s[i].hi < (float)hi)) continue;
+        float edge = s[i].hi * CELLS;
+        int k = (int)edge, x = k / CELLS, j = k % CELLS;
+        float a = fmaxf((float)k, s[i].lo * CELLS);
+        if (spot[x][j] >= a) spot[x][j] += edge - a;
+    }
+}
+
 // Multiply the open share of the cells whose sample a strip covers, so that
 // neighbours never overlap. Its ink is constant or (w0+w1*x)/(d0+d1*x), at
 // most top/(d0+d1*x).
-static inline void fade(Lane *cell, int from, int to, Strip s, float shift, const float *w, const float *d, float top)
+static inline void fade(Lane *cell, int from, int to, Strip s, const Lane *spot, const float *w, const float *d,
+                        float top)
 {
-    float lo = s.lo * CELLS - shift, hi = s.hi * CELLS - shift;
+    float lo = s.lo * CELLS, hi = s.hi * CELLS;
     from = s.lo > (float)from ? (int)s.lo : from;
     to = s.hi < (float)to ? (int)s.hi + 1 : to;
     for (int x = from; x < to; ++x) {
-        Lane p = offsets + (float)(x * CELLS), ink = (Lane){0} + s.ink;
+        Lane p = spot[x], ink = (Lane){0} + s.ink;
         if (w) {
             Lane paint = w[0] + w[1] * p;
             Lane wide = (Lane)((Mask)(d[0] + d[1] * p) & INT32_MAX);
@@ -1095,6 +1111,7 @@ static void untangle(const Loom *l, const Bench *w, const int *item, int split, 
     int lo = __builtin_ctz(mask), hi = 32 - __builtin_clz(mask), m = 0, *near = w->near;
     Strip *solid = w->solid, *part = w->part;
     double from = u0 + lo, to = u0 + hi;
+    int rows = SUBROWS;
     for (int i = column ? split : 0, end = column ? n : split; i < end; ++i) {
         const Reach *r = l->reach + item[i];
         if (r->to <= line || r->from >= line + 1) continue;
@@ -1102,17 +1119,27 @@ static void untangle(const Loom *l, const Bench *w, const int *item, int split, 
         double p = f->c0 + f->s0 * line, q = f->c1 + f->s1 * line;
         double a = lower(lower(p, p + f->s0), lower(q, q + f->s1)) - SLIVER;
         double b = upper(upper(p, p + f->s0), upper(q, q + f->s1)) + SLIVER;
-        if (a < to && b > from) near[m++] = item[i];
+        if (!(a < to && b > from)) continue;
+        near[m++] = item[i];
+        // A fan that starts or ends here can cross most of a pixel
+        // between two scan lines, even if its sides are nearly upright.
+        if (rows < 32 && (r->full0 > line || r->full1 < line + 1)) {
+            double t = lower(r->to, upper(r->from, line + .5));
+            double width = fabs(f->c1 - f->c0 + (f->s1 - f->s0) * t);
+            // For a step of height h, midpoint error is at most h / (2 * rows).
+            double ink = painted(f, t);
+            while (rows < 32 && width * rows < 32 * ink) rows *= 2;
+        }
     }
     int along = m;
     for (int i = column ? 0 : split, end = column ? split : n; i < end; ++i) {
         const Reach *r = l->reach + item[i];
         if (r->right > line && r->left < line + 1 && r->from < to && r->to > from) near[m++] = item[i];
     }
-    Lane sum[TILE], cell[TILE];
+    Lane sum[TILE], cell[TILE], spot[TILE];
     memset(sum + lo, 0, (size_t)(hi - lo) * sizeof *sum);
-    for (int k = 0; k < SUBROWS; ++k) {
-        double t = line + (k + .5) / SUBROWS;
+    for (int k = 0; k < rows; ++k) {
+        double t = line + (k + .5) / rows;
         int solids = 0, count = 0, joined = 0;
         for (int i = 0; i < along; ++i) {
             const Fan *f = l->fans + near[i];
@@ -1147,29 +1174,32 @@ static void untangle(const Loom *l, const Bench *w, const int *item, int split, 
             } else solid[joined++] = solid[i];
         }
         if (joined && solid[0].lo <= (float)lo && solid[0].hi >= (float)hi) continue;
-        // Samples of the four lines are staggered, a quarter of a cell apart.
-        const float shift = (float)((k * 2 + k / 2) % SUBROWS + .5) / SUBROWS;
+        // Stagger the samples within a cell in bit-reversed order.
+        int reversed = 0;
+        for (int bit = 1; bit < rows; bit <<= 1) reversed = 2 * reversed + ((k & bit) != 0);
+        const float shift = ((float)reversed + .5f) / (float)rows;
         for (int x = lo; x < hi; ++x) cell[x] = (Lane){0} + 1;
         for (int i = 0; i < joined; ++i) hide(cell, lo, hi, solid[i]);
-        for (int i = 0; i < count; ++i) fade(cell, lo, hi, part[i], shift, NULL, NULL, 0);
+        if (count || m > along) sample_gaps(spot, cell, lo, hi, solid, joined, shift);
+        for (int i = 0; i < count; ++i) fade(cell, lo, hi, part[i], spot, NULL, NULL, 0);
         int across = count;
         for (int i = along; i < m; ++i) {
             const Fan *f = l->fans + near[i];
             Chord e[2];
             int parts = chords(f, false, t, e);
             if (!parts) continue;
-            double at = u0 + .5 / CELLS, d0 = f->c1 - f->c0, d1 = f->s1 - f->s0;
+            double at = u0, d0 = f->c1 - f->c0, d1 = f->s1 - f->s0;
             const float paint[2] = {(float)(f->w0 + f->w1 * at), (float)(f->w1 / CELLS)};
             const float wide[2] = {(float)(d0 + d1 * at), (float)(d1 / CELLS)};
             while (parts--) {
                 Strip v = {(float)(e[parts].lo - u0), (float)(e[parts].hi - u0), 0, near[i]};
                 if (v.hi <= (float)lo || v.lo >= (float)hi) continue;
-                fade(cell, lo, hi, v, shift, paint, wide, (float)f->wmax);
+                fade(cell, lo, hi, v, spot, paint, wide, (float)f->wmax);
                 part[count++] = v;
             }
         }
         for (int x = lo; x < hi; ++x) sum[x] += cell[x];
-        if (k != SUBROWS / 2) continue;
+        if (k != rows / 2) continue;
         // One scan line and every other pixel are enough to judge.
         for (int i = 0; i < across; ++i) w->beat[i] = grating(l->fans + part[i].id, t);
         for (int x = lo + ((lo ^ line) & 1); x < hi; x += 2) {
@@ -1190,7 +1220,7 @@ static void untangle(const Loom *l, const Bench *w, const int *item, int split, 
             const float *c = (const float *)(sum + x);
             float all = 0;
             for (int j = 0; j < CELLS; ++j) all += c[j];
-            open[x] = all > 0 ? all * (1.f / (CELLS * SUBROWS)) : 0;
+            open[x] = all > 0 ? all * (1.f / (float)(CELLS * rows)) : 0;
         }
 }
 

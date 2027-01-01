@@ -45,6 +45,24 @@ def wound(work, binary):
             assert out[2][3 * (32 * 64 + 60) :][:3] == bytes([255]) * 3, (box, n)
 
 
+def fringes(work, binary):
+    # The first 50 strips per unit cover half of every pixel. A second set
+    # overlaps to make a solid band whose bottom rises by .015 per pixel.
+    bands = []
+    for n, start, step, width in ((1000, 8, .02, .01), (1200, 10, 16 / 1200, .02)):
+        for i in range(n):
+            x = start + (i + .5) * step
+            y = 10 if start == 8 else 20.12 + .015 * (x - 10)
+            a, b = x - width / 2, x + width / 2
+            bands.append(f"{a:.6f} {y:.6f} m {a:.6f} 50 l {b:.6f} 50 l {b:.6f} {y:.6f} l h")
+    out = render(Path(work), binary, document(" ".join(bands) + " f", size=(64, 64)), 64)
+    assert out
+    for x in range(11, 25):
+        gray = out[2][3 * (43 * 64 + x)]
+        want = 127.5 * (.12 + .015 * (x + .5 - 10))
+        assert abs(gray - want) < 4, (x, gray, want)
+
+
 def check(binary):
     w, h = 600, 80
     rects = " ".join(f"{i}.375 0 .25 {h} re" for i in range(w))
@@ -52,6 +70,7 @@ def check(binary):
     with tempfile.TemporaryDirectory() as work:
         mixed(work, binary)
         wound(work, binary)
+        fringes(work, binary)
         for commands in (rects + " f", rects + " f*", ".25 w " + lines + " S"):
             out = render(Path(work), binary, document(commands, size=(w, h)), w)
             assert out and out[2] == bytes([191]) * 3 * w * h

@@ -77,8 +77,32 @@ def encodings():
     names = ["A", "B", "C"]
     font = type1(names, "256 array 0 1 255 {1 index exch /.notdef put} for dup 8#101 /B put dup 16#42 /C put dup 67 /A put readonly def")
     check("encoding of a Type 1 program", simple(font, flags=4, key="FontFile"), [65, 66, 67, 68], [2, 3, 1, 0])
+    enc = differences([".notdef", "B"], 65)
+    check("explicit .notdef in Type 1", simple(font, enc, flags=4, key="FontFile"), [65, 66, 67], [0, 2, 1])
     font = compact(4, names, codes=[70, 71, 72])
     check("encoding of a compact font", simple(font, flags=4, key="FontFile3", more="/Subtype /Type1C"), [70, 71, 72, 73], [1, 2, 3, 0])
+    enc = differences(["#2Enotdef", "C"], 70)
+    changed = simple(font, enc, flags=4, key="FontFile3", more="/Subtype /Type1C")
+    check("escaped .notdef in a compact font", changed, [70, 71, 72], [0, 3, 3])
+    font = truetype(4, [(3, 1, chart(4, {65: 1, 66: 2, 0xFFFD: 3}))])
+    enc = differences([".notdef", "B"], 65)
+    check(".notdef is distinct from U+FFFD", simple(font, enc), [65, 66], [0, 2])
+    font = truetype(4, [(3, 0, chart(4, {0xF041: 1, 0xF042: 2}))])
+    check("a symbol map uses codes", simple(font, enc, flags=4), [65, 66], [1, 2])
+
+
+def missing_widths():
+    # An unembedded font may give an advance or leave the width to the reader.
+    for family in ("Times-Roman", "Helvetica", "Symbol", "ZapfDingbats"):
+        def draw(text, more=""):
+            face = f"<< /Type /Font /Subtype /Type1 /BaseFont /{family} {more} >>"
+            code = f"BT /F 48 Tf 8 24 Td {text} TJ ET"
+            return render(directory, sys.argv[1], document(code, [face], "/Font << /F 4 0 R >>"), 192)
+        enc = differences([".notdef"], 97)
+        fixed = enc + " /FirstChar 97 /LastChar 98 /Widths [900 900]"
+        spaced, moved = draw("[( b)]"), draw("[-900 (b)]")
+        assert spaced and spaced != moved and draw("[(ab)]", enc) == spaced, family
+        assert moved and draw("[(ab)]", fixed) == moved, family
 
 
 def characters():
@@ -175,7 +199,7 @@ def many():
 
 
 with tempfile.TemporaryDirectory() as directory:
-    for test in (maps_of_characters, names_of_glyphs, encodings, characters, matrices, procedures, strings, names_of_fonts, many):
+    for test in (maps_of_characters, names_of_glyphs, encodings, missing_widths, characters, matrices, procedures, strings, names_of_fonts, many):
         test()
 if FAILED:
     sys.exit(f"{len(FAILED)} ways to choose a glyph went wrong")

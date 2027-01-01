@@ -3974,11 +3974,12 @@ int dust_stroke(Dust *d, Path path, Matrix m, Box clip, const Pen *pen, Color co
     d->ink = (F4){257 * channel(color.r), 257 * channel(color.g), 257 * channel(color.b), 65535};
     double scale = hypot(m.a, m.b);
     Ribbon r = {d, clip, 0, pen->join, pen->cap, pen->miter, true};
-    const bool fine = too_fine(pen->width, scale) && fine_lines(lines_of(path), pen->width, scale);
+    const double limit = trace_limit(pen->cap, pen->join, pen->dash != NULL);
+    const bool fine = finer_than(pen->width, scale, limit) && lines_have_space(lines_of(path), scale);
     for (int i = 0, next; i < path.n && r.ok; i = next) {
         for (next = i + 1; next < path.n && path.v[next].verb != MOVE; ++next) {}
         const double length = scale * path_extent((Path){path.v + i, next - i});
-        r.half = .5 * scale * (fine ? visible_width(pen->width, scale, length) : pen->width);
+        r.half = .5 * scale * (fine ? trace_width(pen->width, scale, length, limit) : pen->width);
         int n = 0;
         bool closed = false;
         for (int j = i; j < next; ++j) {

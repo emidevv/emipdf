@@ -651,6 +651,7 @@ static bool fill(Placer *p, const Word *w, const Word *end, bool even)
 // ---- Lines ----
 typedef struct {
     Matrix m;     // from the space of the pen to pixels
+    double limit; // contrast limit for a stroke with room around it
     double half;  // of its width there
     double r;     // and in pixels, if it is round in the picture
     Pen pen;
@@ -662,7 +663,7 @@ typedef struct {
 } Nib;
 
 static inline double seen_width(const Nib *nib, double scale, double length)
-{ return nib->apart ? visible_width(nib->pen.width, scale, length) : nib->pen.width; }
+{ return nib->apart ? trace_width(nib->pen.width, scale, length, nib->limit) : nib->pen.width; }
 
 // The lines of a path that stands here in full
 static Linework lines_here(const Word *w, const Word *end)
@@ -1051,8 +1052,8 @@ static bool lines(Placer *p, Nib *nib, const Word *w, const Word *end, const Tra
     int rings = 0;
     for (const Word *q = w; q < end; q = roll_next(q)) rings += q->kind == RING || q->kind == RECT;
     const bool single = rings == 1 && !before && done;
-    if (too_fine(nib->pen.width, scale))
-        nib->apart = before || !done ? p->apart : fine_lines(lines_here(w, end), nib->pen.width, scale);
+    if (finer_than(nib->pen.width, scale, nib->limit))
+        nib->apart = before || !done ? p->apart : lines_have_space(lines_here(w, end), scale);
     Walk walk = {0};
     if (before) walk = walked(before, nib, fine ? p->g.m : IDENTITY);
     for (; w < end; w = roll_next(w)) {
@@ -1136,7 +1137,8 @@ static bool stroke(Placer *p, const Word *w, const Word *end, const Trail *befor
         scale = 1;
     }
     if (!(scale > 0 && nib.pen.width * scale < FAR)) return fail(p, STRANGE);
-    nib.half = .5 * visible_width(nib.pen.width, scale, FAR);
+    nib.limit = trace_limit(nib.pen.cap, nib.pen.join, nib.dash.n != 0);
+    nib.half = .5 * trace_width(nib.pen.width, scale, FAR, nib.limit);
     nib.r = nib.half * scale;
     const uint32_t alpha = g->alpha[1];
     blur_dashes(&nib, scale, &g->alpha[1]);

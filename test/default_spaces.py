@@ -145,6 +145,20 @@ def fixtures():
 
     yield "Two defaults referencing each other's device space", cycle(True), cycle(False)
 
+    # The same Lab object can appear on its own and as the base of another space.
+    # A completely covered mark must not affect how the next mark gets its colour.
+    lab = "[/Lab << /WhitePoint [.95047 1 1.08883] /Range [10 80 -80 -5] >>]"
+    ramp = "<< /FunctionType 2 /Domain [0 1] /C0 [80 15 -10] /C1 [30 60 -45] /N 1 >>"
+    for name, base, value in (
+        ("tint", "[/Separation /Orange 4 0 R 5 0 R]", ".42"),
+        ("palette", "[/Indexed 4 0 R 1 <000000A09031>]", "1"),
+    ):
+        res = colour_spaces(f"/L 4 0 R /M {base}")
+        cover = f"/M cs {value} scn 0 0 32 32 re f"
+        first = "/L cs 50 40 -30 scn 0 0 2 2 re f "
+        yield (f"shared Lab {name}", document(first + cover, [lab, ramp], res, size=SIZE),
+               document(cover, [lab, ramp], res, size=SIZE))
+
 
 def check(work, binary):
     mismatches = []

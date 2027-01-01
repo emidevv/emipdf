@@ -42,14 +42,30 @@ static inline double longest(Matrix m) { return .5 * (hypot(m.a + m.d, m.b - m.c
 // nobody sees one of them, only how dark all of them are, and as wide as this they
 // would take a third of the page and more. See fine_lines().
 #define THINNEST .2
+#define ROUND_TRACE .5
 #define APART .65
 #define UNSEEN .01
-static inline bool too_fine(double width, double scale) { return width * scale < THINNEST && width * scale >= UNSEEN; }
-static inline double visible_width(double width, double scale, double length)
+// A thin, solid round pen draws connected strands even at a change of
+// direction. Give these marks a little more contrast at screen resolution.
+// Dots, dashes, zero-width hairlines and crowded paths keep their coverage.
+static inline double trace_limit(int cap, int join, bool dashed)
+{ return cap == 1 && join == 1 && !dashed ? ROUND_TRACE : THINNEST; }
+static inline bool finer_than(double width, double scale, double limit)
+{ return width * scale < limit && width * scale >= UNSEEN; }
+static inline bool too_fine(double width, double scale) { return finer_than(width, scale, THINNEST); }
+static inline double trace_floor(double length, double limit)
 {
-    double wide = width * scale, least = length < THINNEST ? length : THINNEST;
+    // Additional contrast grows gradually and stops at a quarter of the span.
+    if (limit > THINNEST && length > 4 * THINNEST) return fmin(limit, length * .25);
+    return length < THINNEST ? length : THINNEST;
+}
+static inline double trace_width(double width, double scale, double length, double limit)
+{
+    const double wide = width * scale, least = trace_floor(length, limit);
     return wide < least && wide >= UNSEEN ? least / scale : width;
 }
+static inline double visible_width(double width, double scale, double length)
+{ return trace_width(width, scale, length, THINNEST); }
 
 static inline bool invert(Matrix m, Matrix *result)
 {

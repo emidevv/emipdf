@@ -87,10 +87,29 @@ def empty(work, binary):
             yield "empty cell", box, step
 
 
+def arches(work, binary):
+    # For each cubic, x(t) = 27 (3t² - 2t³) from the end of the chord.
+    # Integrating y dx gives 3/10 of the width times the sum of the two control heights.
+    shape = "10.3 43.6 m 10.3 59.6 37.3 67.6 37.3 43.6 c 37.3 35.6 10.3 40.6 10.3 43.6 c h"
+    target = 4 * 0.3 * 27 * (16 + 24 + 8 + 3)
+    for op in ("f", "W n 0 0 96 96 re f"):
+        pattern = stream(f"{shape} {op}", TILE + "/XStep 96 /YStep 96 /BBox [0 0 96 96]")
+        pdf = document("/Pattern cs /P scn 0 0 192 192 re f", ["<< >>", pattern], "/Pattern << /P 5 0 R >>", (192, 192))
+        picture = render(work, binary, pdf, 192)
+        if not picture:
+            yield "curved cells", op, "no picture"
+        else:
+            w, h, rgb = picture
+            area = w * h - sum(rgb[::3]) / 255
+            if abs(area - target) > target / 2000:
+                yield "curved cells", op, area, target
+
+
 def main(binary):
     faults = []
     with tempfile.TemporaryDirectory() as work:
         faults += empty(work, binary)
+        faults += arches(work, binary)
         for lattice in LATTICES:
             for step in (0.0251, 0.16, 0.8, 2.5, 8):
                 picture = render(work, binary, page(lattice, step), len(CELLS) * SIDE)

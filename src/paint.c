@@ -33,6 +33,7 @@ typedef struct {
     bool rect, along_x, patch;
     bool again;          // the profile has two more lines, for the pixels at the sides
     bool few;            // so few edges that a row is not worth dividing
+    int beside;          // edge count for a polygon wholly outside its clip
     const Dashes *laid;  // the edges are made for each stripe and forgotten
     const RectSample *profile;
     Byte color[48];
@@ -995,6 +996,13 @@ static bool setup(Shape *s, Scratch *scratch)
     if (!list_edges(s, scratch, count, layers, single, &all)) return false;
     b = intersect(s->clip, all);
     if (!s->n || !nonempty(b)) {
+        if (single) {
+            // A small polygon can still be part of a run. Keep its cost, never
+            // the temporary edge array that the next outline will overwrite.
+            s->beside = s->n;
+            s->edges = NULL;
+            s->n = 0;
+        }
         s->rect = false;
         return true;
     }
@@ -2025,7 +2033,7 @@ static int poly_patch_run(Shape *s, int count, Arena *arena, int *budget, bool *
     *done = false;
     if (*budget <= 0 || count < 2 || (s->rect && s[1].rect)) return 1;
     int n = 0, edges = 0;
-    bool polygon = false;
+    bool polygon = false, beside = false;
     Box box = s->clip;
     for (; n < count && n < SHAPES; ++n) {
         const Shape *q = s + n;
@@ -2036,14 +2044,16 @@ static int poly_patch_run(Shape *s, int count, Arena *arena, int *budget, bool *
             !nonempty(q->clip) || (n && q[-1].op->draw->next != d) || memcmp(&s->domain, &q->domain, sizeof q->domain) ||
             d->clip != s->op->draw->clip || (d->clip && memcmp(&q->op->base, &s->op->base, sizeof q->op->base)))
             break;
-        const int need = q->rect ? 4 : q->n;
-        if (need <= 0 || need > EDGES - edges || (!q->rect && !q->lines && !q->edges)) break;
+        // Skip its geometry without breaking a run of overlapping shapes.
+        const int need = q->rect ? 4 : q->beside ? q->beside : q->n;
+        if (need <= 0 || need > EDGES - edges || (!q->rect && !q->lines && !q->edges && !q->beside)) break;
         Box joined = hull(box, q->clip);
         int width = (int)ceil(joined.x1) - (int)floor(joined.x0), height = (int)ceil(joined.y1) - (int)floor(joined.y0);
         // A large page background belongs to the ordinary painter. Keep
         // the work allowance for small paths that follow it.
         if (width <= 0 || height <= 0 || (int64_t)width * height > PIXELS) break;
         polygon |= !q->rect;
+        beside |= q->beside > 0;
         box = joined;
         edges += need;
     }
@@ -2080,7 +2090,7 @@ static int poly_patch_run(Shape *s, int count, Arena *arena, int *budget, bool *
     memset(profile, 0, (size_t)width * height * sizeof *profile);
     int made = 0;
     for (int i = 0; i < n; ++i) made = poly_shape_edges(s + i, i, edge, made);
-    bool ok = made > 0 && made <= edges;
+    bool ok = (made > 0 || beside) && made <= edges;
     for (int i = 0; ok && i < made; ++i)
         ok = isfinite(edge[i].x) && isfinite(edge[i].y) && isfinite(edge[i].to) && isfinite(edge[i].end) &&
              isfinite((edge[i].to - edge[i].x) / (edge[i].end - edge[i].y));

@@ -4713,6 +4713,28 @@ static bool jpeg_decode_progressive(const JpegState *head, const JpegScaleGeom *
     return ok;
 }
 
+// Some editors remove the padding after an XMP packet and leave the old APP1
+// length. Respect every valid boundary. Otherwise the first FF in UTF-8 must
+// occur just after the packet trailer and start a regular JPEG marker.
+static unsigned jpeg_packet_size(const Byte *p, size_t left, unsigned size)
+{
+    static const char ns[] = "http://ns.adobe.com/xap/1.0/";
+    const size_t skip = 2 + sizeof ns;
+    if (size < skip + 19 || (size < left && p[size] == 0xff) || left < skip + 21 ||
+        memcmp(p + 2, ns, sizeof ns))
+        return size;
+    const size_t end = left < size ? left : size;
+    const Byte *ff = memchr(p + skip, 0xff, end - skip);
+    if (!ff || ff < p + skip + 19 || ff + 1 == p + left) return size;
+    if (ff[1] != 0xdb && ff[1] != 0xc4 && (ff[1] < 0xc0 || ff[1] > 0xc2) &&
+        (ff[1] < 0xe0 || ff[1] > 0xef)) return size;
+    const Byte *q = ff - 19;
+    if (memcmp(q, "<?xpacket end=", 14) || (q[14] != '\'' && q[14] != '"') ||
+        (q[15] != 'w' && q[15] != 'r') || q[16] != q[14] || q[17] != '?' || q[18] != '>')
+        return size;
+    return (unsigned)(ff - p);
+}
+
 // Standard 8x8 / exact scaled block-average IDCT + fancy upsampling decoder.
 static bool jpeg_decode_standard_ex(Bytes raw, int expect_w, int expect_h, int expect_n, int color_transform,
                                     const JpegStreamOpts *opts, Byte *out, JpegStripFn on_strip, JpegMergeFn on_merge,
@@ -4749,6 +4771,10 @@ static bool jpeg_decode_standard_ex(Bytes raw, int expect_w, int expect_h, int e
             break;
         }
         unsigned seg_len = u16be(raw.data + pos);
+        // Try a damaged packet only when decoding into temporary storage.
+        // The image might be incomplete, so keep it off the page until the end.
+        if (!on_strip && marker == 0xe1)
+            seg_len = jpeg_packet_size(raw.data + pos, raw.len - pos, seg_len);
         if (seg_len < 2 || pos + seg_len > raw.len) {
             ok = false;
             break;
@@ -5525,6 +5551,31 @@ static bool jpeg_no_soi_anywhere(Bytes raw)
     return true;
 }
 
+// A stream with only metadata followed by invalid bytes has no JPEG frame.
+// Only check this after a failed decode, including packet recovery. If a
+// frame or scan remains, give the usual fallback a chance to read it.
+static bool jpeg_lost_frame(Bytes raw)
+{
+    if (raw.len > (1u << 20) || !jpeg_has_soi(raw)) return false;
+    size_t p = 2;
+    while (p < raw.len && raw.data[p] == 0xff) {
+        while (p < raw.len && raw.data[p] == 0xff) ++p;
+        if (raw.len - p < 3) return false;
+        unsigned marker = raw.data[p++];
+        if ((marker < 0xe0 || marker > 0xef) && marker != 0xfe) return false;
+        size_t len = u16be(raw.data + p);
+        if (len < 2 || len > raw.len - p) return false;
+        p += len;
+    }
+    if (p == 2) return false;
+    for (; p + 1 < raw.len; ++p) {
+        if (raw.data[p] != 0xff) continue;
+        unsigned c = raw.data[p + 1];
+        if ((c >= 0xc0 && c <= 0xcf) || c == 0xd8 || c == 0xda) return false;
+    }
+    return true;
+}
+
 bool codec_jpeg_unreasonable(Bytes raw, int w, int h, int n)
 {
     if (w <= 0 || h <= 0 || (n != 1 && n != 3 && n != 4)) return false;
@@ -5713,7 +5764,7 @@ bool codec_decode_jpeg_stream(Bytes raw, int w, int h, int n, int color_transfor
     return ok;
 }
 
-static bool decode_dct_bytes(File *f, Bytes raw, Obj args, int w, int h, int n, int bits, Buffer *out)
+static bool decode_dct_bytes(File *f, Bytes raw, Obj args, int w, int h, int n, int bits, Buffer *out, bool *empty)
 {
     int transform;
     if (bits != 8 || (n != 1 && n != 3 && n != 4) || !raw.len || raw.len > MAX_STREAM_BYTES ||
@@ -5721,7 +5772,13 @@ static bool decode_dct_bytes(File *f, Bytes raw, Obj args, int w, int h, int n, 
         return false;
     size_t bytes = (size_t)w * (size_t)h * (size_t)n;
     if (!reserve(out, bytes, bytes)) return false;
-    if (!decode_jpeg(raw, w, h, n, transform, out->data, file_pool(f))) return false;
+    if (!decode_jpeg(raw, w, h, n, transform, out->data, file_pool(f))) {
+        // A large image may simply need streaming. Only treat missing data
+        // as empty after the in-memory decoder had a chance to read it.
+        if ((size_t)w * (size_t)h > (32u << 20) || !jpeg_lost_frame(raw)) return false;
+        *empty = true;
+        return true;
+    }
     out->len = bytes;
     return true;
 }
@@ -5771,7 +5828,7 @@ static bool decode_image_stream(File *f, Obj d, int w, int h, int n, int bits, B
     const Obj args = s.filter[0].params;
     if (ok && codec == BY_DCT) {
         *is_empty = !jpeg_has_soi(s.data) && jpeg_no_soi_anywhere(s.data);
-        ok = *is_empty || decode_dct_bytes(f, s.data, args, w, h, n, bits, out);
+        ok = *is_empty || decode_dct_bytes(f, s.data, args, w, h, n, bits, out, is_empty);
     } else if (ok && codec == BY_FAX) ok = decode_fax_bytes(f, s.data, args, w, h, n, bits, out);
     else if (ok) {
         const Jbig2Status status = n == 1 && bits == 1 ? jbig2_decode(f, args, s.data, w, h, out) : JBIG2_FAIL;
@@ -6574,7 +6631,13 @@ static fz_colorspace *make_fz_cs_locked(fz_context *ctx, const ImageCS *cs)
             }
         }
 #endif
+        // Three channels can also be L*, a*, b*. A tint transform may pass
+        // those values straight to the profile. The field at offset 16 is
+        // the input space, independent of the connection space at offset 20.
+        const bool lab = cs->icc_n == 3 && b.len >= 128 && !memcmp(b.data + 16, "Lab ", 4) &&
+                         !memcmp(b.data + 36, "acsp", 4);
         enum fz_colorspace_type t = cs->icc_n == 1   ? FZ_COLORSPACE_GRAY
+                                    : lab            ? FZ_COLORSPACE_LAB
                                     : cs->icc_n == 3 ? FZ_COLORSPACE_RGB
                                                      : FZ_COLORSPACE_CMYK;
         int flags = cs->icc_n == 4 ? FZ_COLORSPACE_HAS_CMYK : 0;
@@ -8448,7 +8511,16 @@ bool decode_inline_image(File *file, const Samples *s, DecodedImage *img)
     if (s->bits == 8 && def_dec) {
         img->rgb8 = mem_new(w * h * 3, 1);
         if (!img->rgb8) return false;
-        if (s->n == 3) {
+        if (s->keyed) {
+            if (s->stride != w * 4 || !(img->alpha = mem_new(w * h, sizeof *img->alpha))) {
+                decoded_image_free(img);
+                return false;
+            }
+            for (size_t i = 0; i < w * h; ++i) {
+                memcpy(img->rgb8 + 3 * i, s->raw.data + 4 * i, 3);
+                img->alpha[i] = (uint16_t)(s->raw.data[4 * i + 3] * 257u);
+            }
+        } else if (s->n == 3) {
             if (s->stride == w * 3) memcpy(img->rgb8, s->raw.data, w * h * 3);
             else
                 for (size_t y = 0; y < h; ++y) memcpy(img->rgb8 + y * w * 3, s->raw.data + y * s->stride, w * 3);

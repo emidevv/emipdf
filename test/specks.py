@@ -66,6 +66,13 @@ def check(binary):
             for code in (" S ".join(dots), " ".join(dots)):
                 near(ink(work, binary, f"1 J {w} w {code} S"), area, f"{w} wide")
 
+        # Every point inside a square of this grid is at most sqrt(2) / 2 steps from
+        # a centre. Round caps with a radius of .75 steps leave no white between them.
+        for step in (0.25, 0.5):
+            disks = " ".join(f"{x} {y} m {x} {y} l S" for x, y in grid(step))
+            value = ink(work, binary, f"1 J {1.5 * step} w {disks}")
+            assert value > 0.995, (step, value)
+
         w = 0.06
         crowd(work, binary, w, lambda x, y: f"{x:.4f} {y:.4f} m {x:.4f} {y:.4f} l S", pi / 4 * w * w)
         crowd(work, binary, w, lambda x, y: f"{x:.4f} {y:.4f} {w} {w} re f", w * w)

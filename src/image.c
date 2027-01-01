@@ -6071,7 +6071,7 @@ static bool image_wave_job(void *arg, int idx, int slot)
     return true;
 }
 
-int image_run(File *file, Frame *im, const Placed *ops, int count)
+int image_run(File *file, Frame *im, const Placed *ops, int count, const Box *waiting, int nwaiting)
 {
     Pool *pool = file_pool(file);
     if (!pool || pool_threads(pool) <= 1 || count < 4 || im->w <= 0 || im->h <= 0 ||
@@ -6115,6 +6115,14 @@ int image_run(File *file, Frame *im, const Placed *ops, int count)
         }
         size_t px = (size_t)(wx1 - wx0) * (size_t)(wy1 - wy0);
         if (px > WAVE_MAX_PIXELS) break;
+        // The caller checked the first picture against earlier marks. Leave
+        // a later picture that may overlap one of them for the same check.
+        if (k && nwaiting) {
+            const Box area = {wx0 - 1., wy0 - 1., wx1 + 1., wy1 + 1.};
+            int j = 0;
+            while (j < nwaiting && !nonempty(intersect(area, waiting[j]))) ++j;
+            if (j < nwaiting) break;
+        }
         int gx0 = (int)((int64_t)wx0 * 64 / im->w);
         int gx1 = (int)((int64_t)(wx1 - 1) * 64 / im->w);
         int gy0 = (int)((int64_t)wy0 * 64 / im->h);

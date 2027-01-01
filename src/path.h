@@ -103,10 +103,12 @@ static inline Linework lines_of(Path path)
 }
 static inline Linework joined(Linework a, Linework b) { return (Linework){hull(a.box, b.box), a.length + b.length}; }
 Linework lines_ahead(Lexer s);  // of the path that begins there in a text
-// Whether lines finer than THINNEST are to be seen one by one: if there is a strip of APART for each in the box around
+// Whether the lines are to be seen one by one: if there is a strip of APART for each in the box around
 // them. This has a margin with which the outline of a single shape always is.
-static inline bool fine_lines(Linework l, double width, double scale)
+static inline bool lines_have_space(Linework l, double scale)
 {
     const double w = (l.box.x1 - l.box.x0) * scale + 2 * APART, h = (l.box.y1 - l.box.y0) * scale + 2 * APART;
-    return too_fine(width, scale) && w * h >= APART * l.length * scale;
+    return w * h >= APART * l.length * scale;
 }
+static inline bool fine_lines(Linework l, double width, double scale)
+{ return too_fine(width, scale) && lines_have_space(l, scale); }

@@ -61,6 +61,17 @@ def chain(kinds, depth, early):
     return document(hidden + use(0)[0], programs + others, resources, (SIZE, SIZE))
 
 
+def through_forms(depth):
+    """Only the innermost form paints. It must cover the middle of the page."""
+    forms = []
+    for i in range(depth):
+        more = i + 1 < depth
+        body = "/Next Do" if more else "0 g 20 20 60 60 re f"
+        names = f"/XObject << /Next {5 + i} 0 R >>" if more else ""
+        forms.append(stream(body, FORM + f"/Resources << {names} >>"))
+    return document("/Start Do", forms, "/XObject << /Start 4 0 R >>", (SIZE, SIZE))
+
+
 def seen(picture):
     """How many of the outer levels have their mark."""
     level = 0
@@ -77,6 +88,9 @@ def main(binary):
     mixtures += map(list, permutations(KINDS, 2))
     mixtures += [["form", "glyph", "tile"], ["group", "mask", "form"], ["glyph", "form", "mask", "group"]]
     with tempfile.TemporaryDirectory() as work:
+        simple = render(work, binary, through_forms(1), SIZE)
+        assert simple and simple[2][3 * (50 * SIZE + 50)] == 0
+        assert render(work, binary, through_forms(512), SIZE) == simple
         for kinds in mixtures:
             for depth, early in ((4, True), (64, False), (65, True), (200, True), (3000, False)):
                 picture = render(work, binary, chain(kinds, depth, early), SIZE)
